@@ -93,6 +93,8 @@ struct Blame {
     std::vector<BlameInfo> infos;  // one per change / commit
     std::vector<int> line;         // per line of the revision: index into infos
     std::string text;              // the revision's text ('\n' line ends)
+    std::wstring creator;          // who added the file (its first revision / commit)
+    long long created = 0;         // when, seconds since 1970 (UTC); 0 if unknown
 };
 bool blameFile(const std::wstring& path, VcsKind kind, Blame& out, std::wstring& err);
 

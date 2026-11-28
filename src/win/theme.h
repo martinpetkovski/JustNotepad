@@ -10,11 +10,21 @@
 struct Palette {
     bool dark = false;
     COLORREF bg, fg;            // text area
-    COLORREF face, faceText;    // menu bar, status bar, headers, dialogs
-    COLORREF border;            // separators
-    COLORREF hot;               // hovered menu item
-    COLORREF accent;            // focus, hover rings
+    COLORREF face, faceText;    // title bar, tab row, status bar, bars, dialogs
+    COLORREF border;            // lines between areas
+    COLORREF hot, pressed;      // under the mouse / held down: buttons, tabs, menu items
+    COLORREF accent;            // focus, the open tab, a toggle that is on, the default button
+    COLORREF accentText;        // text and glyphs on an accent fill
     COLORREF selection;         // selected text background
+    COLORREF error;             // "no results" and other failures, as text
+    // Secondary text. Two levels per background and nothing in between.
+    COLORREF dim, faint;            // on bg: line numbers, placeholders / whitespace marks, guides
+    COLORREF faceDim, faceFaint;    // on face: idle tabs and glyphs / disabled text, grips
+    // Controls: buttons and text boxes share one fill and one outline.
+    COLORREF ctl, ctlBorder;
+    // Diff: kinds of change, and the two sides.
+    COLORREF added, changed, removed;
+    COLORREF depot, yours;
 };
 
 enum class ThemeMode { System = 0, Light = 1, Dark = 2 };
@@ -24,6 +34,8 @@ bool systemUsesDarkMode();
 
 // Call once at startup, before any window exists.
 void themeInit();
+// The display's DPI, so outlines stay one device-independent pixel wide.
+void themeSetDpi(int dpi);
 // Switches menus (and the app as a whole) between light and dark.
 void themeSetAppDark(bool dark);
 // Title bar, scroll bars, and the frame's menu bar for a top-level window.
@@ -44,19 +56,43 @@ void gdiplusStop();
 // matches the border lines drawn along the changes in the panes.
 void drawDiffBand(HDC dc, int W, float a0, float a1, float b0, float b1, COLORREF fill, COLORREF edge, float penW);
 
-// ---- 3D buttons (drawn with GDI+, anti-aliased)
+// ---- buttons: flat and square
 enum ButtonState { BTN_NORMAL, BTN_HOT, BTN_PRESSED, BTN_LATCHED, BTN_LATCHED_HOT };
 enum Glyph { GLYPH_LEFT, GLYPH_BOTH, GLYPH_RIGHT, GLYPH_UP, GLYPH_DOWN, GLYPH_CLOSE };
 
-// A rounded, raised button: lit from above, with a soft shadow. Pressed and
-// latched (a toggle that is on) look pushed in; `tint` colours a latched face.
-void drawButton3D(HDC dc, const RECT& r, ButtonState st, const Palette& p, COLORREF tint);
+// A button that is always visible: a one-pixel outline and a fill that changes
+// with the state. Latched (a toggle that is on) is tinted with `tint` and
+// outlined in it.
+void drawButton(HDC dc, const RECT& r, ButtonState st, const Palette& p, COLORREF tint);
+// A button that is only a glyph until the mouse is over it (close, list, the
+// buttons inside a search box): nothing at rest, the hover / pressed fill otherwise.
+void drawGhostButton(HDC dc, const RECT& r, ButtonState st, const Palette& p);
 // A symbol centred in `r` (optically: triangles sit on their visual centre).
-// `c1` / `c2` are its colours (GLYPH_BOTH uses both halves). `pushed` moves it
-// down a pixel, so it goes in with the button.
+// `c1` / `c2` are its colours (GLYPH_BOTH uses both halves). `pushed` is kept
+// for callers; flat buttons do not move their glyph.
 void drawGlyph(HDC dc, const RECT& r, Glyph gl, COLORREF c1, COLORREF c2, bool pushed);
 
-// ---- menus: drawn by us, square, full-width highlight, padded text
+// ---- status icons: a file with a mark for its state, in the manner of P4V
+enum StatusIcon {
+    ICON_NONE,
+    ICON_FILE,       // nothing to say about it
+    ICON_EDIT,       // checked out for edit / modified and tracked
+    ICON_ADD,        // opened for add
+    ICON_DELETE,     // opened for delete
+    ICON_BRANCH,     // branched, integrated, moved or renamed
+    ICON_CHANGED,    // changed on disk without being checked out
+    ICON_WRITABLE,   // writable although it is not checked out
+    ICON_MISSING,    // not on disk
+    ICON_UNTRACKED,  // not under source control
+    ICON_FILES,      // several files (a list of them)
+    ICON_CHANGELIST, // a pending changelist
+    ICON_FOLDED,     // the mark of a folded branch of a tree: points right
+    ICON_UNFOLDED,   // ... of an open one: points down
+};
+// Drawn anti-aliased into the square in the middle of `r` (16 px at 100%).
+void drawStatusIcon(HDC dc, const RECT& r, StatusIcon icon, const Palette& p);
+
+// ---- menus: drawn by us, square, full-width hover fill, padded text
 // Turns every item below the menu bar into an owner-drawn one (keeps its text).
 void themeOwnerDrawMenu(HMENU bar);
 void themeSetMenuText(HMENU bar, UINT id, const wchar_t* text);
@@ -72,7 +108,8 @@ void themeDrawMenuItem(DRAWITEMSTRUCT* di, HFONT font, const Palette& p);
 // WM_MENUCHAR: owner-drawn items still open with their underlined letter.
 LRESULT themeMenuChar(HMENU menu, wchar_t ch);
 
-// ---- dialogs: push buttons drawn with drawButton3D (themeDialog makes them owner-drawn)
+// ---- dialogs: push buttons drawn with drawButton, the default one filled with the
+// accent; text boxes and lists get the same flat outline (themeDialog sets all of it up)
 bool themeDrawDialogButton(DRAWITEMSTRUCT* di, const Palette& p);
 
 // WM_CTLCOLOR* for dialogs. Returns the brush to use, or 0 to let Windows decide.

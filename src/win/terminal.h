@@ -2,6 +2,9 @@
 // A terminal panel: PowerShell running on a Windows pseudo console (ConPTY),
 // drawn by us. The shell is a real console program, so colours, the prompt,
 // Tab completion, history and interactive tools all work as in a console.
+// While a file or folder name is being typed, the names that match in the
+// shell's current folder are listed: Tab takes one, Up / Down choose, Esc
+// puts the list away.
 #include <windows.h>
 
 #include <string>
@@ -17,10 +20,14 @@ enum { TERM_CLOSE = 1, TERM_RESIZE = 2, TERM_TOGGLE = 3 };
 HWND termCreate(HWND parent, HINSTANCE inst);
 // Font (fixed pitch), its cell size and colours. Call again when they change.
 void termSetStyle(HFONT font, HFONT uiFont, int cw, int ch, int headerH, const Palette& pal);
-// Starts the shell in `folder` unless it is already running.
-void termStart(const std::wstring& folder);
+// Every file has a terminal of its own: its shell, screen and history. `key`
+// names it (any value that stays the same for as long as the file's tab
+// lives). Shows that terminal in the panel; the first time, its shell is
+// started in `folder`.
+void termSelect(UINT_PTR key, const std::wstring& folder);
+// Ends the terminal of `key` (its tab was closed).
+void termClose(UINT_PTR key);
+// Whether the terminal on show has a shell running.
 bool termRunning();
-// Makes the shell go to `folder` (when it is not already there).
-void termCd(const std::wstring& folder);
-// Stops the shell (when the app closes).
+// Stops every shell (when the app closes).
 void termShutdown();

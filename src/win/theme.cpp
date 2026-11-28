@@ -40,6 +40,9 @@ FlushMenuThemesFn pFlushMenuThemes = nullptr;
 RefreshPolicyFn pRefreshPolicy = nullptr;
 
 HBRUSH g_faceBrush = nullptr, g_bgBrush = nullptr, g_hotBrush = nullptr;
+int g_edge = 1;    // outline width: one device-independent pixel on this display
+Palette g_dlgPal;  // what the dialogs' outlined controls are drawn with
+const wchar_t* const kHotProp = L"JustNotepadHot";  // set on a dialog button while the mouse is over it
 COLORREF g_faceCol = CLR_INVALID, g_bgCol = CLR_INVALID, g_hotCol = CLR_INVALID;
 
 HBRUSH brushFor(HBRUSH& b, COLORREF& have, COLORREF want) {
@@ -137,19 +140,46 @@ Palette makePalette(bool dark) {
         p.face = RGB(43, 43, 43);
         p.faceText = RGB(222, 222, 222);
         p.border = RGB(64, 64, 64);
-        p.hot = RGB(66, 66, 66);
+        p.hot = RGB(68, 68, 68);
+        p.pressed = RGB(84, 84, 84);
         p.accent = RGB(76, 160, 255);
+        p.accentText = RGB(0, 0, 0);  // the dark theme's accent is light: white on it is unreadable
         p.selection = RGB(38, 79, 120);
+        p.error = RGB(255, 120, 110);
+        p.dim = RGB(140, 140, 140);
+        p.faint = RGB(88, 88, 88);
+        p.faceDim = RGB(160, 160, 160);
+        p.faceFaint = RGB(110, 110, 110);
+        p.ctl = RGB(54, 54, 54);
+        p.ctlBorder = RGB(92, 92, 92);
+        p.added = RGB(70, 180, 95);
+        p.changed = RGB(235, 145, 55);
+        p.removed = RGB(230, 90, 90);
+        p.depot = RGB(86, 150, 240);
     } else {
         p.bg = RGB(255, 255, 255);
         p.fg = RGB(28, 28, 28);
         p.face = RGB(243, 243, 243);
         p.faceText = RGB(28, 28, 28);
         p.border = RGB(214, 214, 214);
-        p.hot = RGB(224, 236, 250);
+        p.hot = RGB(229, 229, 229);
+        p.pressed = RGB(204, 204, 204);
         p.accent = RGB(0, 103, 192);
+        p.accentText = RGB(255, 255, 255);
         p.selection = RGB(173, 214, 255);
+        p.error = RGB(190, 30, 30);
+        p.dim = RGB(118, 118, 118);
+        p.faint = RGB(176, 176, 176);
+        p.faceDim = RGB(96, 96, 96);
+        p.faceFaint = RGB(150, 150, 150);
+        p.ctl = RGB(253, 253, 253);
+        p.ctlBorder = RGB(188, 188, 188);
+        p.added = RGB(40, 160, 70);
+        p.changed = RGB(222, 130, 0);
+        p.removed = RGB(210, 60, 60);
+        p.depot = RGB(40, 110, 220);
     }
+    p.yours = p.added;  // your side of the diff is the green of added lines
     return p;
 }
 
@@ -171,6 +201,8 @@ void themeInit() {
     if (!g_menuHook) g_menuHook = SetWindowsHookExW(WH_CALLWNDPROCRET, menuHookProc, nullptr, GetCurrentThreadId());
 }
 
+void themeSetDpi(int dpi) { g_edge = dpi >= 144 ? MulDiv(1, dpi, 96) : 1; }
+
 void themeSetAppDark(bool dark) {
     if (pSetPreferredAppMode) pSetPreferredAppMode(dark ? ForceDark : ForceLight);
     if (pRefreshPolicy) pRefreshPolicy();
@@ -187,7 +219,73 @@ void themeWindow(HWND hwnd, bool dark) {
     SendMessageW(hwnd, WM_THEMECHANGED, 0, 0);
 }
 
+namespace {
+
+// A text box or list in a dialog: Windows' sunken edge is replaced by a border
+// one pixel wide, which this draws in our colours (accent while it has the focus).
+LRESULT CALLBACK outlineProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
+    switch (msg) {
+    case WM_NCPAINT: {
+        LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);  // scroll bars
+        RECT wr;
+        GetWindowRect(hwnd, &wr);
+        OffsetRect(&wr, -wr.left, -wr.top);
+        HDC dc = GetWindowDC(hwnd);
+        HBRUSH b = CreateSolidBrush(GetFocus() == hwnd ? g_dlgPal.accent : g_dlgPal.ctlBorder);
+        FrameRect(dc, &wr, b);
+        DeleteObject(b);
+        ReleaseDC(hwnd, dc);
+        return r;
+    }
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS: {
+        LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
+        return r;
+    }
+    case WM_NCDESTROY: RemoveWindowSubclass(hwnd, outlineProc, id); break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+void outlineControl(HWND c) {
+    const LONG ex = GetWindowLongW(c, GWL_EXSTYLE);
+    if (ex & WS_EX_CLIENTEDGE) {
+        SetWindowLongW(c, GWL_EXSTYLE, ex & ~WS_EX_CLIENTEDGE);
+        SetWindowLongW(c, GWL_STYLE, GetWindowLongW(c, GWL_STYLE) | WS_BORDER);
+        SetWindowPos(c, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+    SetWindowSubclass(c, outlineProc, 1, 0);
+}
+
+// A push button in a dialog: owner-drawn buttons are not told about the mouse,
+// so this notes when it is over one and has it repainted.
+LRESULT CALLBACK hoverProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
+    switch (msg) {
+    case WM_MOUSEMOVE:
+        if (!GetPropW(hwnd, kHotProp)) {
+            SetPropW(hwnd, kHotProp, (HANDLE)(INT_PTR)1);
+            TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        break;
+    case WM_MOUSELEAVE:
+        RemovePropW(hwnd, kHotProp);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+    case WM_NCDESTROY:
+        RemovePropW(hwnd, kHotProp);
+        RemoveWindowSubclass(hwnd, hoverProc, id);
+        break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+}  // namespace
+
 void themeDialog(HWND dlg, const Palette& p) {
+    g_dlgPal = p;
     themeWindow(dlg, p.dark);
     squareCorners(dlg);
     for (HWND c = GetWindow(dlg, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {
@@ -209,10 +307,15 @@ void themeDialog(HWND dlg, const Palette& p) {
                 // Push buttons are drawn by themeDrawDialogButton; remember which is the default.
                 SetWindowLongPtrW(c, GWLP_USERDATA, kind == BS_DEFPUSHBUTTON ? 1 : 0);
                 SetWindowLongW(c, GWL_STYLE, (style & ~BS_TYPEMASK) | BS_OWNERDRAW);
+                SetWindowSubclass(c, hoverProc, 1, 0);
             }
-        } else if (lstrcmpiW(cls, L"ComboBox") == 0 || lstrcmpiW(cls, L"Edit") == 0) {
+        } else if (lstrcmpiW(cls, L"ComboBox") == 0) {
             SetWindowTheme(c, L"", L"");
+        } else if (lstrcmpiW(cls, L"Edit") == 0) {
+            SetWindowTheme(c, L"", L"");
+            outlineControl(c);
         } else if (lstrcmpiW(cls, L"SysListView32") == 0) {
+            outlineControl(c);
             SetWindowTheme(c, p.dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
             SendMessageW(c, LVM_SETBKCOLOR, 0, (LPARAM)p.bg);
             SendMessageW(c, LVM_SETTEXTBKCOLOR, 0, (LPARAM)p.bg);
@@ -267,7 +370,7 @@ bool themeMenuBarMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT* res
         FillRect(d->um.hdc, &d->dis.rcItem,
                  hot ? brushFor(g_hotBrush, g_hotCol, p.hot) : brushFor(g_faceBrush, g_faceCol, p.face));
         SetBkMode(d->um.hdc, TRANSPARENT);
-        SetTextColor(d->um.hdc, (st & (ODS_GRAYED | ODS_DISABLED)) ? RGB(128, 128, 128) : p.faceText);
+        SetTextColor(d->um.hdc, (st & (ODS_GRAYED | ODS_DISABLED)) ? p.faceFaint : p.faceText);
         DrawTextW(d->um.hdc, text, -1, &d->dis.rcItem,
                   DT_CENTER | DT_SINGLELINE | DT_VCENTER | ((st & ODS_NOACCEL) ? DT_HIDEPREFIX : 0));
         *result = 0;
@@ -320,7 +423,7 @@ void drawDiffBand(HDC dc, int W, float a0, float a1, float b0, float b1, COLORRE
     gr.DrawBezier(&pen, x0, a1 - h, mid, a1 - h, mid, b1 - h, x1, b1 - h);
 }
 
-// ---------------------------------------------------------------- 3D buttons
+// ---------------------------------------------------------------- buttons
 
 namespace {
 
@@ -334,55 +437,38 @@ COLORREF mixc(COLORREF a, COLORREF b, float t) {  // t of a
 
 }  // namespace
 
-// Late-90s bevel, square and pixel-exact, in the theme's colours: two-pixel
-// edges lit from the top left (light outer, softer inner), inverted when the
-// button is in. A toggle that is on gets the classic dithered face, tinted.
-void drawButton3D(HDC dc, const RECT& rc, ButtonState st, const Palette& p, COLORREF tint) {
+// Flat and square: an outline one pixel wide and a fill. The fill is what
+// changes: lighter or darker under the mouse, more so while held, tinted for a
+// toggle that is on.
+void drawButton(HDC dc, const RECT& rc, ButtonState st, const Palette& p, COLORREF tint) {
     auto fill = [&](int l, int t, int r, int b, COLORREF c) {
         if (r <= l || b <= t) return;
         RECT x = {l, t, r, b};
         SetBkColor(dc, c);
         ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &x, L"", 0, nullptr);
     };
-    const COLORREF white = RGB(255, 255, 255), black = RGB(0, 0, 0);
-    const bool in = st == BTN_PRESSED || st == BTN_LATCHED || st == BTN_LATCHED_HOT;
-    const bool hot = st == BTN_HOT || st == BTN_LATCHED_HOT;
-    const bool latched = st == BTN_LATCHED || st == BTN_LATCHED_HOT;
-
-    // The face: a step up from the panel, a touch brighter under the mouse.
-    COLORREF face = p.dark ? mixc(white, p.face, 0.09f) : mixc(white, p.face, 0.35f);
-    if (hot) face = p.dark ? mixc(white, face, 0.07f) : mixc(white, face, 0.40f);
-    // Edge colours: highlight, light, shadow, dark (outer to inner, both sides).
-    const COLORREF hi = p.dark ? mixc(white, face, 0.30f) : white;
-    const COLORREF light = p.dark ? mixc(white, face, 0.12f) : mixc(white, face, 0.55f);
-    const COLORREF shadow = p.dark ? mixc(black, face, 0.35f) : mixc(black, face, 0.30f);
-    const COLORREF dark = p.dark ? mixc(black, face, 0.75f) : mixc(black, face, 0.62f);
-
-    const int L = rc.left, T = rc.top, R = rc.right, B = rc.bottom;
-    const int bw = 1;  // one bevel pixel per ring: crisp at any size
-    if (latched) {
-        // Dithered face: every other pixel the tint, the 90s "pressed toggle".
-        COLORREF a = mixc(tint, face, p.dark ? 0.40f : 0.30f), b2 = p.dark ? mixc(black, face, 0.15f) : mixc(white, face, 0.6f);
-        if (hot) a = mixc(white, a, p.dark ? 0.08f : 0.15f);
-        fill(L, T, R, B, b2);
-        for (int y = T + 2; y < B - 2; y++)
-            for (int x = L + 2 + ((y - T) & 1); x < R - 2; x += 2) SetPixel(dc, x, y, a);
-    } else {
-        // Modern touch: the face gets a faint top-to-bottom shade.
-        const int mid = T + (B - T) / 2;
-        fill(L, T, R, mid, in ? mixc(black, face, 0.05f) : mixc(white, face, p.dark ? 0.03f : 0.25f));
-        fill(L, mid, R, B, in ? face : mixc(black, face, p.dark ? 0.05f : 0.03f));
+    COLORREF face = p.ctl, edge = p.ctlBorder;
+    switch (st) {
+    case BTN_HOT: face = p.hot; break;
+    case BTN_PRESSED: face = p.pressed; break;
+    case BTN_LATCHED:
+        face = mixc(tint, p.ctl, 0.20f);
+        edge = tint;
+        break;
+    case BTN_LATCHED_HOT:
+        face = mixc(tint, p.ctl, 0.32f);
+        edge = tint;
+        break;
+    default: break;
     }
-    // Outer ring.
-    fill(L, T, R - bw, T + bw, in ? dark : hi);          // top
-    fill(L, T, L + bw, B - bw, in ? dark : hi);          // left
-    fill(L, B - bw, R, B, in ? hi : dark);               // bottom
-    fill(R - bw, T, R, B, in ? hi : dark);               // right
-    // Inner ring.
-    fill(L + bw, T + bw, R - 2 * bw, T + 2 * bw, in ? shadow : light);
-    fill(L + bw, T + bw, L + 2 * bw, B - 2 * bw, in ? shadow : light);
-    fill(L + bw, B - 2 * bw, R - bw, B - bw, in ? light : shadow);
-    fill(R - 2 * bw, T + bw, R - bw, B - bw, in ? light : shadow);
+    fill(rc.left, rc.top, rc.right, rc.bottom, edge);
+    fill(rc.left + g_edge, rc.top + g_edge, rc.right - g_edge, rc.bottom - g_edge, face);
+}
+
+void drawGhostButton(HDC dc, const RECT& rc, ButtonState st, const Palette& p) {
+    if (st != BTN_HOT && st != BTN_PRESSED) return;
+    SetBkColor(dc, st == BTN_PRESSED ? p.pressed : p.hot);
+    ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &rc, L"", 0, nullptr);
 }
 
 void drawGlyph(HDC dc, const RECT& rc, Glyph gl, COLORREF c1, COLORREF c2, bool pushed) {
@@ -392,7 +478,8 @@ void drawGlyph(HDC dc, const RECT& rc, Glyph gl, COLORREF c1, COLORREF c2, bool 
     gr.SetSmoothingMode(SmoothingModeAntiAlias);
     gr.SetPixelOffsetMode(PixelOffsetModeHalf);
     const float w = (float)(rc.right - rc.left), h = (float)(rc.bottom - rc.top);
-    const float cx = rc.left + w / 2.0f + (pushed ? 1.0f : 0.0f), cy = rc.top + h / 2.0f + (pushed ? 1.0f : 0.0f);
+    (void)pushed;  // flat buttons do not move their glyph
+    const float cx = rc.left + w / 2.0f, cy = rc.top + h / 2.0f;
     const float s = (w < h ? w : h) * 0.40f;  // half the glyph's size
     SolidBrush b1(gp(c1)), b2(gp(c2));
     // Triangles: the bounding box is centred, then nudged a little toward the
@@ -427,14 +514,130 @@ void drawGlyph(HDC dc, const RECT& rc, Glyph gl, COLORREF c1, COLORREF c2, bool 
         break;
     }
     case GLYPH_CLOSE: {
-        Pen pen(gp(c1), (w < 16 ? 1.3f : w / 11.0f));
-        pen.SetStartCap(LineCapRound);
-        pen.SetEndCap(LineCapRound);
+        Pen pen(gp(c1), (w < 16 ? 1.3f : w / 11.0f));  // square ends
         float k = s * 0.75f;
         gr.DrawLine(&pen, cx - k, cy - k, cx + k, cy + k);
         gr.DrawLine(&pen, cx + k, cy - k, cx - k, cy + k);
         break;
     }
+    }
+}
+
+// ---------------------------------------------------------------- status icons
+
+void drawStatusIcon(HDC dc, const RECT& rc, StatusIcon icon, const Palette& p) {
+    using namespace Gdiplus;
+    if (!g_gdiplusToken || icon == ICON_NONE) return;
+    Graphics gr(dc);
+    gr.SetSmoothingMode(SmoothingModeAntiAlias);
+    gr.SetPixelOffsetMode(PixelOffsetModeHalf);
+    const float w = (float)(rc.right - rc.left), h = (float)(rc.bottom - rc.top);
+    const float s = w < h ? w : h, u = s / 16.0f;  // one unit: a pixel at 100%
+    const float x = rc.left + (w - s) / 2.0f, y = rc.top + (h - s) / 2.0f;
+    const float line = u < 1.0f ? 1.0f : u;
+
+    if (icon == ICON_FOLDED || icon == ICON_UNFOLDED) {
+        Pen pen(gp(p.dim), 1.3f * line);
+        pen.SetStartCap(LineCapRound);
+        pen.SetEndCap(LineCapRound);
+        pen.SetLineJoin(LineJoinRound);
+        const float cx = x + 8 * u, cy = y + 8 * u, a = 2.5f * u, b = 4.5f * u;
+        PointF right[3] = {{cx - a * 0.6f, cy - b}, {cx + a, cy}, {cx - a * 0.6f, cy + b}};
+        PointF down[3] = {{cx - b, cy - a * 0.6f}, {cx, cy + a}, {cx + b, cy - a * 0.6f}};
+        gr.DrawLines(&pen, icon == ICON_FOLDED ? right : down, 3);
+        return;
+    }
+    if (icon == ICON_CHANGELIST) {
+        // P4V's sign for a pending changelist: a triangle.
+        PointF t[3] = {{x + 8 * u, y + 2.5f * u}, {x + 14 * u, y + 13.5f * u}, {x + 2 * u, y + 13.5f * u}};
+        SolidBrush fill(gp(mixc(p.depot, p.bg, 0.28f)));
+        Pen edge(gp(p.depot), 1.4f * line);
+        gr.FillPolygon(&fill, t, 3);
+        gr.DrawPolygon(&edge, t, 3);
+        return;
+    }
+
+    // The sheet of paper, corner folded; two of them for "several files".
+    const bool ghost = icon == ICON_MISSING;
+    auto sheet = [&](float dx, float dy) {
+        PointF pg[5] = {{x + dx + 3 * u, y + dy + 1.5f * u},
+                        {x + dx + 9 * u, y + dy + 1.5f * u},
+                        {x + dx + 12.5f * u, y + dy + 5 * u},
+                        {x + dx + 12.5f * u, y + dy + 14.5f * u},
+                        {x + dx + 3 * u, y + dy + 14.5f * u}};
+        SolidBrush paper(gp(p.bg));
+        Pen edge(gp(ghost ? p.faint : p.dim), line);
+        if (!ghost) gr.FillPolygon(&paper, pg, 5);
+        gr.DrawPolygon(&edge, pg, 5);
+        PointF fold[3] = {{x + dx + 9 * u, y + dy + 1.5f * u}, {x + dx + 9 * u, y + dy + 5 * u}, {x + dx + 12.5f * u, y + dy + 5 * u}};
+        gr.DrawLines(&edge, fold, 3);
+    };
+    if (icon == ICON_FILES) {
+        sheet(-1.5f * u, -1.0f * u);
+        sheet(1.5f * u, 1.0f * u);
+        return;
+    }
+    sheet(0, 0);
+    if (icon == ICON_FILE) return;
+
+    // The mark: a disc at the bottom right, in the colour of the state, with a sign in it.
+    COLORREF col = p.dim;
+    switch (icon) {
+    case ICON_EDIT: col = p.accent; break;
+    case ICON_ADD: col = p.added; break;
+    case ICON_DELETE: col = p.removed; break;
+    case ICON_BRANCH: col = p.depot; break;
+    case ICON_CHANGED: col = p.changed; break;
+    case ICON_MISSING: col = p.removed; break;
+    default: break;
+    }
+    const float cx = x + 11 * u, cy = y + 11 * u, r = 4.5f * u;
+    SolidBrush ring(gp(p.bg));  // a gap between the mark and the sheet
+    gr.FillEllipse(&ring, cx - r - line, cy - r - line, 2 * (r + line), 2 * (r + line));
+    if (icon == ICON_WRITABLE) {  // open circle: nothing is wrong yet
+        Pen outline(gp(col), 1.4f * line);
+        gr.DrawEllipse(&outline, cx - r + line * 0.7f, cy - r + line * 0.7f, 2 * r - line * 1.4f, 2 * r - line * 1.4f);
+        return;
+    }
+    SolidBrush disc(gp(col));
+    gr.FillEllipse(&disc, cx - r, cy - r, 2 * r, 2 * r);
+    Pen sign(gp(p.bg), 1.5f * line);
+    const float k = 2.2f * u;
+    switch (icon) {
+    case ICON_EDIT: {  // a tick
+        PointF t[3] = {{cx - k, cy + 0.1f * u}, {cx - 0.5f * u, cy + k * 0.8f}, {cx + k, cy - k * 0.8f}};
+        gr.DrawLines(&sign, t, 3);
+        break;
+    }
+    case ICON_ADD:  // a plus
+        gr.DrawLine(&sign, cx - k, cy, cx + k, cy);
+        gr.DrawLine(&sign, cx, cy - k, cx, cy + k);
+        break;
+    case ICON_DELETE:  // a minus
+        gr.DrawLine(&sign, cx - k, cy, cx + k, cy);
+        break;
+    case ICON_MISSING:  // a cross
+        gr.DrawLine(&sign, cx - k * 0.8f, cy - k * 0.8f, cx + k * 0.8f, cy + k * 0.8f);
+        gr.DrawLine(&sign, cx + k * 0.8f, cy - k * 0.8f, cx - k * 0.8f, cy + k * 0.8f);
+        break;
+    case ICON_BRANCH: {  // an arrow to the right
+        gr.DrawLine(&sign, cx - k, cy, cx + k, cy);
+        PointF t[3] = {{cx + 0.3f * u, cy - k * 0.8f}, {cx + k, cy}, {cx + 0.3f * u, cy + k * 0.8f}};
+        gr.DrawLines(&sign, t, 3);
+        break;
+    }
+    case ICON_CHANGED: {  // an exclamation mark
+        gr.DrawLine(&sign, cx, cy - k, cx, cy + 0.4f * u);
+        SolidBrush dot(gp(p.bg));
+        gr.FillEllipse(&dot, cx - 0.8f * u, cy + 1.4f * u, 1.6f * u, 1.6f * u);
+        break;
+    }
+    case ICON_UNTRACKED: {  // a dot: unknown to source control
+        SolidBrush dot(gp(p.bg));
+        gr.FillEllipse(&dot, cx - 1.3f * u, cy - 1.3f * u, 2.6f * u, 2.6f * u);
+        break;
+    }
+    default: break;
     }
 }
 
@@ -571,18 +774,18 @@ void themeDrawMenuItem(DRAWITEMSTRUCT* di, HFONT font, const Palette& p) {
     };
     if (!it || it->separator) {
         fill(r, p.face);
-        // 90s etched line: a dark line over a light one.
-        int y = (r.top + r.bottom) / 2 - 1, pad = MulDiv(6, dpi, 96);
-        RECT a = {r.left + pad, y, r.right - pad, y + 1}, b = {r.left + pad, y + 1, r.right - pad, y + 2};
-        fill(a, mixc(RGB(0, 0, 0), p.face, p.dark ? 0.45f : 0.20f));
-        fill(b, mixc(RGB(255, 255, 255), p.face, p.dark ? 0.08f : 0.70f));
+        // One line in the separator colour, edge to edge.
+        const int y = (r.top + r.bottom) / 2, lw = std::max(1, MulDiv(1, (int)dpi, 96));
+        RECT a = {r.left, y, r.right, y + lw};
+        fill(a, p.border);
         return;
     }
     const bool sel = (di->itemState & ODS_SELECTED) != 0;
     const bool off = (di->itemState & (ODS_GRAYED | ODS_DISABLED)) != 0;
     const bool checked = (di->itemState & ODS_CHECKED) != 0;
-    const COLORREF bg = sel && !off ? p.accent : p.face;
-    const COLORREF fg = off ? mixc(p.faceText, p.face, 0.40f) : sel ? RGB(255, 255, 255) : p.faceText;
+    // Under the mouse (or the keyboard highlight): the same hover fill as everywhere else.
+    const COLORREF bg = sel && !off ? p.hot : p.face;
+    const COLORREF fg = off ? p.faceFaint : p.faceText;
     fill(r, bg);
 
     const int check = MulDiv(28, dpi, 96), padR = MulDiv(24, dpi, 96);
@@ -640,36 +843,47 @@ bool themeDrawDialogButton(DRAWITEMSTRUCT* di, const Palette& p) {
     const bool pressed = (di->itemState & ODS_SELECTED) != 0;
     const bool off = (di->itemState & ODS_DISABLED) != 0;
     const bool def = GetWindowLongPtrW(di->hwndItem, GWLP_USERDATA) == 1;
-    // Background behind the button (the dialog face).
-    SetBkColor(dc, p.face);
-    ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &r, L"", 0, nullptr);
-    if (def) {
-        // The default button gets the classic extra dark frame.
-        RECT f = r;
-        HBRUSH b = CreateSolidBrush(mixc(RGB(0, 0, 0), p.face, p.dark ? 0.85f : 0.75f));
-        FrameRect(dc, &f, b);
-        DeleteObject(b);
-        InflateRect(&r, -1, -1);
+    const bool hot = GetPropW(di->hwndItem, kHotProp) != nullptr;
+    const bool focus = (di->itemState & ODS_FOCUS) != 0 && (di->itemState & ODS_NOFOCUSRECT) == 0;
+    auto fill = [&](const RECT& x, COLORREF c) {
+        SetBkColor(dc, c);
+        ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &x, L"", 0, nullptr);
+    };
+    COLORREF text = p.faceText;
+    if (off) {
+        // Disabled: an outline in the separator colour on the dialog's own face.
+        RECT in = r;
+        InflateRect(&in, -g_edge, -g_edge);
+        fill(r, p.border);
+        fill(in, p.face);
+        text = p.faceFaint;
+    } else if (def) {
+        // The default button (what Enter does) is filled with the accent.
+        fill(r, pressed ? mixc(p.accent, p.accentText, 0.75f) : hot ? mixc(p.accent, p.accentText, 0.88f) : p.accent);
+        text = p.accentText;
+    } else {
+        drawButton(dc, r, pressed ? BTN_PRESSED : hot ? BTN_HOT : BTN_NORMAL, p, 0);
     }
-    drawButton3D(dc, r, pressed ? BTN_PRESSED : BTN_NORMAL, p, 0);
-    wchar_t text[128] = {};
-    GetWindowTextW(di->hwndItem, text, 128);
+    wchar_t label[128] = {};
+    GetWindowTextW(di->hwndItem, label, 128);
     HFONT font = (HFONT)SendMessageW(di->hwndItem, WM_GETFONT, 0, 0);
     HGDIOBJ of = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, off ? mixc(p.faceText, p.face, 0.40f) : p.faceText);
+    SetTextColor(dc, text);
     RECT t = r;
-    if (pressed) OffsetRect(&t, 1, 1);
     const UINT pre = (di->itemState & ODS_NOACCEL) ? DT_HIDEPREFIX : 0;
-    DrawTextW(dc, text, -1, &t, DT_CENTER | DT_VCENTER | DT_SINGLELINE | pre);
+    DrawTextW(dc, label, -1, &t, DT_CENTER | DT_VCENTER | DT_SINGLELINE | pre);
     SelectObject(dc, of);
-    if (di->itemState & ODS_FOCUS) {
-        // 90s dotted focus rectangle, inside the bevel.
+    if (focus && !off) {
+        // Keyboard focus: a second outline, just inside the first.
         RECT fr = r;
-        InflateRect(&fr, -4, -4);
-        SetTextColor(dc, p.faceText);
-        SetBkColor(dc, p.face);
-        DrawFocusRect(dc, &fr);
+        InflateRect(&fr, -2 * g_edge, -2 * g_edge);
+        HBRUSH b = CreateSolidBrush(def ? p.accentText : p.accent);
+        for (int k = 0; k < g_edge; k++) {
+            FrameRect(dc, &fr, b);
+            InflateRect(&fr, -1, -1);
+        }
+        DeleteObject(b);
     }
     return true;
 }

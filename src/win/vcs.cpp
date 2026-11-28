@@ -610,6 +610,19 @@ bool blameFile(const std::wstring& path, VcsKind kind, Blame& out, std::wstring&
             else if (l.rfind("author-time ", 0) == 0) bi.time = atoll(l.c_str() + 12);
             else if (l.rfind("summary ", 0) == 0) bi.summary = widen(l.substr(8));
         }
+        // Who added the file: the oldest commit that added it (following renames).
+        RunResult a = runProcess(gitCmd() + L" log --diff-filter=A --follow --format=%an%x09%at -- \"" + name + L"\"", dir, 30000,
+                                 false, 1u << 20);
+        if (a.started && !a.timedOut && a.exitCode == 0) {
+            std::string last = trimNl(a.out);
+            size_t nl = last.find_last_of('\n');
+            if (nl != std::string::npos) last = last.substr(nl + 1);
+            size_t tab = last.find('\t');
+            if (tab != std::string::npos) {
+                out.creator = widen(last.substr(0, tab));
+                out.created = atoll(last.c_str() + tab + 1);
+            }
+        }
         return true;
     }
     if (kind == VcsKind::Perforce) {
@@ -658,6 +671,11 @@ bool blameFile(const std::wstring& path, VcsKind kind, Blame& out, std::wstring&
         std::vector<Revision> hist;
         std::wstring herr;
         if (fileHistory(path, kind, hist, herr, 5000)) {
+            // The oldest revision in the filelog: who added the file.
+            if (!hist.empty()) {
+                out.creator = hist.back().user;
+                out.created = hist.back().time;
+            }
             for (BlameInfo& bi : out.infos)
                 for (const Revision& rv : hist)
                     if (rv.change == bi.change) {

@@ -37,6 +37,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "../core/diff.h"
@@ -93,10 +94,8 @@ const UINT WM_APP_INDEX = WM_APP + 1, WM_APP_VCS = WM_APP + 2, WM_APP_P4ASK = WM
 const UINT_PTR kTimerBlink = 1, kTimerIndex = 2, kTimerDrag = 3, kTimerDiff = 4, kTimerSession = 5, kTimerSide = 6,
                 kTimerDisk = 7;
 
-const COLORREF kAdded = RGB(40, 160, 70), kChanged = RGB(40, 110, 220), kRemoved = RGB(210, 60, 60);
-// The two sides of the diff, as in P4Merge: the depot / committed version on
-// the left, your file on the right. Used for headers and the choice buttons.
-const COLORREF kDepotCol = RGB(52, 120, 206), kYoursCol = RGB(64, 160, 72);
+// Colours of the diff are in the palette (theme.h): added / changed / removed
+// for the kind of change, depot / yours for the two sides, as in P4Merge.
 enum HunkChoice { kUseDepot = 0, kUseBoth = 1, kKeepYours = 2 };
 
 enum FileEnc { FE_UTF8, FE_UTF8BOM, FE_UTF16LE, FE_UTF16BE, FE_ANSI };
@@ -261,6 +260,7 @@ struct App {
     std::wstring fontFace = L"Consolas";
     int fontPt = 11;
     int dpi = 96, cw = 8, ch = 16, statusH = 22;
+    int uiTextH = 15;  // the height of a line in the UI font
     HDC memDC = nullptr;
     HBITMAP memBmp = nullptr;
     HGDIOBJ memOld = nullptr;
@@ -321,7 +321,7 @@ struct App {
     u64 boxL0 = 0, boxL1 = 0;        // column (box) selection: lines and columns of its corners
     int boxC0 = 0, boxC1 = 0;
     std::vector<std::wstring> recent;  // File > Open Recent, newest first
-    HMENU recentMenu = nullptr, encMenu = nullptr, eolMenu = nullptr;
+    HMENU recentMenu = nullptr, encMenu = nullptr, eolMenu = nullptr, revMenu = nullptr;
 
     // terminal panel (View > Terminal, Ctrl+`), below the editor
     HWND term = nullptr;
@@ -380,6 +380,10 @@ COLORREF inlineOf(COLORREF c);
 bool inlineSpan(const Doc& doc, u64 s, u64 e, const Doc& other, u64 otherLine, u64& x0, u64& x1);
 int headerH();
 int tabBarH();
+int stripH();
+int ctlH();
+RECT glyphBox(const RECT& r);
+int msgBox(HWND owner, const wchar_t* text, const wchar_t* title, UINT flags);
 void invalidateTabs();
 DocState* tabByVcsGen(unsigned gen);
 COLORREF changeColor(u32 aCount, u32 bCount);
@@ -413,6 +417,15 @@ void fvTheme();
 void toggleFolderView();
 void fvStartSearch();
 std::wstring parentFolder(const std::wstring& p);
+enum { DS_LEFT = 0, DS_RIGHT = 1, DS_TOP = 2, DS_BOTTOM = 3, DS_FLOAT = 4 };      // where a panel group docks
+enum { DP_FOLDER = 0, DP_SIDE = 1, DP_TERMINAL = 2, DP_CHANGES = 3, DP_WORKSPACE = 4, DP_HISTORY = 5, DP_COUNT = 6 };  // the dockable panels
+bool dockShowing(int id);
+void dockSideChanged();
+void saveDock();
+void loadDockSettings(const wchar_t* f);
+void paintDockSplits(HDC dc);
+void dockTheme();
+void dockFront(int id);
 void boxRebuild();
 bool boxPoint(int x, int y, u64& line, int& col);
 void showEncodingMenu(POINT screen);
@@ -494,7 +507,7 @@ void errorBox(const wchar_t* what, const std::wstring& path, DWORD err) {
                        nullptr);
     std::wstring msg = std::wstring(what) + L"\n\n" + path;
     if (sys[0]) msg += std::wstring(L"\n\n") + sys;
-    MessageBoxW(g.frame, msg.c_str(), kAppName, MB_OK | MB_ICONERROR);
+    msgBox(g.frame, msg.c_str(), kAppName, MB_OK | MB_ICONERROR);
 }
 
 std::wstring humanSize(u64 n) {
@@ -516,6 +529,7 @@ COLORREF blend(COLORREF a, COLORREF b, int pctA) {
 // ====================================================================== fonts and metrics
 
 void makeFonts() {
+    themeSetDpi(g.dpi);  // called at start-up and whenever the window moves to a display with another DPI
     if (g.font) DeleteObject(g.font);
     LOGFONTW lf = {};
     lf.lfHeight = -MulDiv(g.fontPt, g.dpi, 72);
@@ -546,6 +560,13 @@ void makeFonts() {
         g.uiFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
         g.statusH = MulDiv(22, g.dpi, 96);
     }
+    HDC udc = GetDC(g.frame);
+    HGDIOBJ uold = SelectObject(udc, g.uiFont);
+    TEXTMETRICW um = {};
+    GetTextMetricsW(udc, &um);
+    SelectObject(udc, uold);
+    ReleaseDC(g.frame, udc);
+    g.uiTextH = std::max<int>(1, um.tmHeight);
 }
 
 void computeMetrics() {
@@ -857,6 +878,10 @@ void ensureCaretVisible() {
 
 int headerH();
 int tabBarH();
+int stripH();
+int ctlH();
+RECT glyphBox(const RECT& r);
+int msgBox(HWND owner, const wchar_t* text, const wchar_t* title, UINT flags);
 void invalidateTabs();
 DocState* tabByVcsGen(unsigned gen);
 
@@ -1223,7 +1248,11 @@ void onBlame(unsigned gen, Blame* raw) {
         h.finish();
         t->headHash.swap(h.lines);
         t->localVersion = NPOS;
-        if (t == g.d) InvalidateRect(g.view, nullptr, FALSE);
+        if (t == g.d) {
+            InvalidateRect(g.view, nullptr, FALSE);
+            RECT hd = {0, 0, 32767, titleH() + tabBarH() + headerH()};  // the header names the file's creator
+            InvalidateRect(g.frame, &hd, FALSE);
+        }
         return;
     }
 }
@@ -1304,7 +1333,7 @@ Owner changeOwner(const Hunk& h) {
 void paintWhitespace(HDC dc, const Row& r, int y, const LayoutCfg& c) {
     const u64 n = std::min<u64>(r.end - r.start, 16384);
     const std::string b = g.d->doc.text(r.start, n);
-    SetTextColor(dc, blend(g.pal.fg, g.pal.bg, 30));
+    SetTextColor(dc, g.pal.faint);
     const int maxCol = g.d->hcol + g.visCols + 1;
     int col = 0;
     u64 i = 0;
@@ -1332,7 +1361,7 @@ void paintView(HWND hwnd) {
 
     const COLORREF bg = g.pal.bg, fg = g.pal.fg;
     const COLORREF selBg = g.pal.selection;
-    const COLORREF dim = blend(fg, bg, 45);
+    const COLORREF dim = g.pal.dim;
 
     RECT all = {0, 0, g.cliW, g.cliH};
     SetBkColor(dc, bg);
@@ -1391,7 +1420,7 @@ void paintView(HWND hwnd) {
                 if (h.bCount == 0) {
                     if (startsLine) {  // lines were removed just above this one
                         RECT m = {bx - bw, y - 1, bx + 2 * bw, y + bw - 1};
-                        SetBkColor(dc, kRemoved);
+                        SetBkColor(dc, g.pal.removed);
                         ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &m, L"", 0, nullptr);
                     }
                 } else {
@@ -1459,12 +1488,13 @@ void paintView(HWND hwnd) {
             if (bp == NPOS || bp < r.start || bp >= r.end) continue;
             const int x = g.gutterPx + (colOf(g.d->doc, r, bp, c) - g.d->hcol) * g.cw;
             if (x < g.gutterPx || x >= g.cliW) continue;
-            const COLORREF edge = blend(fg, bg, 45);
+            const COLORREF edge = g.pal.dim;
             fillRect(dc, x, y, x + g.cw, y + g.ch, blend(fg, bg, 12));
-            fillRect(dc, x, y, x + g.cw, y + 1, edge);
-            fillRect(dc, x, y + g.ch - 1, x + g.cw, y + g.ch, edge);
-            fillRect(dc, x, y, x + 1, y + g.ch, edge);
-            fillRect(dc, x + g.cw - 1, y, x + g.cw, y + g.ch, edge);
+            const int ew = edgeW();
+            fillRect(dc, x, y, x + g.cw, y + ew, edge);
+            fillRect(dc, x, y + g.ch - ew, x + g.cw, y + g.ch, edge);
+            fillRect(dc, x, y, x + ew, y + g.ch, edge);
+            fillRect(dc, x + g.cw - ew, y, x + g.cw, y + g.ch, edge);
         }
         SetTextColor(dc, fg);
         drawRowText(dc, g.d->doc, r, g.gutterPx, g.cliW, y, g.d->hcol, g.visCols, c,
@@ -1497,8 +1527,21 @@ void paintView(HWND hwnd) {
 // or a change you already settled with a button (it stays selectable until
 // you submit, revert or the base revision changes).
 
-int headerH() { return g.diffOn ? g.statusH + MulDiv(6, g.dpi, 96) : 0; }
-int tabBarH() { return g.statusH + MulDiv(8, g.dpi, 96); }
+// Two strip heights and one control height, all following the UI font:
+// stripH for the title bar, the tab row, the bars and the diff header;
+// g.statusH for the status bar and the panels' captions and tabs, and for the
+// buttons and text boxes inside a strip.
+int stripH() { return g.statusH + MulDiv(8, g.dpi, 96); }
+int ctlH() { return g.statusH; }
+// Every glyph is drawn in a square of this size, whatever the button's size.
+RECT glyphBox(const RECT& r) {
+    const int w = (int)(r.right - r.left), h = (int)(r.bottom - r.top);
+    const int s = std::min(MulDiv(16, g.dpi, 96), std::min(w, h));
+    const int x = (int)r.left + (w - s) / 2, y = (int)r.top + (h - s) / 2;
+    return {x, y, x + s, y + s};
+}
+int headerH() { return g.diffOn ? stripH() : 0; }
+int tabBarH() { return stripH(); }
 int stripW() { return MulDiv(112, g.dpi, 96); }
 int splitW() { return MulDiv(8, g.dpi, 96); }
 
@@ -1570,7 +1613,7 @@ void fillRect(HDC dc, int l, int t, int r, int b, COLORREF c) {
 // One colour scheme for both panes and the strip, so a change reads as a
 // single shape flowing from one side to the other.
 COLORREF changeColor(u32 aCount, u32 bCount) {
-    return aCount == 0 ? kAdded : bCount == 0 ? kRemoved : kChanged;
+    return aCount == 0 ? g.pal.added : bCount == 0 ? g.pal.removed : g.pal.changed;
 }
 COLORREF tintOf(COLORREF c) { return blend(c, g.pal.bg, g.pal.dark ? 30 : 17); }      // changed lines
 COLORREF fillTintOf(COLORREF c) { return blend(c, g.pal.bg, g.pal.dark ? 14 : 8); }   // filler rows
@@ -1614,7 +1657,7 @@ u64 changeTopRow(u32 aStart, u32 aCount, u32 bStart, u32 bCount) {
 COLORREF fillerColorB(u64 line) {
     for (const Hunk& h : g.d->hunks)
         if ((u64)h.bStart + h.bCount == line && h.aCount > h.bCount) return changeColor(h.aCount, h.bCount);
-    return kRemoved;
+    return g.pal.removed;
 }
 
 const wchar_t* diffNote() {
@@ -1646,8 +1689,8 @@ void paintHeader(HDC dc) {
     const int editorRight = viewR.right;  // the side pane may follow the editor
     const COLORREF face = g.pal.face, text = g.pal.faceText;
     fillRect(dc, 0, 0, rc.right, H, face);
-    fillRect(dc, 0, H - 1, rc.right, H, blend(text, face, 20));
-    const int pad = MulDiv(8, g.dpi, 96), sq = MulDiv(10, g.dpi, 96);
+    fillRect(dc, 0, H - 1, rc.right, H, g.pal.border);
+    const int pad = MulDiv(8, g.dpi, 96), sq = MulDiv(8, g.dpi, 96);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, text);
     auto side = [&](int x0, int x1, COLORREF col, const std::wstring& label) {
@@ -1662,21 +1705,24 @@ void paintHeader(HDC dc) {
     else if (g.d->vcs.kind == VcsKind::Perforce) base = L"Depot  " + (g.d->vcs.baseFrom.empty() ? g.d->vcs.label : g.d->vcs.baseFrom);
     else if (g.d->vcs.kind == VcsKind::Git) base = L"Committed  HEAD (" + g.d->vcs.label + L")";
     else base = L"Base";
-    side(0, left, kDepotCol, base);
-    side(left + sw, editorRight, kYoursCol, std::wstring(L"Yours  ") + (g.d->doc.modified() ? L"(unsaved)  " : L"") + g.d->path);
+    // Who created the file (from the blame, fetched when the diff opens).
+    if (g.d->blameLoaded && !g.d->blame.creator.empty())
+        base += L"   \x00B7   created by " + g.d->blame.creator + (g.d->blame.created ? L", " + ago(g.d->blame.created) : L"");
+    side(0, left, g.pal.depot, base);
+    side(left + sw, editorRight, g.pal.yours, std::wstring(L"Yours  ") + (g.d->doc.modified() ? L"(unsaved)  " : L"") + g.d->path);
 
-    // Previous / next change: two 3D buttons above the strip.
+    // Previous / next change: two buttons above the strip.
     const int bs = std::min(H - MulDiv(8, g.dpi, 96), MulDiv(20, g.dpi, 96)), gap = MulDiv(4, g.dpi, 96);
     const int bx = left + (sw - 2 * bs - gap) / 2, by = (H - bs) / 2;
     g.navPrev = {bx, by, bx + bs, by + bs};
     g.navNext = {bx + bs + gap, by, bx + 2 * bs + gap, by + bs};
     const bool any = !g.d->hunks.empty() || !g.d->choices.empty();
-    const COLORREF arrow = any ? g.pal.faceText : blend(g.pal.faceText, face, 35);
+    const COLORREF arrow = any ? g.pal.faceText : g.pal.faceFaint;
     for (int k = 1; k <= 2; k++) {
         const RECT& r = k == 1 ? g.navPrev : g.navNext;
         const bool hot = any && g.navHover == k, held = hot && g.navPress == k;
-        drawButton3D(dc, r, held ? BTN_PRESSED : hot ? BTN_HOT : BTN_NORMAL, g.pal, 0);
-        drawGlyph(dc, r, k == 1 ? GLYPH_UP : GLYPH_DOWN, arrow, arrow, held);
+        drawButton(dc, r, held ? BTN_PRESSED : hot ? BTN_HOT : BTN_NORMAL, g.pal, 0);
+        drawGlyph(dc, glyphBox(r), k == 1 ? GLYPH_UP : GLYPH_DOWN, arrow, arrow, false);
     }
 }
 
@@ -1695,12 +1741,12 @@ void paintStatus(HWND hwnd) {
     SetBkColor(dc, g.pal.face);
     ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &rc, L"", 0, nullptr);
     RECT line = {rc.left, rc.top, rc.right, rc.top + 1};
-    SetBkColor(dc, blend(g.pal.faceText, g.pal.face, 20));
+    SetBkColor(dc, g.pal.border);
     ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &line, L"", 0, nullptr);
     HGDIOBJ old = SelectObject(dc, g.uiFont);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, g.pal.faceText);
-    int pad = MulDiv(10, g.dpi, 96);
+    int pad = MulDiv(8, g.dpi, 96);
     RECT t = {rc.left + pad, rc.top + 1, rc.right - pad, rc.bottom};
     DrawTextW(dc, g.statusRight.c_str(), (int)g.statusRight.size(), &t,
               DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -1708,16 +1754,15 @@ void paintStatus(HWND hwnd) {
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     paintTitle(dc);
     paintTabs(dc);
+    paintDockSplits(dc);
     if (!IsRectEmpty(&g.sideSplitRect)) {
         const RECT& sr = g.sideSplitRect;
         fillRect(dc, sr.left, sr.top, sr.right, sr.bottom, g.pal.face);
-        fillRect(dc, sr.left, sr.top, sr.left + 1, sr.bottom, g.pal.dark ? blend(RGB(255, 255, 255), g.pal.face, 18) : RGB(255, 255, 255));
-        fillRect(dc, sr.right - 1, sr.top, sr.right, sr.bottom, g.pal.border);
-        // A grip in the middle: three small raised squares.
+        // A grip in the middle: three small squares.
         const int cx = (sr.left + sr.right) / 2, cy = (sr.top + sr.bottom) / 2, k = std::max(2, MulDiv(2, g.dpi, 96));
         for (int n = -1; n <= 1; n++) {
             int y = cy + n * 3 * k;
-            fillRect(dc, cx - k / 2, y, cx - k / 2 + k, y + k, blend(g.pal.faceText, g.pal.face, 45));
+            fillRect(dc, cx - k / 2, y, cx - k / 2 + k, y + k, g.pal.faceFaint);
         }
     }
     if (g.diffOn) {
@@ -1931,8 +1976,8 @@ void doCopy() {
     }
     u64 n = selMax() - selMin();
     if (n > kMaxClipboard) {
-        MessageBoxW(g.frame, L"The selection is too large for the clipboard (limit 256 MB).", kAppName,
-                    MB_OK | MB_ICONINFORMATION);
+        msgBox(g.frame, L"The selection is too large for the clipboard (limit 256 MB).", kAppName,
+               MB_OK | MB_ICONINFORMATION);
         return;
     }
     setClipboard(fromDocBytes(g.d->doc.text(selMin(), n)), false);
@@ -2316,6 +2361,7 @@ bool replaceFile(const std::wstring& tmp, const std::wstring& path, DWORD& err) 
 }
 
 bool saveTo(const std::wstring& path) {
+    const bool wasUntitled = g.d->path.empty();
     HCURSOR oldCur = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
     std::wstring tmp = path + L".jn-tmp";
     DWORD err = 0;
@@ -2382,7 +2428,9 @@ bool saveTo(const std::wstring& path) {
     }
     noteDiskState();
     addRecent(path);
-    termFollowFile();  // an Untitled file got a folder
+    // An Untitled file got a folder: its terminal was in the home folder, a new one starts next to the file.
+    if (wasUntitled && g.term) termClose((UINT_PTR)g.d);
+    termFollowFile();
     SetCursor(oldCur);
     refresh(false);
     return true;
@@ -2412,7 +2460,7 @@ bool cmdSave() {
 bool confirmDiscard() {
     if (!g.d->doc.modified()) return true;
     std::wstring msg = L"Do you want to save changes to " + fileNameOf(g.d->path) + L"?";
-    int r = MessageBoxW(g.frame, msg.c_str(), kAppName, MB_YESNOCANCEL | MB_ICONWARNING);
+    int r = msgBox(g.frame, msg.c_str(), kAppName, MB_YESNOCANCEL | MB_ICONWARNING);
     if (r == IDYES) return cmdSave();
     return r == IDNO;
 }
@@ -2565,7 +2613,7 @@ void paintDiff(HWND hwnd) {
     HBITMAP bmp = CreateCompatibleBitmap(wdc, W, H);
     HGDIOBJ oldBmp = SelectObject(dc, bmp);
     const COLORREF bg = g.pal.bg, fg = g.pal.fg;
-    const COLORREF dim = blend(fg, bg, 45);
+    const COLORREF dim = g.pal.dim;
     fillRect(dc, 0, 0, W, H, bg);
     SetBkMode(dc, TRANSPARENT);
 
@@ -2708,14 +2756,14 @@ void paintStrip(HWND hwnd) {
             const double a0 = y(ra), a1 = y(ra + sl.aCount), b0 = y(rb), b1 = y(rb + sl.bCount);
             if (std::max(a1, b1) < -g.ch || std::min(a0, b0) > H + g.ch) continue;
             const bool settled = sl.choice == kUseDepot;
-            const COLORREF col = settled ? blend(fg, bg, 45) : sl.choice == kUseBoth ? kAdded
+            const COLORREF col = settled ? g.pal.dim : sl.choice == kUseBoth ? g.pal.added
                                                                 : changeColor(sl.aCount, sl.bCount);
             drawDiffBand(dc, W, (float)a0, (float)a1, (float)b0, (float)b1, settled ? fillTintOf(col) : tintOf(col),
                          edgeOf(col), (float)edgeW());
 
-            // The three choices as 3D buttons, centred on the band. The one in
-            // effect stays pushed in, like a toggle.
-            const int bs = MulDiv(18, g.dpi, 96), bgap = MulDiv(4, g.dpi, 96);
+            // The three choices as buttons, centred on the band. The one in
+            // effect is tinted and outlined in its colour, like a toggle that is on.
+            const int bs = MulDiv(20, g.dpi, 96), bgap = MulDiv(4, g.dpi, 96);
             int cy = (int)std::lround((std::min(a0, b0) + std::max(a1, b1)) / 2);
             if (cy < bs || cy > H - bs) continue;
             const int total = 3 * bs + 2 * bgap;
@@ -2727,15 +2775,15 @@ void paintStrip(HWND hwnd) {
                     HGDIOBJ of = SelectObject(dc, g.uiFont);
                     TEXTMETRICW tm;
                     GetTextMetricsW(dc, &tm);
-                    const int lh = tm.tmHeight, px = MulDiv(1, g.dpi, 96), lines = o.detail.empty() ? 1 : 2;
-                    int ty = cy - bs / 2 - 3 * px - lines * lh;
+                    const int lh = tm.tmHeight, lines = o.detail.empty() ? 1 : 2;
+                    int ty = cy - bs / 2 - MulDiv(3, g.dpi, 96) - lines * lh;
                     SetBkMode(dc, TRANSPARENT);
-                    RECT r1 = {2 * px, ty, W - 2 * px, ty + lh};
+                    RECT r1 = {MulDiv(2, g.dpi, 96), ty, W - MulDiv(2, g.dpi, 96), ty + lh};
                     SetTextColor(dc, fg);
                     DrawTextW(dc, o.who.c_str(), -1, &r1, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
                     if (lines == 2) {
-                        RECT r2 = {2 * px, ty + lh, W - 2 * px, ty + 2 * lh};
-                        SetTextColor(dc, blend(fg, bg, 60));
+                        RECT r2 = {MulDiv(2, g.dpi, 96), ty + lh, W - MulDiv(2, g.dpi, 96), ty + 2 * lh};
+                        SetTextColor(dc, g.pal.dim);
                         DrawTextW(dc, o.detail.c_str(), -1, &r2, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
                     }
                     SelectObject(dc, of);
@@ -2743,7 +2791,7 @@ void paintStrip(HWND hwnd) {
             }
             const int order[3] = {kUseDepot, kUseBoth, kKeepYours};
             const Glyph glyphs[3] = {GLYPH_LEFT, GLYPH_BOTH, GLYPH_RIGHT};
-            const COLORREF tints[3] = {kDepotCol, kAdded, kYoursCol};
+            const COLORREF tints[3] = {g.pal.depot, g.pal.added, g.pal.yours};
             for (int k = 0; k < 3; k++) {
                 const int choice = order[k];
                 RECT r = {x, cy - bs / 2, x + bs, cy - bs / 2 + bs};
@@ -2751,9 +2799,9 @@ void paintStrip(HWND hwnd) {
                 const bool held = hot && g.pressHunk == (int)i && g.pressChoice == choice;
                 const bool on = sl.choice == choice;
                 ButtonState st = held ? BTN_PRESSED : on ? (hot ? BTN_LATCHED_HOT : BTN_LATCHED) : hot ? BTN_HOT : BTN_NORMAL;
-                drawButton3D(dc, r, st, g.pal, tints[k]);
-                drawGlyph(dc, r, glyphs[k], choice == kKeepYours ? kYoursCol : kDepotCol, kYoursCol,
-                          held || on);
+                drawButton(dc, r, st, g.pal, tints[k]);
+                drawGlyph(dc, glyphBox(r), glyphs[k], choice == kKeepYours ? g.pal.yours : g.pal.depot, g.pal.yours,
+                          false);
                 g.icons.push_back({r, (int)i, choice});
                 x += bs + bgap;
             }
@@ -2893,12 +2941,12 @@ bool runVcs(const std::wstring& cmd) {
     SetCursor(old);
     if (!r.started) {
         std::wstring msg = L"Could not run:\n\n" + cmd + L"\n\nMake sure the tool is installed and on PATH.";
-        MessageBoxW(g.frame, msg.c_str(), kAppName, MB_OK | MB_ICONERROR);
+        msgBox(g.frame, msg.c_str(), kAppName, MB_OK | MB_ICONERROR);
         return false;
     }
     if (r.timedOut || r.exitCode != 0) {
         std::wstring msg = cmd + L"\n\n" + (r.timedOut ? L"The command timed out.\n\n" : L"") + widenUtf8(r.out);
-        MessageBoxW(g.frame, msg.c_str(), kAppName, MB_OK | MB_ICONERROR);
+        msgBox(g.frame, msg.c_str(), kAppName, MB_OK | MB_ICONERROR);
         return false;
     }
     return true;
@@ -2964,7 +3012,7 @@ INT_PTR CALLBACK commitProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
                 any = any || d->checked[i];
             }
             if (!any) {
-                MessageBoxW(dlg, L"Tick at least one file to submit.", kAppName, MB_OK | MB_ICONINFORMATION);
+                msgBox(dlg, L"Tick at least one file to submit.", kAppName, MB_OK | MB_ICONINFORMATION);
                 return TRUE;
             }
             int len = GetWindowTextLengthW(GetDlgItem(dlg, IDC_MSG));
@@ -2972,7 +3020,7 @@ INT_PTR CALLBACK commitProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
             GetDlgItemTextW(dlg, IDC_MSG, &m[0], len + 1);
             m.resize((size_t)len);
             if (m.find_first_not_of(L" \t\r\n") == std::wstring::npos) {
-                MessageBoxW(dlg, L"Please enter a description.", kAppName, MB_OK | MB_ICONINFORMATION);
+                msgBox(dlg, L"Please enter a description.", kAppName, MB_OK | MB_ICONINFORMATION);
                 return TRUE;
             }
             d->message = m;
@@ -3132,26 +3180,28 @@ void refreshAllTabsVcs() {
     invalidateTabs();
 }
 
-void vcsCommit() {
+// `p4Change` is the Perforce changelist to submit ("" or "default" for the
+// default one); Git commits the changed files. True when something went in.
+bool vcsSubmit(HWND owner, const std::wstring& p4Change) {
     const bool git = g.d->vcs.kind == VcsKind::Git;
-    if (!vcsReady(true)) return;
+    if (!vcsReady(true)) return false;
     SubmitDlg d;
     if (git) {
         d.title = L"Commit Changes";
         std::vector<std::wstring> paths;
         gitChanges(d.files, paths, false);
         if (d.files.empty()) {
-            MessageBoxW(g.frame, L"There are no changes to commit.", kAppName, MB_OK | MB_ICONINFORMATION);
-            return;
+            msgBox(owner, L"There are no changes to commit.", kAppName, MB_OK | MB_ICONINFORMATION);
+            return false;
         }
         d.checked.assign(d.files.size(), true);
-        if (DialogBoxParamW(g.inst, MAKEINTRESOURCEW(IDD_COMMIT), g.frame, commitProc, (LPARAM)&d) != 1) return;
+        if (DialogBoxParamW(g.inst, MAKEINTRESOURCEW(IDD_COMMIT), owner, commitProc, (LPARAM)&d) != 1) return false;
         // The message goes through a temp file so quotes and newlines survive.
         wchar_t dir[MAX_PATH], file[MAX_PATH];
-        if (!GetTempPathW(MAX_PATH, dir) || !GetTempFileNameW(dir, L"jn", 0, file)) return;
+        if (!GetTempPathW(MAX_PATH, dir) || !GetTempFileNameW(dir, L"jn", 0, file)) return false;
         std::string bytes = toUtf8(d.message);
         HANDLE h = CreateFileW(file, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return;
+        if (h == INVALID_HANDLE_VALUE) return false;
         DWORD put = 0;
         WriteFile(h, bytes.data(), (DWORD)bytes.size(), &put, nullptr);
         CloseHandle(h);
@@ -3164,25 +3214,25 @@ void vcsCommit() {
         SetCursor(old);
         DeleteFileW(file);
         if (!r.started || r.timedOut || r.exitCode != 0) {
-            MessageBoxW(g.frame, (L"Commit failed.\n\n" + widenUtf8(r.out)).c_str(), kAppName, MB_OK | MB_ICONERROR);
-            return;
+            msgBox(owner, (L"Commit failed.\n\n" + widenUtf8(r.out)).c_str(), kAppName, MB_OK | MB_ICONERROR);
+            return false;
         }
         g.d->choices.clear();
         refreshAllTabsVcs();
-        return;
+        return true;
     }
 
-    const std::wstring change = g.d->vcs.change.empty() ? L"default" : g.d->vcs.change;
+    const std::wstring change = p4Change.empty() ? L"default" : p4Change;
     const bool numbered = change != L"default";
     std::string spec = vcsOutput(p4Cmd() + L" change -o" + (numbered ? L" " + change : L""));
     if (spec.empty()) {
         runVcs(p4Cmd() + L" change -o " + change);  // shows the error
-        return;
+        return false;
     }
     std::vector<std::string> lines = specFiles(spec);
     if (lines.empty()) {
-        MessageBoxW(g.frame, L"This changelist has no files.", kAppName, MB_OK | MB_ICONINFORMATION);
-        return;
+        msgBox(owner, L"This changelist has no files.", kAppName, MB_OK | MB_ICONINFORMATION);
+        return false;
     }
     d.title = numbered ? L"Submit Changelist " + change : L"Submit Default Changelist";
     for (const std::string& l : lines) {
@@ -3196,7 +3246,7 @@ void vcsCommit() {
         std::string desc = specDescription(spec);
         if (desc != "<enter description here>") d.message = crlfText(desc);
     }
-    if (DialogBoxParamW(g.inst, MAKEINTRESOURCEW(IDD_COMMIT), g.frame, commitProc, (LPARAM)&d) != 1) return;
+    if (DialogBoxParamW(g.inst, MAKEINTRESOURCEW(IDD_COMMIT), owner, commitProc, (LPARAM)&d) != 1) return false;
 
     std::vector<std::string> keep, leave;
     for (size_t i = 0; i < lines.size(); i++) (d.checked[i] ? keep : leave).push_back(lines[i]);
@@ -3208,7 +3258,7 @@ void vcsCommit() {
         for (const std::string& l : leave) cmd += L" " + quoted(widenUtf8(specFilePath(l)));
         if (!runVcs(cmd)) {
             SetCursor(old);
-            return;
+            return false;
         }
         spec = vcsOutput(p4Cmd() + L" change -o " + change);
     }
@@ -3218,9 +3268,9 @@ void vcsCommit() {
     RunResult r = runProcess(p4Cmd() + L" change -i", dirOf(g.d->path), 30000, true, 1u << 20, newSpec);
     SetCursor(old);
     if (!r.started || r.timedOut || r.exitCode != 0) {
-        MessageBoxW(g.frame, (L"Could not save the changelist.\n\n" + widenUtf8(r.out)).c_str(), kAppName,
-                    MB_OK | MB_ICONERROR);
-        return;
+        msgBox(owner, (L"Could not save the changelist.\n\n" + widenUtf8(r.out)).c_str(), kAppName,
+               MB_OK | MB_ICONERROR);
+        return false;
     }
     std::wstring num = change;
     if (!numbered) {  // "Change 1234 created with 2 open file(s)."
@@ -3229,17 +3279,24 @@ void vcsCommit() {
         for (size_t i = p == std::string::npos ? r.out.size() : p + 7; i < r.out.size() && isdigit((unsigned char)r.out[i]); i++)
             num += (wchar_t)r.out[i];
         if (num.empty()) {
-            MessageBoxW(g.frame, (L"Unexpected answer from p4 change:\n\n" + widenUtf8(r.out)).c_str(), kAppName,
-                        MB_OK | MB_ICONERROR);
-            return;
+            msgBox(owner, (L"Unexpected answer from p4 change:\n\n" + widenUtf8(r.out)).c_str(), kAppName,
+                   MB_OK | MB_ICONERROR);
+            return false;
         }
     }
-    if (!runVcs(p4Cmd() + L" submit -c " + num)) return;
-    g.d->choices.clear();
-    // Submitting makes the file read-only again and may rewrite keywords.
-    openPath(g.d->path, true);
+    // Was the file in front part of it? (Asked before the submit changes the answer.)
+    const bool mine = g.d->vcs.opened && (g.d->vcs.change.empty() ? std::wstring(L"default") : g.d->vcs.change) == change;
+    if (!runVcs(p4Cmd() + L" submit -c " + num)) return false;
+    if (mine) {
+        g.d->choices.clear();
+        // Submitting makes the file read-only again and may rewrite keywords.
+        openPath(g.d->path, true);
+    }
     refreshAllTabsVcs();  // the other files of the changelist, too
+    return true;
 }
+
+void vcsCommit() { vcsSubmit(g.frame, g.d->vcs.change); }
 
 // ---- File History: every revision, diff against any, get any
 
@@ -3262,8 +3319,6 @@ std::wstring firstLine(const std::wstring& s) {
     size_t n = s.find_first_of(L"\r\n");
     return n == std::wstring::npos ? s : s.substr(0, n);
 }
-
-int historySelection(HWND dlg) { return ListView_GetNextItem(GetDlgItem(dlg, IDC_H_LIST), -1, LVNI_SELECTED); }
 
 void diffAgainstRevision(const Revision& r) {
     const bool p4 = g.d->vcs.kind == VcsKind::Perforce;
@@ -3296,7 +3351,7 @@ bool getRevision(HWND owner, const Revision& r) {
         msg += L"\n\nThe file is checked out: it is reverted first, so your changes to it are lost.";
     else if (localChanges)
         msg += L"\n\nYour changes to it are lost.";
-    if (MessageBoxW(owner, msg.c_str(), L"Get Revision", MB_OKCANCEL | (localChanges ? MB_ICONWARNING : MB_ICONQUESTION)) != IDOK)
+    if (msgBox(owner, msg.c_str(), L"Get Revision", MB_OKCANCEL | (localChanges ? MB_ICONWARNING : MB_ICONQUESTION)) != IDOK)
         return false;
     HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
     bool ok = true;
@@ -3316,7 +3371,7 @@ bool getRevision(HWND owner, const Revision& r) {
             ok = ok && replaceFile(g.d->path + L".jn-tmp", g.d->path, e2);
             if (!ok) DeleteFileW((g.d->path + L".jn-tmp").c_str());
         }
-        if (!ok) MessageBoxW(owner, (L"Could not get " + what + L".\n\n" + err).c_str(), kAppName, MB_OK | MB_ICONERROR);
+        if (!ok) msgBox(owner, (L"Could not get " + what + L".\n\n" + err).c_str(), kAppName, MB_OK | MB_ICONERROR);
     }
     SetCursor(old);
     if (!ok) return false;
@@ -3327,158 +3382,808 @@ bool getRevision(HWND owner, const Revision& r) {
     return true;
 }
 
-INT_PTR CALLBACK historyProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
+// ---- a one-line question
+
+struct InputDlg {
+    const wchar_t* title;
+    const wchar_t* label;
+    std::wstring value;
+};
+
+INT_PTR CALLBACK inputProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
     if (INT_PTR br = dialogTheme(dlg, msg, wp, lp)) return br;
     switch (msg) {
     case WM_INITDIALOG: {
-        const bool p4 = g.d->vcs.kind == VcsKind::Perforce;
-        SetDlgItemTextW(dlg, IDC_H_TITLE, g.d->path.c_str());
-        HWND lv = GetDlgItem(dlg, IDC_H_LIST);
-        ListView_SetExtendedListViewStyle(lv, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-        RECT rc;
-        GetClientRect(lv, &rc);
-        const int w = rc.right - GetSystemMetrics(SM_CXVSCROLL);
-        struct Col { const wchar_t* name; int pct; };
-        const Col cols[] = {{p4 ? L"Rev" : L"Commit", 9}, {p4 ? L"Change" : L"Author", p4 ? 9 : 16}, {L"Date", 17},
-                            {p4 ? L"User" : L"", p4 ? 12 : 0}, {L"Action", 9}, {L"Description", p4 ? 44 : 49}};
-        int ci = 0;
-        for (const Col& c : cols) {
-            if (!c.pct) continue;
-            LVCOLUMNW col = {};
-            col.mask = LVCF_TEXT | LVCF_WIDTH;
-            col.pszText = (LPWSTR)c.name;
-            col.cx = w * c.pct / 100;
-            ListView_InsertColumn(lv, ci++, &col);
-        }
-        int sel = 0;
-        for (size_t i = 0; i < g_history.size(); i++) {
-            const Revision& r = g_history[i];
-            std::wstring cells[] = {p4 ? L"#" + r.rev : r.rev, p4 ? r.change : r.user, formatTime(r.time), r.user, r.action,
-                                    firstLine(r.desc)};
-            LVITEMW it = {};
-            it.mask = LVIF_TEXT;
-            it.iItem = (int)i;
-            it.pszText = (LPWSTR)cells[0].c_str();
-            ListView_InsertItem(lv, &it);
-            int sub = 1;
-            for (int k = 1; k < 6; k++) {
-                if (!p4 && k == 3) continue;  // Git: the author is already in column 2
-                ListView_SetItemText(lv, (int)i, sub++, (LPWSTR)cells[k].c_str());
-            }
-            if (r.spec == g.d->baseSpec) sel = (int)i;  // the one being diffed against
-        }
-        if (!g_history.empty()) {
-            ListView_SetItemState(lv, sel, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-            ListView_EnsureVisible(lv, sel, FALSE);
-        }
-        EnableWindow(GetDlgItem(dlg, IDC_H_LATEST), !g.d->baseSpec.empty());
-        SetFocus(lv);
-        return FALSE;
+        SetWindowLongPtrW(dlg, DWLP_USER, lp);
+        InputDlg* d = (InputDlg*)lp;
+        SetWindowTextW(dlg, d->title);
+        SetDlgItemTextW(dlg, IDC_INPUT_LABEL, d->label);
+        SetDlgItemTextW(dlg, IDC_INPUT_TEXT, d->value.c_str());
+        SendDlgItemMessageW(dlg, IDC_INPUT_TEXT, EM_SETSEL, 0, -1);
+        return TRUE;
     }
-    case WM_NOTIFY: {
-        NMHDR* nm = (NMHDR*)lp;
-        if (nm->idFrom != IDC_H_LIST) break;
-        if (nm->code == LVN_ITEMCHANGED) {
-            int i = historySelection(dlg);
-            std::wstring d;
-            if (i >= 0 && (size_t)i < g_history.size()) {
-                const Revision& r = g_history[(size_t)i];
-                d = r.desc;
-                // Edit controls need \r\n line breaks.
-                std::wstring out;
-                for (wchar_t c : d) {
-                    if (c == L'\n') out += L'\r';
-                    out += c;
-                }
-                d = out;
-            }
-            SetDlgItemTextW(dlg, IDC_H_DESC, d.c_str());
-        } else if (nm->code == NM_DBLCLK || nm->code == LVN_ITEMACTIVATE) {
-            PostMessageW(dlg, WM_COMMAND, IDC_H_DIFF, 0);
-        }
-        break;
-    }
-    case WM_COMMAND: {
-        int i = historySelection(dlg);
-        const bool have = i >= 0 && (size_t)i < g_history.size();
-        switch (LOWORD(wp)) {
-        case IDC_H_DIFF:
-            if (have) {
-                Revision r = g_history[(size_t)i];
-                EndDialog(dlg, 1);
-                diffAgainstRevision(r);
-            }
-            return TRUE;
-        case IDC_H_GET:
-            if (have && getRevision(dlg, g_history[(size_t)i])) EndDialog(dlg, 1);
-            return TRUE;
-        case IDC_H_LATEST:
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDOK) {
+            InputDlg* d = (InputDlg*)GetWindowLongPtrW(dlg, DWLP_USER);
+            const int len = GetWindowTextLengthW(GetDlgItem(dlg, IDC_INPUT_TEXT));
+            std::wstring v((size_t)len + 1, L'\0');
+            GetDlgItemTextW(dlg, IDC_INPUT_TEXT, &v[0], len + 1);
+            v.resize((size_t)len);
+            d->value = v;
             EndDialog(dlg, 1);
-            diffAgainstLatest();
             return TRUE;
-        case IDOK:
-            PostMessageW(dlg, WM_COMMAND, IDC_H_DIFF, 0);
+        }
+        if (LOWORD(wp) == IDCANCEL) {
+            EndDialog(dlg, 0);
             return TRUE;
-        case IDCANCEL: EndDialog(dlg, 0); return TRUE;
         }
         break;
-    }
     }
     return FALSE;
 }
 
-void cmdHistory() {
-    if (g.d->vcs.kind == VcsKind::None || g.d->vcs.toolMissing || g.d->path.empty()) {
-        MessageBeep(MB_OK);
-        return;
-    }
-    std::wstring err;
-    HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-    const bool ok = fileHistory(g.d->path, g.d->vcs.kind, g_history, err);
-    SetCursor(old);
-    if (!ok) {
-        MessageBoxW(g.frame, (L"No history for " + fileNameOf(g.d->path) + L".\n\n" + err).c_str(), kAppName,
-                    MB_OK | MB_ICONINFORMATION);
-        return;
-    }
-    DialogBoxParamW(g.inst, MAKEINTRESOURCEW(IDD_HISTORY), g.frame, historyProc, 0);
+// Asks for one line of text; `value` is what the box starts with and what
+// comes back (trimmed). False when cancelled.
+bool inputBox(HWND owner, const wchar_t* title, const wchar_t* label, std::wstring& value) {
+    InputDlg d = {title, label, value};
+    if (DialogBoxParamW(g.inst, MAKEINTRESOURCEW(IDD_INPUT), owner, inputProc, (LPARAM)&d) != 1) return false;
+    const size_t a = d.value.find_first_not_of(L" \t"), b = d.value.find_last_not_of(L" \t");
+    value = a == std::wstring::npos ? std::wstring() : d.value.substr(a, b - a + 1);
+    return true;
 }
 
-// Lists every file in the changelist of the open file (Git: every changed
-// file) so one can be opened here, or all of them at once.
-// Opens every file in the changelist of the open file (Git: every changed
-// file) as tabs.
-void cmdChangelistFiles() {
-    if (g.d->vcs.kind == VcsKind::None || g.d->vcs.toolMissing || g.d->path.empty()) return;
-    std::vector<std::wstring> paths;
-    HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-    if (g.d->vcs.kind == VcsKind::Git) {
-        std::vector<std::wstring> shown, rel;
-        gitChanges(shown, rel, true);
-        std::wstring top = gitTop();
-        for (std::wstring& p : rel) {
-            for (wchar_t& c : p)
-                if (c == L'/') c = L'\\';
-            paths.push_back(top + L"\\" + p);
-        }
-    } else {
-        const std::wstring change = g.d->vcs.change.empty() ? L"default" : g.d->vcs.change;
-        std::vector<std::string> depot = ztagAll(vcsOutput(p4Cmd() + L" -ztag opened -c " + change), "depotFile");
-        if (!depot.empty()) {
-            std::wstring cmd = p4Cmd() + L" -ztag where";
-            for (const std::string& f : depot) cmd += L" " + quoted(widenUtf8(f));
-            for (const std::string& p : ztagAll(vcsOutput(cmd), "path")) paths.push_back(widenUtf8(p));
+// ---- Changelists: what is checked out and where; move, open, revert, submit
+//
+// Perforce: the workspace's pending changelists and the files open in each.
+// Git: the changed files, and the untracked ones, as two lists.
+
+struct ClFile {
+    std::wstring name;    // Perforce: depot path. Git: path inside the repository
+    std::wstring action;  // edit, add, delete ... / Git's two status letters
+    std::wstring local;   // on disk. Git: always known. Perforce: asked for when needed
+};
+
+struct ClList {
+    std::wstring id;  // Perforce: "default" or the number. Git: "changes" / "untracked"
+    std::wstring title;
+    std::vector<ClFile> files;
+};
+
+// One line of the tree: a changelist, or one of its files.
+struct ClRow {
+    int list;  // index into ClState::lists
+    int file;  // index into that list's files; -1 for the changelist's own line
+};
+
+struct ClState {
+    bool git = false;
+    std::wstring where;   // the workspace or the repository, shown in the status strip
+    std::wstring top;     // Git: the repository's folder
+    std::wstring cwd;     // where git / p4 are run: the folder of the file the window was opened from
+    std::vector<ClList> lists;
+    std::vector<ClRow> rows;              // the tree as shown, top to bottom
+    std::vector<std::wstring> collapsed;  // ids of the changelists that are folded
+    // A drag in progress: what is being dragged, as (list, file), and the changelist under the mouse.
+    bool dragging = false;
+    std::vector<std::pair<int, int>> dragged;
+    int dropList = -1;
+};
+
+ClState g_cl;
+bool g_clFilling = false;  // the lists are being filled: their notifications are not the user's
+
+// `p4 -ztag` output as records of key and value. A record ends where a key
+// comes round again; a line without "... " continues the value before it
+// (descriptions run over several lines).
+using ZRec = std::vector<std::pair<std::string, std::string>>;
+
+std::string zget(const ZRec& r, const char* key) {
+    for (const auto& kv : r)
+        if (kv.first == key) return kv.second;
+    return std::string();
+}
+
+std::vector<ZRec> ztagRecords(const std::string& out) {
+    std::vector<ZRec> v;
+    ZRec cur;
+    size_t pos = 0;
+    while (pos < out.size()) {
+        size_t eol = out.find('\n', pos);
+        if (eol == std::string::npos) eol = out.size();
+        std::string line = out.substr(pos, eol - pos);
+        pos = eol + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.compare(0, 4, "... ") == 0) {
+            const size_t sp = line.find(' ', 4);
+            const std::string key = sp == std::string::npos ? line.substr(4) : line.substr(4, sp - 4);
+            const std::string val = sp == std::string::npos ? std::string() : line.substr(sp + 1);
+            bool seen = false;
+            for (const auto& kv : cur) seen = seen || kv.first == key;
+            if (seen) {
+                v.push_back(cur);
+                cur.clear();
+            }
+            cur.push_back({key, val});
+        } else if (!cur.empty()) {
+            cur.back().second += "\n" + line;
         }
     }
+    if (!cur.empty()) v.push_back(cur);
+    return v;
+}
+
+// Runs a git / p4 command for the window, showing what went wrong.
+bool clRun(HWND owner, const std::wstring& cmd, const std::wstring& cwd, const std::string& input = std::string(),
+           std::string* out = nullptr) {
+    HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    RunResult r = runProcess(cmd, cwd.empty() ? g_cl.cwd : cwd, 60000, true, 1u << 20, input);
     SetCursor(old);
-    if (paths.empty()) {
-        MessageBoxW(g.frame, L"There are no other files in this changelist.", kAppName, MB_OK | MB_ICONINFORMATION);
+    if (!r.started || r.timedOut || r.exitCode != 0) {
+        std::wstring msg = cmd + L"\n\n";
+        if (!r.started) msg += L"The program could not be started. Make sure it is installed and on PATH.";
+        else msg += (r.timedOut ? std::wstring(L"The command timed out.\n\n") : std::wstring()) + widenUtf8(r.out);
+        msgBox(owner, msg.c_str(), kAppName, MB_OK | MB_ICONERROR);
+        return false;
+    }
+    if (out) *out = r.out;
+    return true;
+}
+
+// The same for a command that takes a list of files: a batch at a time,
+// because a command line has a length limit.
+bool clRunOn(HWND owner, const std::wstring& cmd, const std::vector<std::wstring>& names, const std::wstring& cwd) {
+    for (size_t i = 0; i < names.size(); i += 40) {
+        std::wstring c = cmd;
+        for (size_t k = i; k < names.size() && k < i + 40; k++) c += L" " + quoted(names[k]);
+        if (!clRun(owner, c, cwd)) return false;
+    }
+    return true;
+}
+
+// A change spec without its Files block (a new changelist starts empty).
+std::string specWithoutFiles(const std::string& spec) {
+    size_t p = spec.find("\nFiles:");
+    if (p == std::string::npos) return spec;
+    size_t q = spec.find('\n', p + 1);
+    while (q != std::string::npos && q + 1 < spec.size() && spec[q + 1] == '\t') q = spec.find('\n', q + 1);
+    return spec.substr(0, p + 1) + (q == std::string::npos ? std::string() : spec.substr(q + 1));
+}
+
+// Perforce: a new, empty pending changelist. Returns its number, "" on failure.
+std::wstring clNewChangelist(HWND owner, const std::wstring& desc) {
+    std::string spec;
+    if (!clRun(owner, p4Cmd() + L" change -o", L"", std::string(), &spec)) return L"";
+    std::string out;
+    if (!clRun(owner, p4Cmd() + L" change -i", L"", specWithDescription(specWithoutFiles(spec), desc), &out)) return L"";
+    std::wstring num;  // "Change 1234 created."
+    const size_t p = out.find("Change ");
+    for (size_t i = p == std::string::npos ? out.size() : p + 7; i < out.size() && isdigit((unsigned char)out[i]); i++)
+        num += (wchar_t)out[i];
+    if (num.empty()) msgBox(owner, (L"Unexpected answer from p4 change:\n\n" + widenUtf8(out)).c_str(), kAppName, MB_OK | MB_ICONERROR);
+    return num;
+}
+
+// A git / p4 query for the Changelists panel: its output, or "" on failure.
+std::string clOut(const std::wstring& cmd) {
+    const RunResult r = runProcess(cmd, g_cl.git ? g_cl.top : g_cl.cwd, 30000, false, 8u << 20);
+    return r.started && !r.timedOut && r.exitCode == 0 ? r.out : std::string();
+}
+
+// What the Changelists panel shows, as read from git / p4.
+struct ClData {
+    unsigned gen = 0;
+    std::wstring where;
+    std::vector<ClList> lists;
+};
+
+// Reads the lists from git / p4. Slow (it runs them), and touches nothing of
+// ours: it is also called off the UI thread.
+ClData clRead(bool git, const std::wstring& top, const std::wstring& cwd) {
+    ClData d;
+    const auto out = [&](const std::wstring& cmd) -> std::string {
+        const RunResult r = runProcess(cmd, git ? top : cwd, 30000, false, 8u << 20);
+        return r.started && !r.timedOut && r.exitCode == 0 ? r.out : std::string();
+    };
+    if (git) {
+        d.where = top;
+        ClList changes, untracked;
+        changes.id = L"changes";
+        changes.title = L"Changes";
+        untracked.id = L"untracked";
+        untracked.title = L"Untracked files";
+        // "XY path" per changed file; a rename is "XY old -> new".
+        const std::string st = out(gitCmd() + L" -c core.quotepath=off status --porcelain");
+        size_t pos = 0;
+        while (pos < st.size()) {
+            size_t e = st.find('\n', pos);
+            if (e == std::string::npos) e = st.size();
+            std::string line = st.substr(pos, e - pos);
+            pos = e + 1;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.size() < 4) continue;
+            std::string path = line.substr(3);
+            const size_t arrow = path.find(" -> ");
+            if (arrow != std::string::npos) path = path.substr(arrow + 4);
+            if (path.size() >= 2 && path.front() == '"' && path.back() == '"') path = path.substr(1, path.size() - 2);
+            ClFile f;
+            f.name = widenUtf8(path);
+            f.action = widenUtf8(line.substr(0, 2));
+            std::wstring p = f.name;
+            for (wchar_t& ch : p)
+                if (ch == L'/') ch = L'\\';
+            f.local = top + L"\\" + p;
+            (f.action == L"??" ? untracked : changes).files.push_back(f);
+        }
+        d.lists.push_back(changes);
+        d.lists.push_back(untracked);
+    } else {
+        const std::vector<std::string> cn = ztagAll(out(p4Cmd() + L" -ztag info"), "clientName");
+        const std::wstring client = cn.empty() ? std::wstring() : widenUtf8(cn[0]);
+        d.where = client.empty() ? std::wstring(L"Perforce") : L"Workspace  " + client;
+        ClList def;
+        def.id = L"default";
+        def.title = L"Default changelist";
+        d.lists.push_back(def);
+        if (!client.empty() && client != L"*unknown*") {
+            for (const ZRec& r : ztagRecords(out(p4Cmd() + L" -ztag changes -l -s pending -c " + quoted(client)))) {
+                ClList l;
+                l.id = widenUtf8(zget(r, "change"));
+                if (l.id.empty()) continue;
+                std::wstring desc = widenUtf8(zget(r, "desc"));
+                const size_t a = desc.find_first_not_of(L" \t\r\n");
+                desc = a == std::wstring::npos ? std::wstring() : desc.substr(a);
+                l.title = l.id + L"   " + firstLine(desc);
+                d.lists.push_back(l);
+            }
+        }
+        for (const ZRec& r : ztagRecords(out(p4Cmd() + L" -ztag opened"))) {
+            ClFile f;
+            f.name = widenUtf8(zget(r, "depotFile"));
+            f.action = widenUtf8(zget(r, "action"));
+            if (f.name.empty()) continue;
+            const std::wstring ch = widenUtf8(zget(r, "change"));
+            size_t into = d.lists.size();
+            for (size_t i = 0; i < d.lists.size(); i++)
+                if (d.lists[i].id == ch) into = i;
+            if (into == d.lists.size()) {  // a changelist the listing above did not have
+                ClList l;
+                l.id = ch;
+                l.title = ch;
+                d.lists.push_back(l);
+            }
+            d.lists[into].files.push_back(f);
+        }
+    }
+    return d;
+}
+
+// Reads the lists afresh, waiting for them.
+void clLoad() {
+    ClState& c = g_cl;
+    HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    ClData d = clRead(c.git, c.top, c.cwd);
+    SetCursor(old);
+    c.where = d.where;
+    c.lists = std::move(d.lists);
+}
+
+// ---- Workspace Files: every file source control manages below a folder
+//
+// Perforce: what the workspace has (p4 have), with what the disk says about
+// each file: missing, or writable although it is not checked out. Writable
+// files that are not checked out are then compared with the depot, which
+// finds the ones changed outside any changelist. Git: the tracked files, the
+// changed ones and the untracked ones.
+//
+// A workspace can hold hundreds of thousands of files, so the list is read on
+// a background thread, kept compact (UTF-8 paths below the root) and shown in
+// a list that only asks for the rows on screen.
+
+const unsigned char kWsOpened = 1,     // checked out (in a changelist)
+                    kWsWritable = 2,   // on disk without the read-only flag
+                    kWsMissing = 4,    // not on disk
+                    kWsModified = 8,   // differs from the depot / from HEAD
+                    kWsUntracked = 16, // Git: not tracked
+                    kWsUnchecked = 32; // writable and not checked out, but not compared with the depot
+
+struct WsFile {
+    std::string rel;  // path below the root: UTF-8, backslashes
+    unsigned char flags = 0;
+    int extra = -1;   // checked-out files: index into the extras
+};
+
+struct WsExtra {
+    std::wstring action, change;
+};
+
+// What the background load hands to the window.
+struct WsData {
+    unsigned gen = 0;
+    bool git = false;
+    std::wstring root;  // the folder listed, without a slash at the end
+    std::vector<WsFile> files;
+    std::vector<WsExtra> extras;
+    std::wstring note;  // why the list is empty or incomplete
+};
+
+// The result of comparing with the depot, which arrives later.
+struct WsMarks {
+    unsigned gen = 0;
+    std::vector<int> modified, unchecked;  // indices into the files
+};
+
+const UINT WM_APP_WSDATA = WM_APP + 60, WM_APP_WSMARKS = WM_APP + 61;
+std::atomic<unsigned> g_wsGen{0};  // which load is current; older ones are dropped when they arrive
+
+std::string wsLower(std::string s) {
+    for (char& ch : s)
+        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+    return s;
+}
+
+// Fuzzy match, as in an editor's "go to file". The characters of `q` (lower
+// case) must all appear in `s` from `from` on, in that order, but not
+// necessarily next to each other. Returns how good the match is (higher is
+// better, never below zero) or -1 when there is none: runs of matching characters and matches
+// at the start of a word (after a slash, _ - . or a space, or a capital after
+// a small letter) count for more; a late start and a long text count against.
+template <class Str>
+int fuzzyScore(const Str& s, size_t from, const Str& q) {
+    const size_t n = s.size(), m = q.size();
+    if (m == 0) return 0;
+    if (from > n || n - from < m) return -1;
+    int score = 0, run = 0;
+    size_t qi = 0, first = n;
+    for (size_t i = from; i < n && qi < m; i++) {
+        const unsigned c = (unsigned)s[i];
+        const unsigned low = c >= 'A' && c <= 'Z' ? c + 32 : c;
+        if (low != (unsigned)q[qi]) {
+            run = 0;
+            continue;
+        }
+        const unsigned prev = i > from ? (unsigned)s[i - 1] : (unsigned)'\\';
+        const bool wordStart = prev == '\\' || prev == '/' || prev == '_' || prev == '-' || prev == '.' || prev == ' ' ||
+                               (c >= 'A' && c <= 'Z' && prev >= 'a' && prev <= 'z');
+        score += 1 + (wordStart ? 8 : 0) + (run > 0 ? 4 + 2 * std::min(run, 4) : 0);
+        run++;
+        if (first == n) first = i;
+        qi++;
+    }
+    if (qi < m) return -1;
+    return 100 + score - (int)std::min<size_t>(first - from, 20) - (int)std::min<size_t>((n - from) / 4, 30);
+}
+
+// Where `q` (lower case) occurs in `s` from `from` on as one run, ignoring the
+// case of ASCII letters; npos when it does not.
+template <class Str>
+size_t findNoCase(const Str& s, size_t from, const Str& q) {
+    const size_t n = s.size(), m = q.size();
+    if (m == 0) return from <= n ? from : Str::npos;
+    for (size_t i = from; i + m <= n; i++) {
+        size_t k = 0;
+        while (k < m) {
+            const unsigned c = (unsigned)s[i + k];
+            if ((c >= 'A' && c <= 'Z' ? c + 32 : c) != (unsigned)q[k]) break;
+            k++;
+        }
+        if (k == m) return i;
+    }
+    return Str::npos;
+}
+
+// One search word against a path. Best: the word as it stands in the file
+// name; then its letters in order in the file name; then anywhere in the
+// path. A word with a slash in it is matched against the whole path.
+int fuzzyPathScore(const std::string& rel, const std::string& word) {
+    const size_t slash = rel.find_last_of('\\');
+    const size_t name = slash == std::string::npos ? 0 : slash + 1;
+    if (word.find('\\') == std::string::npos) {
+        const size_t at = findNoCase(rel, name, word);
+        if (at != std::string::npos) return 3000 + (at == name ? 300 : 0) - (int)std::min<size_t>(rel.size() - name, 200);
+        const int s = fuzzyScore(rel, name, word);
+        if (s >= 0) return 2000 + s;
+    }
+    const size_t at = findNoCase(rel, 0, word);
+    if (at != std::string::npos) return 1000 - (int)std::min<size_t>(rel.size(), 300);
+    return fuzzyScore(rel, 0, word);
+}
+
+// "sub\file.txt" for a path below `rootLower` (lower case, UTF-8, ending in a backslash); the whole path otherwise.
+std::string wsBelow(const std::string& local, const std::string& rootLower) {
+    if (local.size() > rootLower.size() && wsLower(local.substr(0, rootLower.size())) == rootLower) return local.substr(rootLower.size());
+    return local;
+}
+
+// Perforce, on the worker thread. `candidates` gets the files to compare with
+// the depot afterwards: (index, path on disk).
+void wsLoadP4(WsData& d, std::vector<std::pair<int, std::wstring>>& candidates, const std::wstring& p4, const std::wstring& cwd) {
+    if (d.root.empty()) {  // no folder given: the workspace's root
+        const RunResult info = runProcess(p4 + L" -ztag info", cwd, 30000, false, 1u << 20);
+        if (!info.started) {
+            d.note = L"p4 could not be started.";
+            return;
+        }
+        const std::vector<std::string> cr = ztagAll(info.out, "clientRoot");
+        if (!cr.empty()) d.root = widenUtf8(cr[0]);
+        while (d.root.size() > 3 && (d.root.back() == L'\\' || d.root.back() == L'/')) d.root.pop_back();
+        if (d.root.empty() || d.root == L"null") {
+            d.root.clear();
+            d.note = L"The workspace has no single root folder. Type a folder above and press Load.";
+            return;
+        }
+    }
+    const std::wstring spec = L" \"" + d.root + L"\\...\"";
+    const std::string rootLower = wsLower(toUtf8(d.root)) + "\\";
+
+    // What is checked out (not many), with where each file is on disk.
+    std::unordered_map<std::string, int> opened;  // path on disk, lower case -> index into the extras
+    std::vector<std::string> openedPath;          // the same paths as p4 gave them, by that index
+    {
+        const RunResult r = runProcess(p4 + L" -ztag opened" + spec, cwd, 120000, false, 64u << 20);
+        std::vector<std::wstring> depot;
+        for (const ZRec& rec : ztagRecords(r.out)) {
+            const std::string df = zget(rec, "depotFile");
+            if (df.empty()) continue;
+            WsExtra e;
+            e.action = widenUtf8(zget(rec, "action"));
+            e.change = widenUtf8(zget(rec, "change"));
+            d.extras.push_back(e);
+            depot.push_back(widenUtf8(df));
+        }
+        openedPath.assign(depot.size(), std::string());
+        for (size_t i = 0; i < depot.size(); i += 40) {
+            std::wstring cmd = p4 + L" -ztag where";
+            size_t n = 0;
+            for (size_t k = i; k < depot.size() && k < i + 40; k++, n++) cmd += L" \"" + depot[k] + L"\"";
+            const std::vector<std::string> paths = ztagAll(runProcess(cmd, cwd, 60000, false, 4u << 20).out, "path");
+            if (paths.size() != n) continue;  // a file the workspace does not map
+            for (size_t k = 0; k < n; k++) {
+                opened[wsLower(paths[k])] = (int)(i + k);
+                openedPath[i + k] = paths[k];
+            }
+        }
+    }
+
+    // Everything the workspace has: "//depot/a.txt#3 - C:\ws\a.txt", a line per file.
+    const RunResult have = runProcess(p4 + L" have" + spec, cwd, 900000, false, (size_t)768 << 20);
+    if (!have.started) {
+        d.note = L"p4 could not be started.";
         return;
     }
-    DocState* start = g.d;
-    for (const std::wstring& p : paths)
-        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) openInTab(p);
-    activateTab(tabIndex(start));  // stay on the file you were in
+    if (have.timedOut) d.note = L"p4 took too long: the list is not complete. Try a folder further down.";
+    else if (have.truncated) d.note = L"Too many files: the list is not complete. Try a folder further down.";
+    std::vector<char> seen(d.extras.size(), 0);
+    const std::string& o = have.out;
+    size_t pos = 0;
+    while (pos < o.size()) {
+        size_t eol = o.find('\n', pos);
+        if (eol == std::string::npos) eol = o.size();
+        size_t end = eol;
+        if (end > pos && o[end - 1] == '\r') end--;
+        const size_t hash = o.find('#', pos);
+        const size_t sep = hash == std::string::npos || hash >= end ? std::string::npos : o.find(" - ", hash);
+        if (sep != std::string::npos && sep + 3 < end) {
+            const std::string local = o.substr(sep + 3, end - sep - 3);
+            const std::wstring wide = widenUtf8(local);
+            WsFile f;
+            f.rel = wsBelow(local, rootLower);
+            const DWORD at = GetFileAttributesW(wide.c_str());
+            if (at == INVALID_FILE_ATTRIBUTES) f.flags |= kWsMissing;
+            else if (!(at & FILE_ATTRIBUTE_READONLY)) f.flags |= kWsWritable;
+            const auto it = opened.find(wsLower(local));
+            if (it != opened.end()) {
+                f.flags |= kWsOpened;
+                f.extra = it->second;
+                seen[(size_t)it->second] = 1;
+            } else if (f.flags & kWsWritable) {
+                candidates.push_back({(int)d.files.size(), wide});
+            }
+            d.files.push_back(std::move(f));
+        }
+        pos = eol + 1;
+    }
+    // Files opened for add are not in that list yet.
+    for (size_t i = 0; i < openedPath.size(); i++) {
+        if (seen[i] || openedPath[i].empty()) continue;
+        WsFile f;
+        f.rel = wsBelow(openedPath[i], rootLower);
+        f.flags = kWsOpened;
+        const DWORD at = GetFileAttributesW(widenUtf8(openedPath[i]).c_str());
+        if (at == INVALID_FILE_ATTRIBUTES) f.flags |= kWsMissing;
+        else if (!(at & FILE_ATTRIBUTE_READONLY)) f.flags |= kWsWritable;
+        f.extra = (int)i;
+        d.files.push_back(std::move(f));
+    }
+    if (d.files.empty() && d.note.empty()) d.note = L"The workspace has no files below this folder.";
+}
+
+// Perforce, on the worker thread: which of the writable files that are not
+// checked out really differ from the depot (p4 diff -se).
+void wsCompare(const std::vector<std::pair<int, std::wstring>>& candidates, WsMarks& m, const std::wstring& p4, const std::wstring& cwd,
+               unsigned gen) {
+    const size_t limit = 3000;  // more than this is not compared: it would take minutes
+    const size_t n = std::min(candidates.size(), limit);
+    for (size_t i = n; i < candidates.size(); i++) m.unchecked.push_back(candidates[i].first);
+    std::unordered_map<std::string, int> byPath;
+    auto key = [](std::string s) {
+        for (char& ch : s)
+            if (ch == '/') ch = '\\';
+        return wsLower(s);
+    };
+    for (size_t i = 0; i < n; i++) byPath[key(toUtf8(candidates[i].second))] = candidates[i].first;
+    bool answered = false, matched = false;
+    for (size_t i = 0; i < n;) {
+        if (g_wsGen.load() != gen) return;  // the window has moved on
+        std::wstring cmd = p4 + L" -ztag diff -se";
+        size_t k = i;
+        while (k < n && (k == i || cmd.size() + candidates[k].second.size() < 7000)) {
+            cmd += L" \"" + candidates[k].second + L"\"";
+            k++;
+        }
+        const RunResult r = runProcess(cmd, cwd, 300000, false, 16u << 20);
+        std::vector<std::string> names = ztagAll(r.out, "clientFile");
+        if (names.empty()) {  // not tagged: one path per line
+            size_t pos = 0;
+            while (pos < r.out.size()) {
+                size_t eol = r.out.find('\n', pos);
+                if (eol == std::string::npos) eol = r.out.size();
+                std::string line = r.out.substr(pos, eol - pos);
+                pos = eol + 1;
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (!line.empty()) names.push_back(line);
+            }
+        }
+        for (const std::string& name : names) {
+            answered = true;
+            const auto it = byPath.find(key(name));
+            if (it == byPath.end()) continue;
+            matched = true;
+            m.modified.push_back(it->second);
+        }
+        i = k;
+    }
+    // p4 named files but none could be matched to ours: say "not compared" rather than "the same".
+    if (answered && !matched) {
+        m.modified.clear();
+        for (size_t i = 0; i < n; i++) m.unchecked.push_back(candidates[i].first);
+    }
+}
+
+// Git, on the worker thread: tracked files, the changed among them, and the untracked.
+void wsLoadGit(WsData& d, const std::wstring& git, const std::wstring& top) {
+    auto eachLine = [](const std::string& out, const std::function<void(std::string&)>& f) {
+        size_t pos = 0;
+        while (pos < out.size()) {
+            size_t eol = out.find('\n', pos);
+            if (eol == std::string::npos) eol = out.size();
+            std::string line = out.substr(pos, eol - pos);
+            pos = eol + 1;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty()) f(line);
+        }
+    };
+    auto native = [](std::string p) {
+        if (p.size() >= 2 && p.front() == '"' && p.back() == '"') p = p.substr(1, p.size() - 2);
+        for (char& ch : p)
+            if (ch == '/') ch = '\\';
+        return p;
+    };
+    std::unordered_map<std::string, int> changed;
+    std::vector<std::string> untracked;
+    const RunResult st = runProcess(git + L" -c core.quotepath=off status --porcelain", top, 120000, false, 64u << 20);
+    eachLine(st.out, [&](std::string& line) {
+        if (line.size() < 4) return;
+        std::string path = line.substr(3);
+        const size_t arrow = path.find(" -> ");
+        if (arrow != std::string::npos) path = path.substr(arrow + 4);
+        if (line.compare(0, 2, "??") == 0) untracked.push_back(native(path));
+        else changed[native(path)] = 1;
+    });
+    const RunResult ls = runProcess(git + L" -c core.quotepath=off ls-files", top, 300000, false, (size_t)512 << 20);
+    if (!ls.started) {
+        d.note = L"git could not be started.";
+        return;
+    }
+    if (ls.truncated) d.note = L"Too many files: the list is not complete.";
+    eachLine(ls.out, [&](std::string& line) {
+        WsFile f;
+        f.rel = native(line);
+        if (changed.count(f.rel)) f.flags |= kWsModified;
+        d.files.push_back(std::move(f));
+    });
+    for (const std::string& u : untracked) {
+        WsFile f;
+        f.rel = u;
+        f.flags = kWsUntracked;
+        d.files.push_back(std::move(f));
+    }
+}
+
+// The worker thread. Everything it needs is passed by value; what it finds
+// goes to the window as messages (the window owns it from then on).
+void wsLoadThread(HWND dlg, unsigned gen, bool git, std::wstring tool, std::wstring root, std::wstring cwd) {
+    WsData* d = new WsData();
+    d->gen = gen;
+    d->git = git;
+    d->root = root;
+    std::vector<std::pair<int, std::wstring>> candidates;
+    if (git) wsLoadGit(*d, tool, cwd);
+    else wsLoadP4(*d, candidates, tool, cwd);
+    if (!PostMessageW(dlg, WM_APP_WSDATA, 0, (LPARAM)d)) {
+        delete d;
+        return;
+    }
+    if (git || g_wsGen.load() != gen) return;
+    WsMarks* m = new WsMarks();
+    m->gen = gen;
+    if (!candidates.empty()) wsCompare(candidates, *m, tool, cwd, gen);
+    if (!PostMessageW(dlg, WM_APP_WSMARKS, 0, (LPARAM)m)) delete m;
+}
+
+struct WsState {
+    bool git = false;
+    std::wstring tool, cwd;  // the command ("p4 -p ..." / "git") and the folder to run it in
+    std::wstring root;       // the folder listed
+    std::vector<WsFile> files;
+    std::vector<WsExtra> extras;
+    std::vector<int> shown;  // the rows of the list: indices into the files
+    int view = 0;
+    std::string filter;      // what Find holds: lower case, UTF-8
+    bool loading = false, comparing = false;
+    std::wstring note;
+};
+
+WsState g_ws;
+bool g_wsFilling = false;
+
+const wchar_t* const kWsViewsP4[] = {L"All files", L"Changed, not in a changelist", L"Writable, not checked out", L"Missing on disk",
+                                     L"Checked out"};
+const wchar_t* const kWsViewsGit[] = {L"All tracked files", L"Changed", L"Untracked"};
+int wsViewCount() { return g_ws.git ? 3 : 5; }
+
+bool wsInView(const WsFile& f, int view) {
+    if (g_ws.git) {
+        if (view == 1) return (f.flags & kWsModified) != 0;
+        if (view == 2) return (f.flags & kWsUntracked) != 0;
+        return (f.flags & kWsUntracked) == 0;
+    }
+    const bool out = (f.flags & kWsOpened) != 0;
+    switch (view) {
+    case 1: return !out && (f.flags & (kWsModified | kWsMissing | kWsUnchecked)) != 0;
+    case 2: return !out && (f.flags & kWsWritable) != 0;
+    case 3: return !out && (f.flags & kWsMissing) != 0;
+    case 4: return out;
+    default: return true;
+    }
+}
+
+std::wstring wsStateText(const WsFile& f) {
+    const WsState& s = g_ws;
+    if (f.flags & kWsUntracked) return L"untracked";
+    if ((f.flags & kWsOpened) && f.extra >= 0 && f.extra < (int)s.extras.size()) return s.extras[(size_t)f.extra].action;
+    if (f.flags & kWsMissing) return L"missing on disk";
+    if (f.flags & kWsModified) return s.git ? L"changed" : L"changed, not checked out";
+    if (f.flags & kWsUnchecked) return L"writable, not compared";
+    if (f.flags & kWsWritable) return s.comparing ? L"writable, comparing\x2026" : L"writable, same as depot";
+    return L"";
+}
+
+std::wstring wsLocal(const WsFile& f) {
+    const std::wstring rel = widenUtf8(f.rel);
+    if (rel.size() >= 2 && (rel[1] == L':' || (rel[0] == L'\\' && rel[1] == L'\\'))) return rel;  // not below the root
+    return g_ws.root + L"\\" + rel;
+}
+
+// ---- Source Control > Get Revision: the file's revisions as a menu
+//
+// A click gets that revision (after the usual question). The list can be
+// narrowed with a filter: the words are looked for in the number, the user,
+// the date and the description.
+
+struct RevMenu {
+    std::wstring path;         // the file the list was read for
+    ULONGLONG at = 0;          // when (GetTickCount64)
+    std::vector<Revision> all;
+    std::vector<int> shown;    // menu position -> index into `all`
+    std::wstring filter;
+};
+
+RevMenu g_rev;
+const int kRevMenuMax = 40;  // revisions listed in the menu; File History has them all
+
+std::wstring lowerText(std::wstring s) {
+    if (!s.empty()) CharLowerBuffW(&s[0], (DWORD)s.size());
+    return s;
+}
+
+void rebuildRevisionMenu() {
+    HMENU m = g.revMenu;
+    if (!m) return;
+    themeReleasePopup(m);
+    while (GetMenuItemCount(m) > 0) DeleteMenu(m, 0, MF_BYPOSITION);
+    g_rev.shown.clear();
+    const bool vcs = g.d->vcs.kind != VcsKind::None && !g.d->vcs.toolMissing && !g.d->path.empty() && g.d->vcs.tracked;
+    if (!vcs) {
+        AppendMenuW(m, MF_STRING | MF_GRAYED, IDM_REV0 + kRevMenuMax, L"This file has no history");
+    } else {
+        if (g_rev.path != g.d->path || GetTickCount64() - g_rev.at > 30000) {  // read again after half a minute
+            HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+            std::wstring err;
+            g_rev.all.clear();
+            fileHistory(g.d->path, g.d->vcs.kind, g_rev.all, err, 300);
+            g_rev.path = g.d->path;
+            g_rev.at = GetTickCount64();
+            SetCursor(old);
+        }
+        const bool p4 = g.d->vcs.kind == VcsKind::Perforce;
+        const std::wstring needle = lowerText(g_rev.filter);
+        auto plain = [](const std::wstring& s, size_t max) {  // one line, no tabs, "&" shown as itself
+            std::wstring o;
+            for (wchar_t ch : s) {
+                if (o.size() >= max) {
+                    o += L'\x2026';
+                    break;
+                }
+                if (ch == L'\t' || ch == L'\r' || ch == L'\n') ch = L' ';
+                if (ch == L'&') o += L'&';
+                o += ch;
+            }
+            return o;
+        };
+        AppendMenuW(m, MF_STRING, IDM_REV_FILTER,
+                    needle.empty() ? L"&Filter..." : (L"&Filter: " + plain(g_rev.filter, 40) + L" ...").c_str());
+        if (!needle.empty()) AppendMenuW(m, MF_STRING, IDM_REV_CLEAR, L"&Clear Filter");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        int matches = 0;
+        for (size_t i = 0; i < g_rev.all.size(); i++) {
+            const Revision& r = g_rev.all[i];
+            const std::wstring when = formatTime(r.time);
+            if (!needle.empty()) {
+                const std::wstring hay = lowerText(L"#" + r.rev + L" " + r.change + L" " + r.user + L" " + r.action + L" " + when + L" " + r.desc);
+                if (hay.find(needle) == std::wstring::npos) continue;
+            }
+            matches++;
+            if ((int)g_rev.shown.size() >= kRevMenuMax) continue;
+            std::wstring label = (p4 ? L"#" + r.rev + L"   change " + r.change : r.rev) + L"   " + plain(r.user, 24) + L"   " +
+                                 plain(firstLine(r.desc), 56) + L"\t" + when;
+            AppendMenuW(m, MF_STRING, IDM_REV0 + (UINT)g_rev.shown.size(), label.c_str());
+            g_rev.shown.push_back((int)i);
+        }
+        if (matches == 0)
+            AppendMenuW(m, MF_STRING | MF_GRAYED, IDM_REV0 + kRevMenuMax, g_rev.all.empty() ? L"No revisions" : L"No revision matches the filter");
+        if (matches > (int)g_rev.shown.size()) {
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(m, MF_STRING, IDM_VCS_HISTORY,
+                        (std::to_wstring(matches - (int)g_rev.shown.size()) + L" more in File &History...").c_str());
+        }
+    }
+    themeOwnerDrawPopup(m);
+    themePopupColors(m, g.pal);
+}
+
+// A revision picked in the menu.
+void cmdGetRevisionAt(int k) {
+    if (k < 0 || k >= (int)g_rev.shown.size() || g_rev.path != g.d->path) return;
+    const size_t i = (size_t)g_rev.shown[(size_t)k];
+    if (i >= g_rev.all.size()) return;
+    const Revision r = g_rev.all[i];
+    if (getRevision(g.frame, r)) g_rev.at = 0;  // read the list again next time
+}
+
+// Filter... / Clear Filter: the menu comes back at the mouse with what matches.
+void cmdRevisionFilter(bool clear) {
+    if (clear) {
+        g_rev.filter.clear();
+    } else {
+        std::wstring f = g_rev.filter;
+        if (!inputBox(g.frame, L"Filter Revisions", L"Show revisions that contain (number, user, date or description):", f)) return;
+        g_rev.filter = f;
+    }
+    rebuildRevisionMenu();
+    POINT pt;
+    GetCursorPos(&pt);
+    const UINT cmd = (UINT)TrackPopupMenuEx(g.revMenu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, g.frame, nullptr);
+    if (cmd) onCommand((int)cmd);
 }
 
 void vcsRevertFile() {
@@ -3487,7 +4192,7 @@ void vcsRevertFile() {
     std::wstring msg = L"Revert " + fileNameOf(g.d->path) + L"?\n\nEvery change to it, saved or not, is discarded and the " +
                        (git ? L"committed version" : L"depot version") + L" is restored" +
                        (git ? L"." : L" (the file is no longer checked out).") + L"\n\nThis cannot be undone.";
-    if (MessageBoxW(g.frame, msg.c_str(), kAppName, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+    if (msgBox(g.frame, msg.c_str(), kAppName, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
     bool ok = git ? runVcs(gitCmd() + L" checkout HEAD -- " + quoted(nameOf(g.d->path))) : runVcs(p4Cmd() + L" revert " + quoted(g.d->path));
     if (ok) {
         g.d->choices.clear();
@@ -3499,8 +4204,8 @@ void vcsRevertFile() {
 void onP4Ask() {
     if (g.d->vcs.kind != VcsKind::Perforce || g.d->vcs.opened || g.d->vcs.toolMissing || g.d->checkingOut) return;
     if (!vcsConnection().autoCheckout) {
-        int r = MessageBoxW(g.frame, L"This file is not checked out from Perforce.\n\nCheck it out now?", kAppName,
-                            MB_YESNO | MB_ICONQUESTION);
+        int r = msgBox(g.frame, L"This file is not checked out from Perforce.\n\nCheck it out now?", kAppName,
+                       MB_YESNO | MB_ICONQUESTION);
         if (r == IDYES && runVcs(p4Cmd() + L" edit " + quoted(g.d->path))) startVcsQuery(true);
         return;
     }
@@ -3529,7 +4234,7 @@ void onP4Edited(unsigned gen, RunResult* raw) {
                            (!r->started ? std::wstring(L"p4.exe could not be started.") : r->timedOut ? std::wstring(L"The command timed out.") : widenUtf8(r->out)) +
                            L"\n\nUse Source Control > Refresh Status to try again.";
         g.d = active;
-        MessageBoxW(g.frame, msg.c_str(), kAppName, MB_OK | MB_ICONWARNING);
+        msgBox(g.frame, msg.c_str(), kAppName, MB_OK | MB_ICONWARNING);
         updateStatus();
         return;
     }
@@ -3607,7 +4312,7 @@ void testConnection(HWND dlg) {
     }
     SetCursor(old);
     setVcsConnection(saved);
-    MessageBoxW(dlg, report.c_str(), L"Test Connection", MB_OK | MB_ICONINFORMATION);
+    msgBox(dlg, report.c_str(), L"Test Connection", MB_OK | MB_ICONINFORMATION);
 }
 
 INT_PTR CALLBACK connectProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
@@ -3640,7 +4345,7 @@ void cmdConnect() {
 
 void cmdCheckUpdates() {
     if (Updater_IsBusy()) {
-        MessageBoxW(g.frame, L"An update check is already running.", kAppName, MB_OK | MB_ICONINFORMATION);
+        msgBox(g.frame, L"An update check is already running.", kAppName, MB_OK | MB_ICONINFORMATION);
         return;
     }
     SetCursor(LoadCursorW(nullptr, IDC_APPSTARTING));
@@ -3654,11 +4359,11 @@ void onUpdateReady(wchar_t* zip) {
         Updater_Reset();
         return;
     }
-    int r = MessageBoxW(g.frame,
-                        L"A new version has been downloaded.\r\n\r\n"
-                        L"JustNotepad will close, install the update and start again.\r\n"
-                        L"Continue?",
-                        L"Update Ready", MB_OKCANCEL | MB_ICONQUESTION);
+    int r = msgBox(g.frame,
+                   L"A new version has been downloaded.\r\n\r\n"
+                   L"JustNotepad will close, install the update and start again.\r\n"
+                   L"Continue?",
+                   L"Update Ready", MB_OKCANCEL | MB_ICONQUESTION);
     if (r == IDOK && confirmDiscard()) {
         if (Updater_LaunchApplier(zip, g.frame)) {
             Updater_FreeString(zip);
@@ -3666,7 +4371,7 @@ void onUpdateReady(wchar_t* zip) {
             DestroyWindow(g.frame);
             return;
         }
-        MessageBoxW(g.frame, L"The update could not be started.", kAppName, MB_OK | MB_ICONWARNING);
+        msgBox(g.frame, L"The update could not be started.", kAppName, MB_OK | MB_ICONWARNING);
     }
     Updater_FreeString(zip);
     Updater_Reset();
@@ -3688,7 +4393,7 @@ bool searchProgress(u64) { return (GetAsyncKeyState(VK_ESCAPE) & 0x8000) == 0; }
 
 // ====================================================================== bars (find bar, data view search)
 //
-// A strip with one or two text boxes and square 3D buttons, part of the main
+// A strip with one or two text boxes and flat square buttons, part of the main
 // window: the editor's find / replace bar and the data view's search box.
 
 struct BarButton {
@@ -3704,6 +4409,9 @@ struct BarButton {
 
 struct Bar {
     HWND wnd = nullptr, edit = nullptr, edit2 = nullptr;
+    HWND tip = nullptr;            // tooltips for the buttons
+    std::vector<RECT> tipRects;    // where each button's tooltip was last put
+    size_t tipCount = 0;
     bool twoRows = false;  // find bar: the replace row is open
     std::vector<BarButton> buttons;
     int hot = -1, press = -1;
@@ -3713,17 +4421,21 @@ struct Bar {
     const wchar_t* label2 = L"";
     std::function<void(int)> action;      // a button, or Enter (id 1) / Shift+Enter (id 2) / Esc (id 3)
     std::function<void()> changed;        // the first box's text changed
+    HWND tabTo = nullptr;                 // where Tab goes from the box (the editor when not set)
     bool compact = false;                 // one search box filling the bar: icon, placeholder, count inside
     int statusRight = 0;                  // compact: where the count ends (buttons to its right)
     const wchar_t* placeholder = nullptr; // grey text while the box is empty
 };
 
 Bar g_findBar, g_dataBar, g_fvBar;  // g_fvBar: the folder view's file search
+Bar g_clBar, g_wsBar;                // the search boxes of the Changelists and Workspace Files windows
 const wchar_t* const kBarClass = L"JustNotepadBar";
 enum BarIds { BAR_ENTER = 1, BAR_SHIFTENTER = 2, BAR_ESC = 3, BAR_CASE = 10, BAR_WORD, BAR_PREV, BAR_NEXT, BAR_CLOSE,
               BAR_REPLMODE, BAR_REPLACE, BAR_REPLACEALL };
 
-int barRowH() { return g.statusH + MulDiv(10, g.dpi, 96); }
+int barRowH() { return stripH(); }
+// How far an edit control sits inside the text box drawn around it (at 100%).
+const int kBoxInX = 6, kBoxInY = 2;
 int barHeight(const Bar& b) { return b.wnd && IsWindowVisible(b.wnd) ? barRowH() * (b.twoRows ? 2 : 1) : 0; }
 
 std::wstring editText(HWND e) {
@@ -3738,8 +4450,8 @@ std::wstring editText(HWND e) {
 RECT compactBox(const Bar& b) {
     RECT rc;
     GetClientRect(b.wnd, &rc);
-    const int px = MulDiv(1, g.dpi, 96), rh = barRowH(), pad = 6 * px, bh = rh - 12 * px;
-    return {pad, (rh - bh) / 2, std::max(pad + 40 * px, (int)rc.right - pad), (rh - bh) / 2 + bh};
+    const int rh = barRowH(), pad = MulDiv(4, g.dpi, 96), bh = ctlH();
+    return {pad, (rh - bh) / 2, std::max(pad + MulDiv(40, g.dpi, 96), (int)rc.right - pad), (rh - bh) / 2 + bh};
 }
 
 int compactStatusW(const Bar& b) {
@@ -3753,29 +4465,56 @@ int compactStatusW(const Bar& b) {
     return sz.cx + MulDiv(8, g.dpi, 96);
 }
 
+// The buttons' tooltips: one per button, moved along when the layout changes.
+void barTips(Bar& b) {
+    if (!b.tip) return;
+    b.tipRects.resize(b.buttons.size(), RECT{-1, -1, -1, -1});
+    for (size_t k = 0; k < b.buttons.size(); k++) {
+        const BarButton& bt = b.buttons[k];
+        RECT r = {};
+        if (bt.tip && !(bt.row == 1 && !b.twoRows)) r = bt.rc;  // none for a hidden button
+        if (k < b.tipCount && EqualRect(&r, &b.tipRects[k])) continue;
+        TOOLINFOW ti = {};
+        ti.cbSize = sizeof(ti);
+        ti.uFlags = TTF_SUBCLASS;
+        ti.hwnd = b.wnd;
+        ti.uId = (UINT_PTR)(k + 1);
+        ti.rect = r;
+        ti.lpszText = const_cast<wchar_t*>(bt.tip ? bt.tip : L"");
+        SendMessageW(b.tip, k < b.tipCount ? TTM_NEWTOOLRECTW : TTM_ADDTOOLW, 0, (LPARAM)&ti);
+        b.tipRects[k] = r;
+    }
+    b.tipCount = b.buttons.size();
+}
+
 void barLayout(Bar& b) {
     RECT rc;
     GetClientRect(b.wnd, &rc);
     if (b.compact) {
-        const int px = MulDiv(1, g.dpi, 96);
         const RECT box = compactBox(b);
-        int right = box.right - 2 * px;
+        const int inset = MulDiv(2, g.dpi, 96);  // between the box's edge and what is inside it
+        int right = box.right - inset;
         for (BarButton& bt : b.buttons) {  // small square buttons inside the box, on the right
-            const int bs = box.bottom - box.top - 4 * px;
-            bt.rc = {right - bs, box.top + 2 * px, right, box.top + 2 * px + bs};
-            right -= bs + 2 * px;
+            const int bs = box.bottom - box.top - 2 * inset;
+            bt.rc = {right - bs, box.top + inset, right, box.top + inset + bs};
+            right -= bs + inset;
         }
         b.statusRight = right;
-        const int icon = 22 * px, sw = compactStatusW(b), eh = std::min<int>(box.bottom - box.top - 4 * px, g.statusH);
-        const int ex = box.left + icon, ew = std::max(20 * px, right - 2 * px - sw - ex);
+        // The edit control is one line of text high: it draws its text at its
+        // top, so any more height would push the text above the middle.
+        const int icon = MulDiv(24, g.dpi, 96), sw = compactStatusW(b),
+                  eh = std::min<int>(box.bottom - box.top - 2 * inset, g.uiTextH);
+        const int ex = box.left + icon, ew = std::max(MulDiv(20, g.dpi, 96), right - inset - sw - ex);
         MoveWindow(b.edit, ex, box.top + (box.bottom - box.top - eh) / 2, ew, eh, TRUE);
+        barTips(b);
         return;
     }
-    const int px = MulDiv(1, g.dpi, 96), rh = barRowH(), bs = rh - 10 * px, pad = 8 * px, gap = 4 * px;
-    const int labelW = 58 * px;
+    // Buttons and text boxes are one height (ctlH); a row is one strip high.
+    const int rh = barRowH(), bs = ctlH(), pad = MulDiv(8, g.dpi, 96), gap = MulDiv(4, g.dpi, 96);
+    const int labelW = MulDiv(56, g.dpi, 96);
     // Buttons from the right, per row.
     int xr[2] = {(int)rc.right - pad, (int)rc.right - pad};
-    const int statusW = 86 * px;
+    const int statusW = MulDiv(88, g.dpi, 96);
     for (int k = (int)b.buttons.size() - 1; k >= 0; k--) {
         BarButton& bt = b.buttons[(size_t)k];
         HDC dc = GetDC(b.wnd);
@@ -3783,7 +4522,7 @@ void barLayout(Bar& b) {
         SIZE sz = {bs, bs};
         if (bt.text) {
             GetTextExtentPoint32W(dc, bt.text, lstrlenW(bt.text), &sz);
-            sz.cx = std::max(bs, (int)sz.cx + 14 * px);
+            sz.cx = std::max(bs, (int)sz.cx + MulDiv(16, g.dpi, 96));
         } else {
             sz.cx = bs;
         }
@@ -3794,14 +4533,18 @@ void barLayout(Bar& b) {
         xr[bt.row] -= (int)sz.cx + gap;
     }
     xr[0] -= statusW;  // room for "3 of 12" between the text box and the buttons
-    const int ex = pad + labelW, eh = bs - 4 * px;
-    const int ew1 = std::max(60 * px, xr[0] - ex - gap);
-    MoveWindow(b.edit, ex + 2 * px, (rh - eh) / 2, ew1 - 4 * px, eh, TRUE);
+    // The edit control sits inside the box paintBar draws around it: kBoxInX
+    // from its sides, one line of text high and in the middle of the row.
+    const int inX = MulDiv(kBoxInX, g.dpi, 96), inY = MulDiv(kBoxInY, g.dpi, 96);
+    const int ex = pad + labelW, eh = std::min(bs - 2 * inY, g.uiTextH);
+    const int ew1 = std::max(MulDiv(60, g.dpi, 96), xr[0] - ex - gap);
+    MoveWindow(b.edit, ex + inX, (rh - eh) / 2, ew1 - 2 * inX, eh, TRUE);
     if (b.edit2) {
-        const int ew2 = std::max(60 * px, xr[1] - ex - gap);
-        MoveWindow(b.edit2, ex + 2 * px, rh + (rh - eh) / 2, ew2 - 4 * px, eh, TRUE);
+        const int ew2 = std::max(MulDiv(60, g.dpi, 96), xr[1] - ex - gap);
+        MoveWindow(b.edit2, ex + inX, rh + (rh - eh) / 2, ew2 - 2 * inX, eh, TRUE);
         ShowWindow(b.edit2, b.twoRows ? SW_SHOW : SW_HIDE);
     }
+    barTips(b);
 }
 
 void paintBar(HWND hwnd) {
@@ -3813,39 +4556,43 @@ void paintBar(HWND hwnd) {
     HDC dc = CreateCompatibleDC(wdc);
     HBITMAP bmp = CreateCompatibleBitmap(wdc, std::max(1, (int)rc.right), std::max(1, (int)rc.bottom));
     HGDIOBJ ob = SelectObject(dc, bmp);
+    const int px = edgeW(), rh = barRowH(), pad = MulDiv(8, g.dpi, 96);
     fillRect(dc, 0, 0, rc.right, rc.bottom, g.pal.face);
-    fillRect(dc, 0, rc.bottom - 1, rc.right, rc.bottom, g.pal.border);
+    fillRect(dc, 0, rc.bottom - px, rc.right, rc.bottom, g.pal.border);
     HGDIOBJ of = SelectObject(dc, g.uiFont);
     SetBkMode(dc, TRANSPARENT);
-    const int px = MulDiv(1, g.dpi, 96), rh = barRowH(), pad = 8 * px;
+    // Every text box is drawn the same: flat and square, its outline in the
+    // accent while it has the focus.
+    auto textBox = [&](const RECT& box, bool focus) {
+        fillRect(dc, box.left, box.top, box.right, box.bottom, focus ? g.pal.accent : g.pal.ctlBorder);
+        fillRect(dc, box.left + px, box.top + px, box.right - px, box.bottom - px, g.pal.bg);
+    };
     if (b.compact) {
-        // A flat square box; the edge lights up while it has focus.
         barLayout(b);
         const RECT box = compactBox(b);
-        const bool focus = GetFocus() == b.edit;
-        fillRect(dc, box.left, box.top, box.right, box.bottom, focus ? g.pal.accent : blend(g.pal.faceText, g.pal.face, 30));
-        fillRect(dc, box.left + px, box.top + px, box.right - px, box.bottom - px, g.pal.bg);
+        textBox(box, GetFocus() == b.edit);
         // Magnifier.
-        const COLORREF ic = blend(g.pal.fg, g.pal.bg, focus ? 75 : 50);
-        const int r = 5 * px, cx = box.left + 10 * px, cy = (box.top + box.bottom) / 2 - px;
-        HPEN pen = CreatePen(PS_SOLID, std::max(1, (int)(1.5 * px)), ic);
+        const COLORREF ic = g.pal.dim;
+        const int r = MulDiv(5, g.dpi, 96), cx = box.left + MulDiv(12, g.dpi, 96), cy = (box.top + box.bottom) / 2 - px;
+        HPEN pen = CreatePen(PS_SOLID, std::max(1, g.dpi * 3 / 192), ic);
         HGDIOBJ op = SelectObject(dc, pen), obr = SelectObject(dc, GetStockObject(NULL_BRUSH));
         Ellipse(dc, cx - r, cy - r, cx + r + 1, cy + r + 1);
         MoveToEx(dc, cx + r - px, cy + r - px, nullptr);
-        LineTo(dc, cx + r + 4 * px, cy + r + 4 * px);
+        LineTo(dc, cx + r + MulDiv(4, g.dpi, 96), cy + r + MulDiv(4, g.dpi, 96));
         SelectObject(dc, obr);
         SelectObject(dc, op);
         DeleteObject(pen);
+        // Buttons inside the box: glyphs that get the hover fill under the mouse.
         for (size_t k = 0; k < b.buttons.size(); k++) {
             const BarButton& bt = b.buttons[k];
             const bool hot = b.hot == (int)k, held = hot && b.press == (int)k;
-            if (hot) drawButton3D(dc, bt.rc, held ? BTN_PRESSED : BTN_HOT, g.pal, 0);
-            drawGlyph(dc, bt.rc, (Glyph)bt.glyph, hot ? g.pal.fg : ic, ic, held);
+            drawGhostButton(dc, bt.rc, held ? BTN_PRESSED : hot ? BTN_HOT : BTN_NORMAL, g.pal);
+            drawGlyph(dc, glyphBox(bt.rc), (Glyph)bt.glyph, hot ? g.pal.fg : ic, ic, false);
         }
         // The count, inside on the right.
         if (!b.status.empty()) {
-            RECT sr = {box.left, box.top, b.statusRight - 4 * px, box.bottom};
-            SetTextColor(dc, b.noMatch ? (g.pal.dark ? RGB(255, 120, 110) : RGB(190, 30, 30)) : blend(g.pal.fg, g.pal.bg, 50));
+            RECT sr = {box.left, box.top, b.statusRight - MulDiv(4, g.dpi, 96), box.bottom};
+            SetTextColor(dc, b.noMatch ? g.pal.error : g.pal.dim);
             DrawTextW(dc, b.status.c_str(), -1, &sr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
         SelectObject(dc, of);
@@ -3856,18 +4603,18 @@ void paintBar(HWND hwnd) {
         EndPaint(hwnd, &ps);
         return;
     }
-    // Labels, and a sunken 90s frame around each text box.
+    // Labels, and the box around each edit control.
     for (int row = 0; row < (b.twoRows ? 2 : 1); row++) {
         HWND e = row == 0 ? b.edit : b.edit2;
         if (!e) continue;
         RECT er;
         GetWindowRect(e, &er);
         MapWindowPoints(nullptr, hwnd, (POINT*)&er, 2);
-        InflateRect(&er, 2 * px, 2 * px);
-        fillRect(dc, er.left, er.top, er.right, er.bottom, g.pal.bg);
-        drawButton3D(dc, er, BTN_PRESSED, g.pal, 0);
-        fillRect(dc, er.left + 2, er.top + 2, er.right - 2, er.bottom - 2, g.pal.bg);
-        RECT lr = {pad, row * rh, er.left - 4 * px, (row + 1) * rh};
+        InflateRect(&er, MulDiv(kBoxInX, g.dpi, 96), 0);
+        er.top = row * rh + (rh - ctlH()) / 2;  // the box is as high as the buttons beside it
+        er.bottom = er.top + ctlH();
+        textBox(er, GetFocus() == e);
+        RECT lr = {pad, row * rh, er.left - MulDiv(4, g.dpi, 96), (row + 1) * rh};
         SetTextColor(dc, g.pal.faceText);
         const wchar_t* lab = row == 0 ? b.label1 : b.label2;
         DrawTextW(dc, lab, -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -3877,26 +4624,31 @@ void paintBar(HWND hwnd) {
         RECT er;
         GetWindowRect(b.edit, &er);
         MapWindowPoints(nullptr, hwnd, (POINT*)&er, 2);
-        int left = er.right + 8 * px, right = left + 82 * px;
+        int left = er.right + MulDiv(kBoxInX + 8, g.dpi, 96), right = left + MulDiv(80, g.dpi, 96);
         for (const BarButton& bt : b.buttons)
-            if (bt.row == 0 && bt.rc.left >= left) right = std::min(right, (int)bt.rc.left - 4 * px);
+            if (bt.row == 0 && bt.rc.left >= left) right = std::min(right, (int)bt.rc.left - MulDiv(4, g.dpi, 96));
         RECT sr = {left, 0, right, rh};
-        SetTextColor(dc, b.noMatch ? (g.pal.dark ? RGB(255, 120, 110) : RGB(190, 30, 30)) : blend(g.pal.faceText, g.pal.face, 70));
+        SetTextColor(dc, b.noMatch ? g.pal.error : g.pal.faceDim);
         DrawTextW(dc, b.status.c_str(), -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
     for (size_t k = 0; k < b.buttons.size(); k++) {
         const BarButton& bt = b.buttons[k];
         if (bt.row == 1 && !b.twoRows) continue;
         const bool hot = b.hot == (int)k, held = hot && b.press == (int)k;
+        if (bt.id == BAR_CLOSE) {
+            // Close is a glyph until the mouse is over it, like every other close button.
+            drawGhostButton(dc, bt.rc, held ? BTN_PRESSED : hot ? BTN_HOT : BTN_NORMAL, g.pal);
+            drawGlyph(dc, glyphBox(bt.rc), GLYPH_CLOSE, hot ? g.pal.faceText : g.pal.faceDim, 0, false);
+            continue;
+        }
         ButtonState st = held ? BTN_PRESSED : bt.on ? (hot ? BTN_LATCHED_HOT : BTN_LATCHED) : hot ? BTN_HOT : BTN_NORMAL;
-        drawButton3D(dc, bt.rc, st, g.pal, g.pal.accent);
+        drawButton(dc, bt.rc, st, g.pal, g.pal.accent);
         if (bt.text) {
             RECT tr = bt.rc;
-            if (held || bt.on) OffsetRect(&tr, 1, 1);
             SetTextColor(dc, g.pal.faceText);
             DrawTextW(dc, bt.text, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         } else {
-            drawGlyph(dc, bt.rc, (Glyph)bt.glyph, g.pal.faceText, g.pal.faceText, held || bt.on);
+            drawGlyph(dc, glyphBox(bt.rc), (Glyph)bt.glyph, g.pal.faceText, g.pal.faceText, false);
         }
     }
     SelectObject(dc, of);
@@ -3919,7 +4671,7 @@ int barButtonAt(Bar& b, POINT pt) {
 // Tab moves between the boxes and back to the editor.
 LRESULT CALLBACK barEditProc(HWND e, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
     Bar& b = *(Bar*)ref;
-    if (b.compact && (msg == WM_SETFOCUS || msg == WM_KILLFOCUS)) InvalidateRect(b.wnd, nullptr, FALSE);
+    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) InvalidateRect(b.wnd, nullptr, FALSE);  // the box shows the focus
     if (b.placeholder && msg == WM_PAINT && GetWindowTextLengthW(e) == 0) {
         LRESULT r = DefSubclassProc(e, msg, wp, lp);
         HDC dc = GetDC(e);
@@ -3928,7 +4680,7 @@ LRESULT CALLBACK barEditProc(HWND e, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, D
         rc.left += LOWORD(SendMessageW(e, EM_GETMARGINS, 0, 0)) + 1;
         HGDIOBJ of = SelectObject(dc, g.uiFont);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, blend(g.pal.fg, g.pal.bg, 45));
+        SetTextColor(dc, g.pal.dim);
         DrawTextW(dc, b.placeholder, -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         SelectObject(dc, of);
         ReleaseDC(e, dc);
@@ -3944,10 +4696,14 @@ LRESULT CALLBACK barEditProc(HWND e, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, D
             if (b.action) b.action(BAR_ESC);
             return 0;
         }
+        if (wp == VK_DOWN && b.tabTo) {  // from a search box down into its results
+            SetFocus(b.tabTo);
+            return 0;
+        }
         if (wp == VK_TAB) {
             if (e == b.edit && b.edit2 && b.twoRows && !shift) SetFocus(b.edit2);
             else if (e == b.edit2 && shift) SetFocus(b.edit);
-            else SetFocus(g.view);
+            else SetFocus(b.tabTo ? b.tabTo : g.view);
             return 0;
         }
     }
@@ -3964,7 +4720,7 @@ LRESULT CALLBACK barProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg >= WM_CTLCOLORMSGBOX && msg <= WM_CTLCOLORSTATIC && bp) {
         INT_PTR r = themeCtlColor(msg, wp, g.pal);
         if (msg == WM_CTLCOLOREDIT && (HWND)lp == bp->edit && bp->noMatch && !bp->compact)
-            SetTextColor((HDC)wp, g.pal.dark ? RGB(255, 120, 110) : RGB(190, 30, 30));
+            SetTextColor((HDC)wp, g.pal.error);
         return r;
     }
     switch (msg) {
@@ -4025,6 +4781,8 @@ LRESULT CALLBACK barProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 void createBar(Bar& b, HWND parent, bool withSecondBox) {
     b.wnd = CreateWindowExW(0, kBarClass, L"", WS_CHILD | WS_CLIPCHILDREN, 0, 0, 0, 0, parent, nullptr, g.inst, nullptr);
     SetWindowLongPtrW(b.wnd, GWLP_USERDATA, (LONG_PTR)&b);
+    b.tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT,
+                            CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, b.wnd, nullptr, g.inst, nullptr);
     auto box = [&](int id) {
         HWND e = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 0, 0, b.wnd,
                                  (HMENU)(INT_PTR)id, g.inst, nullptr);
@@ -4038,13 +4796,2073 @@ void createBar(Bar& b, HWND parent, bool withSecondBox) {
 }
 
 void themeBars() {
-    for (Bar* b : {&g_findBar, &g_dataBar, &g_fvBar}) {
+    for (Bar* b : {&g_findBar, &g_dataBar, &g_fvBar, &g_clBar, &g_wsBar}) {
         if (!b->wnd) continue;
         if (b->edit) SendMessageW(b->edit, WM_SETFONT, (WPARAM)g.uiFont, TRUE);
         if (b->edit2) SendMessageW(b->edit2, WM_SETFONT, (WPARAM)g.uiFont, TRUE);
+        if (b->tip) SetWindowTheme(b->tip, g.pal.dark ? L"DarkMode_Explorer" : nullptr, nullptr);
         barLayout(*b);
         InvalidateRect(b->wnd, nullptr, TRUE);
     }
+}
+
+// ====================================================================== source-control panels
+//
+// Changelists, Workspace Files and File History are panels like the folder
+// view and the terminal: they dock on a side of the editor, share a group as
+// tabs, or float in a window of their own (see "docking" further down). Each
+// is one child window that holds everything of the panel. They are drawn
+// like the main window: a search strip, lists without frames whose rows we
+// draw (every file with an icon for its state), a status strip. There are no
+// buttons in them: what can be done with a file is in its right-click menu,
+// and on the keyboard.
+
+const wchar_t* const kClClass = L"JustNotepadChangelists";
+const wchar_t* const kWsClass = L"JustNotepadWorkspaceFiles";
+const wchar_t* const kHiClass = L"JustNotepadFileHistory";
+HWND g_clWnd = nullptr, g_wsWnd = nullptr, g_hiWnd = nullptr;  // each exists while its panel is open
+HFONT g_scBold = nullptr;                        // the UI font, semibold: for the rows of changelists
+const wchar_t* const kScFocusProp = L"JnLastFocus";
+const UINT WM_APP_SCRELOAD = WM_APP + 62, WM_APP_CLDATA = WM_APP + 63;
+
+// Keys a list hands to its window, as WM_COMMAND ids.
+enum ScKey { SCK_ENTER = 9001, SCK_ESC, SCK_TAB, SCK_REFRESH, SCK_DELETE, SCK_COPY, SCK_FIND, SCK_LEFT, SCK_RIGHT };
+
+// Whether `w` is one of these panels or inside one: most keys are their own
+// there (see the message loop).
+bool scOwns(HWND w) {
+    for (; w; w = GetAncestor(w, GA_PARENT))
+        if (w == g_clWnd || w == g_wsWnd || w == g_hiWnd) return true;
+    return false;
+}
+
+int scRowH() { return g.statusH; }
+int scPx(int n) { return MulDiv(n, g.dpi, 96); }
+
+HFONT scBold() {
+    if (!g_scBold) {
+        LOGFONTW lf = {};
+        GetObjectW(g.uiFont, sizeof(lf), &lf);
+        lf.lfWeight = FW_SEMIBOLD;
+        g_scBold = CreateFontIndirectW(&lf);
+    }
+    return g_scBold ? g_scBold : g.uiFont;
+}
+
+// The lists: Enter, Esc, Tab, Del, Ctrl+R ... go to the panel as commands; the
+// one column is as wide as the list.
+LRESULT CALLBACK scListProc(HWND lv, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_KEYDOWN) {
+        const bool ctrl = GetKeyState(VK_CONTROL) < 0;
+        int cmd = 0;
+        switch (wp) {
+        case VK_RETURN: cmd = SCK_ENTER; break;
+        case VK_ESCAPE: cmd = SCK_ESC; break;
+        case VK_TAB: cmd = SCK_TAB; break;
+        case VK_DELETE: cmd = SCK_DELETE; break;
+        case VK_LEFT: cmd = SCK_LEFT; break;
+        case VK_RIGHT: cmd = SCK_RIGHT; break;
+        case 'C':
+            if (ctrl) cmd = SCK_COPY;
+            break;
+        case 'F':
+            if (ctrl) cmd = SCK_FIND;
+            break;
+        case 'R':
+            if (ctrl) cmd = SCK_REFRESH;
+            break;
+        case 'A':
+            if (ctrl && !(GetWindowLongW(lv, GWL_STYLE) & LVS_SINGLESEL)) {
+                ListView_SetItemState(lv, -1, LVIS_SELECTED, LVIS_SELECTED);
+                return 0;
+            }
+            break;
+        }
+        if (cmd) {
+            SendMessageW(GetParent(lv), WM_COMMAND, MAKEWPARAM(cmd, 0), (LPARAM)lv);
+            return 0;
+        }
+    }
+    if (msg == WM_CHAR && wp < 32) return 0;  // Enter, Esc, Tab, Ctrl+letter: no beep
+    if (msg == WM_SIZE) {
+        const LRESULT r = DefSubclassProc(lv, msg, wp, lp);
+        RECT rc;
+        GetClientRect(lv, &rc);
+        if (ListView_GetColumnWidth(lv, 0) != rc.right) ListView_SetColumnWidth(lv, 0, rc.right);
+        return r;
+    }
+    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) InvalidateRect(lv, nullptr, FALSE);  // the selection shows who has the keys
+    // Back from somewhere else (the editor, mostly): what is listed may be out of date.
+    if (msg == WM_SETFOCUS && (!wp || !IsChild(GetParent(lv), (HWND)wp))) PostMessageW(GetParent(lv), WM_APP_SCRELOAD, 0, 0);
+    return DefSubclassProc(lv, msg, wp, lp);
+}
+
+void scThemeList(HWND lv, COLORREF back) {
+    SetWindowTheme(lv, g.pal.dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+    ListView_SetBkColor(lv, back);
+    ListView_SetTextBkColor(lv, back);
+    ListView_SetTextColor(lv, g.pal.fg);
+    SendMessageW(lv, WM_SETFONT, (WPARAM)g.uiFont, TRUE);
+    // The list asks for the height of its rows when it is told its size changed.
+    RECT rc;
+    GetWindowRect(lv, &rc);
+    WINDOWPOS pos = {};
+    pos.hwnd = lv;
+    pos.cx = rc.right - rc.left;
+    pos.cy = rc.bottom - rc.top;
+    pos.flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOOWNERZORDER | SWP_NOZORDER;
+    SendMessageW(lv, WM_WINDOWPOSCHANGED, 0, (LPARAM)&pos);
+}
+
+// A list whose rows the window draws (WM_DRAWITEM): no header, no frame, one column.
+HWND scList(HWND parent, int id, DWORD style, COLORREF back) {
+    HWND lv = CreateWindowExW(0, L"SysListView32", L"",
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_OWNERDRAWFIXED |
+                                  LVS_SHOWSELALWAYS | style,
+                              0, 0, 0, 0, parent, (HMENU)(INT_PTR)id, g.inst, nullptr);
+    ListView_SetExtendedListViewStyle(lv, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    LVCOLUMNW c = {};
+    c.mask = LVCF_WIDTH;
+    c.cx = 100;
+    ListView_InsertColumn(lv, 0, &c);
+    SetWindowSubclass(lv, scListProc, 1, 0);
+    scThemeList(lv, back);
+    return lv;
+}
+
+// A row's background: the selection where it is selected (fainter while the list does not have the keys).
+void scRowBack(const DRAWITEMSTRUCT* di, COLORREF back) {
+    const RECT& r = di->rcItem;
+    COLORREF c = back;
+    if (di->itemState & ODS_SELECTED) c = GetFocus() == di->hwndItem ? g.pal.selection : g.pal.hot;
+    fillRect(di->hDC, r.left, r.top, r.right, r.bottom, c);
+}
+
+// One line of text in `r`, cut short with an ellipsis. Returns the width it took.
+int scText(HDC dc, RECT r, const std::wstring& t, COLORREF c, UINT align = DT_LEFT) {
+    if (r.right <= r.left || t.empty()) return 0;
+    SIZE sz = {};
+    GetTextExtentPoint32W(dc, t.c_str(), (int)t.size(), &sz);
+    SetTextColor(dc, c);
+    DrawTextW(dc, t.c_str(), (int)t.size(), &r, align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    return std::min((int)sz.cx, (int)(r.right - r.left));
+}
+
+// A file: its name and, after it and dimmer, the folder it is in.
+void scDrawPath(HDC dc, RECT r, const std::wstring& path) {
+    const size_t cut = path.find_last_of(L"\\/");
+    const std::wstring name = cut == std::wstring::npos ? path : path.substr(cut + 1);
+    r.left += scText(dc, r, name, g.pal.fg) + scPx(10);
+    if (cut != std::wstring::npos && cut > 0) scText(dc, r, path.substr(0, cut), g.pal.dim);
+}
+
+// The square for an icon, `x` from the left of row `r`.
+RECT scIconBox(const RECT& r, int x) {
+    const int s = scPx(16), top = (r.top + r.bottom - s) / 2;
+    return {r.left + x, top, r.left + x + s, top + s};
+}
+
+// The strip along the bottom: what is shown on the left, where it is from on the right.
+void scStatusStrip(HDC dc, const RECT& r, const std::wstring& left, const std::wstring& right) {
+    fillRect(dc, r.left, r.top, r.right, r.bottom, g.pal.face);
+    fillRect(dc, r.left, r.top, r.right, r.top + edgeW(), g.pal.border);
+    HGDIOBJ of = SelectObject(dc, g.uiFont);
+    SetBkMode(dc, TRANSPARENT);
+    const int pad = scPx(8);
+    RECT t = {r.left + pad, r.top + edgeW(), r.right - pad, r.bottom};
+    if (!right.empty()) {
+        SIZE sz = {};
+        GetTextExtentPoint32W(dc, right.c_str(), (int)right.size(), &sz);
+        const int w = std::min((int)sz.cx, (int)(t.right - t.left) / 2);
+        RECT rr = {t.right - w, t.top, t.right, t.bottom};
+        SetTextColor(dc, g.pal.faceDim);
+        DrawTextW(dc, right.c_str(), (int)right.size(), &rr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS);
+        t.right -= w + 2 * pad;
+    }
+    scText(dc, t, left, g.pal.faceText);
+    SelectObject(dc, of);
+}
+
+RECT scStatusRect(HWND w) {
+    RECT rc;
+    GetClientRect(w, &rc);
+    rc.top = std::max(0, (int)rc.bottom - g.statusH);
+    return rc;
+}
+
+// A right-click menu, drawn like the others. Returns the command chosen, 0 for none.
+UINT scMenu(HWND owner, HMENU m, POINT screen) {
+    themeOwnerDrawPopup(m);
+    themePopupColors(m, g.pal);
+    const UINT cmd = (UINT)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, screen.x, screen.y, owner, nullptr);
+    themeReleasePopup(m);
+    DestroyMenu(m);
+    return cmd;
+}
+
+// Where a list's menu opens: at the mouse or, from the keyboard, under the row that has the focus.
+POINT scMenuPoint(HWND lv, LPARAM lp) {
+    POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+    if (pt.x == -1 && pt.y == -1) {
+        RECT r = {};
+        const int i = ListView_GetNextItem(lv, -1, LVNI_FOCUSED);
+        if (i < 0 || !ListView_GetItemRect(lv, i, &r, LVIR_BOUNDS)) r = RECT{0, 0, 0, 0};
+        pt.x = r.left + scPx(24);
+        pt.y = r.bottom;
+        ClientToScreen(lv, &pt);
+    }
+    return pt;
+}
+
+// A menu label for any text: its ampersands stay ampersands.
+std::wstring scMenuLabel(const std::wstring& s) {
+    std::wstring out;
+    for (wchar_t ch : s) {
+        if (ch == L'&') out += L'&';
+        out += ch;
+    }
+    return out;
+}
+
+// The words of a search box: lower case, split at spaces.
+template <class Str>
+std::vector<Str> scWords(const Str& text) {
+    std::vector<Str> words;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t sp = text.find(' ', pos);
+        if (sp == Str::npos) sp = text.size();
+        if (sp > pos) words.push_back(text.substr(pos, sp - pos));
+        pos = sp + 1;
+    }
+    return words;
+}
+
+// Whether a path has every word: as it stands anywhere in the path, or its
+// letters in order in the file name.
+bool scPathHas(const std::wstring& path, const std::vector<std::wstring>& words) {
+    if (words.empty()) return true;
+    const size_t slash = path.find_last_of(L"\\/");
+    const size_t name = slash == std::wstring::npos ? 0 : slash + 1;
+    for (const std::wstring& w : words)
+        if (findNoCase(path, 0, w) == std::wstring::npos && fuzzyScore(path, name, w) < 0) return false;
+    return true;
+}
+
+// The icon for what a file is opened for: a Perforce action ("edit",
+// "move/add" ...) or Git's two status letters (" M", "A ", "??" ...).
+StatusIcon scActionIcon(const std::wstring& a, bool git) {
+    const auto has = [&](const wchar_t* s) { return a.find(s) != std::wstring::npos; };
+    if (git) {
+        if (has(L"?")) return ICON_UNTRACKED;
+        if (has(L"D")) return ICON_DELETE;
+        if (has(L"A")) return ICON_ADD;
+        if (has(L"R") || has(L"C")) return ICON_BRANCH;
+        return ICON_EDIT;
+    }
+    if (has(L"delete")) return ICON_DELETE;
+    if (has(L"add")) return ICON_ADD;
+    if (has(L"branch") || has(L"integrate") || has(L"import")) return ICON_BRANCH;
+    return ICON_EDIT;
+}
+
+std::wstring scGitState(const std::wstring& xy) {
+    const auto has = [&](wchar_t ch) { return xy.find(ch) != std::wstring::npos; };
+    if (has(L'?')) return L"untracked";
+    if (has(L'U')) return L"conflict";
+    if (has(L'D')) return L"deleted";
+    if (has(L'A')) return L"added";
+    if (has(L'R')) return L"renamed";
+    if (has(L'C')) return L"copied";
+    return L"modified";
+}
+
+// Opens the files a source-control window asked for, as tabs; the first of
+// them comes to the front.
+void openPicked(std::vector<std::wstring>& paths) {
+    DocState* first = nullptr;
+    for (const std::wstring& p : paths) {
+        if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) continue;  // deleted files have nothing to open
+        if (openInTab(p) && !first) first = g.d;
+    }
+    if (first && tabIndex(first) >= 0) activateTab(tabIndex(first));
+    paths.clear();
+}
+
+void scToFront(HWND w) {
+    if (IsIconic(w)) ShowWindow(w, SW_RESTORE);
+    else ShowWindow(w, SW_SHOW);
+    SetForegroundWindow(w);
+}
+
+// To the editor: its window in front, the keys in the text.
+void scToEditor() {
+    scToFront(g.frame);
+    SetFocus(g.view);
+}
+
+// Opens files in the editor and goes there. Asks first when they are many.
+void scOpenFiles(HWND owner, std::vector<std::wstring>& paths) {
+    if (paths.empty()) return;
+    if (paths.size() > 30 &&
+        msgBox(owner, (L"Open " + std::to_wstring(paths.size()) + L" files as tabs?").c_str(), kAppName, MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
+        return;
+    openPicked(paths);
+    scToEditor();
+}
+
+void scShowInExplorer(HWND owner, const std::wstring& path) {
+    if (path.empty()) return;
+    ShellExecuteW(owner, L"open", L"explorer.exe", (L"/select,\"" + path + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+}
+
+void scCopyPaths(const std::vector<std::wstring>& paths) {
+    std::wstring all;
+    for (const std::wstring& p : paths) {
+        if (!all.empty()) all += L"\r\n";
+        all += p;
+    }
+    if (!all.empty()) setClipboard(all, false);
+}
+
+// Files were checked out, reverted, submitted ...: the tabs take a fresh look.
+void scTabsChanged() {
+    refreshAllTabsVcs();
+    PostMessageW(g.frame, WM_APP_DISKCHECK, 0, 0);
+}
+
+// Creates a panel's window: a child of the editor's window until the docking puts it in its group.
+HWND scCreate(const wchar_t* cls) {
+    return CreateWindowExW(0, cls, L"", WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 0, 0, g.frame, nullptr, g.inst, nullptr);
+}
+
+// Closes a panel: its window goes, and the docking closes the gap.
+void scClose(HWND w) {
+    if (!w) return;
+    const bool hadFocus = GetFocus() == w || IsChild(w, GetFocus());
+    DestroyWindow(w);
+    layoutFrame();
+    if (hadFocus) SetFocus(g.view);
+}
+
+// What every one of the panels does the same way. True when `res` is the answer.
+bool scCommon(HWND w, UINT msg, WPARAM wp, LPARAM lp, LRESULT& res) {
+    switch (msg) {
+    case WM_MEASUREITEM: {
+        MEASUREITEMSTRUCT* mi = (MEASUREITEMSTRUCT*)lp;
+        if (mi->CtlType == ODT_MENU) themeMeasureMenuItem(w, mi, g.uiFont);
+        else mi->itemHeight = (UINT)scRowH();
+        res = TRUE;
+        return true;
+    }
+    case WM_MENUCHAR:
+        if (HIWORD(wp) & MF_POPUP) {
+            res = themeMenuChar((HMENU)lp, (wchar_t)LOWORD(wp));
+            return true;
+        }
+        break;
+    case WM_DRAWITEM:
+        if (((DRAWITEMSTRUCT*)lp)->CtlType == ODT_MENU) {
+            themeDrawMenuItem((DRAWITEMSTRUCT*)lp, g.uiFont, g.pal);
+            res = TRUE;
+            return true;
+        }
+        break;
+    case WM_ERASEBKGND:
+        res = 1;
+        return true;
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORSTATIC:  // a read-only text box asks as a static
+        res = (LRESULT)themeCtlColor(WM_CTLCOLOREDIT, wp, g.pal);
+        return true;
+    case WM_CLOSE:
+        scClose(w);
+        res = 0;
+        return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- Changelists
+//
+// The pending changelists as a tree, each with its files (Git: the changed
+// and the untracked files). Files are dragged from one changelist onto
+// another, as in P4V; everything else is in the right-click menu.
+
+std::vector<std::wstring> g_clWords;  // what the filter box holds: lower case
+ULONGLONG g_clLoaded = 0;             // when the lists were last read
+std::atomic<unsigned> g_clGen{0};     // counts the readings: a result that is not the latest is dropped
+bool g_clReading = false;             // a reading is under way in the background
+int g_clBusy = 0;                     // a menu or a question is open: the lists must not change under it
+struct ClBusy {
+    ClBusy() { g_clBusy++; }
+    ~ClBusy() { g_clBusy--; }
+};
+
+HWND clTree(HWND w) { return GetDlgItem(w, IDC_CL_FILES); }
+
+bool clCollapsed(const std::wstring& id) {
+    return std::find(g_cl.collapsed.begin(), g_cl.collapsed.end(), id) != g_cl.collapsed.end();
+}
+// While a filter is on, every changelist is open: what matches has to be seen.
+bool clFolded(const std::wstring& id) { return g_clWords.empty() && clCollapsed(id); }
+
+bool clFileShown(const ClFile& f) { return scPathHas(f.name, g_clWords); }
+
+// The selected lines of the tree, top to bottom.
+std::vector<int> clSelectedRows(HWND w) {
+    std::vector<int> v;
+    HWND t = clTree(w);
+    for (int i = ListView_GetNextItem(t, -1, LVNI_SELECTED); i >= 0; i = ListView_GetNextItem(t, i, LVNI_SELECTED))
+        if (i < (int)g_cl.rows.size()) v.push_back(i);
+    return v;
+}
+
+// The files the selection stands for, as (list, file): the selected files,
+// and every file of a selected changelist (folded or not), as in P4V. With a
+// filter on, a changelist stands for its files that match.
+std::vector<std::pair<int, int>> clPickedFiles(HWND w) {
+    const ClState& c = g_cl;
+    std::vector<std::pair<int, int>> v;
+    std::vector<char> whole(c.lists.size(), 0);
+    const std::vector<int> sel = clSelectedRows(w);
+    for (int r : sel) {
+        const ClRow& row = c.rows[(size_t)r];
+        if (row.file < 0) whole[(size_t)row.list] = 1;
+    }
+    for (size_t i = 0; i < c.lists.size(); i++)
+        if (whole[i])
+            for (size_t f = 0; f < c.lists[i].files.size(); f++)
+                if (clFileShown(c.lists[i].files[f])) v.push_back({(int)i, (int)f});
+    for (int r : sel) {
+        const ClRow& row = c.rows[(size_t)r];
+        if (row.file >= 0 && !whole[(size_t)row.list]) v.push_back({row.list, row.file});
+    }
+    return v;
+}
+
+// The changelist the focus is in: the focused line's, else the first
+// selected line's. -1 when there is none.
+int clFocusList(HWND w) {
+    HWND t = clTree(w);
+    int r = ListView_GetNextItem(t, -1, LVNI_FOCUSED);
+    if (r < 0) r = ListView_GetNextItem(t, -1, LVNI_SELECTED);
+    return r >= 0 && r < (int)g_cl.rows.size() ? g_cl.rows[(size_t)r].list : -1;
+}
+
+void clStatus(HWND w) {
+    const RECT r = scStatusRect(w);
+    InvalidateRect(w, &r, FALSE);
+}
+
+// Shows what clLoad read as a tree: each changelist, and under it (unless it
+// is folded) its files. `focusList`, if given, gets the selection.
+void clFill(HWND w, int focusList = -1) {
+    ClState& c = g_cl;
+    HWND t = clTree(w);
+    g_clFilling = true;
+    SendMessageW(t, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(t);
+    c.rows.clear();
+    int focusRow = -1;
+    size_t matches = 0;
+    for (size_t i = 0; i < c.lists.size(); i++) {
+        const ClList& l = c.lists[i];
+        std::vector<int> shown;
+        for (size_t f = 0; f < l.files.size(); f++)
+            if (clFileShown(l.files[f])) shown.push_back((int)f);
+        if (!g_clWords.empty() && shown.empty()) continue;  // nothing in it matches the filter
+        matches += shown.size();
+        if ((int)i == focusList) focusRow = (int)c.rows.size();
+        LVITEMW it = {};
+        it.mask = LVIF_TEXT;
+        it.iItem = (int)c.rows.size();
+        it.pszText = (LPWSTR)l.title.c_str();
+        ListView_InsertItem(t, &it);
+        c.rows.push_back({(int)i, -1});
+        if (clFolded(l.id)) continue;
+        for (int f : shown) {
+            LVITEMW fi = {};
+            fi.mask = LVIF_TEXT;
+            fi.iItem = (int)c.rows.size();
+            fi.pszText = (LPWSTR)l.files[(size_t)f].name.c_str();
+            ListView_InsertItem(t, &fi);
+            c.rows.push_back({(int)i, f});
+        }
+    }
+    if (focusRow >= 0) {
+        ListView_SetItemState(t, focusRow, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_EnsureVisible(t, focusRow, FALSE);
+    }
+    SendMessageW(t, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(t, nullptr, TRUE);
+    g_clFilling = false;
+    g_clBar.status = g_clWords.empty() ? std::wstring() : matches ? std::to_wstring(matches) : std::wstring(L"No results");
+    g_clBar.noMatch = !g_clWords.empty() && matches == 0;
+    if (g_clBar.wnd) InvalidateRect(g_clBar.wnd, nullptr, FALSE);
+    clStatus(w);
+}
+
+// A row by name, so that the selection survives reading the lists again: the
+// changelist's id and the file's name ("" for the changelist's own row).
+typedef std::pair<std::wstring, std::wstring> ClKey;
+ClKey clRowKey(const ClRow& row) {
+    const ClList& l = g_cl.lists[(size_t)row.list];
+    return ClKey(l.id, row.file < 0 ? std::wstring() : l.files[(size_t)row.file].name);
+}
+
+std::vector<ClKey> clSelectionKeys(HWND w) {
+    std::vector<ClKey> keys;
+    for (int r : clSelectedRows(w)) keys.push_back(clRowKey(g_cl.rows[(size_t)r]));
+    std::sort(keys.begin(), keys.end());
+    return keys;
+}
+
+void clSelectKeys(HWND w, const std::vector<ClKey>& keys) {
+    if (keys.empty()) return;
+    HWND t = clTree(w);
+    g_clFilling = true;
+    bool first = true;
+    for (size_t r = 0; r < g_cl.rows.size(); r++) {
+        if (!std::binary_search(keys.begin(), keys.end(), clRowKey(g_cl.rows[r]))) continue;
+        const UINT st = LVIS_SELECTED | (first ? LVIS_FOCUSED : 0);
+        ListView_SetItemState(t, (int)r, st, st);
+        first = false;
+    }
+    g_clFilling = false;
+}
+
+// Shows lists that were just read, keeping the place: the changelist
+// `focusId` selected, or the selection (`keys`) and the part of the tree that
+// was in view (`top`, `page`).
+void clShown(HWND w, const std::vector<ClKey>& keys, const std::wstring& focusId, int top, int page) {
+    ClState& c = g_cl;
+    HWND t = clTree(w);
+    g_clLoaded = GetTickCount64();
+    int focus = -1;
+    for (size_t i = 0; i < c.lists.size(); i++)
+        if (!focusId.empty() && c.lists[i].id == focusId) focus = (int)i;
+    clFill(w, focus);
+    if (focus >= 0) return;
+    clSelectKeys(w, keys);
+    const int n = ListView_GetItemCount(t);
+    if (n > 0) ListView_EnsureVisible(t, std::min(n - 1, top + std::max(0, page - 1)), FALSE);
+}
+
+// Reads everything again (waiting for it) and shows it.
+void clReload(HWND w, const std::wstring& focusId = std::wstring()) {
+    HWND t = clTree(w);
+    const int top = ListView_GetTopIndex(t), page = ListView_GetCountPerPage(t);
+    const std::vector<ClKey> keys = clSelectionKeys(w);
+    ++g_clGen;  // whatever is being read in the background is older than this
+    clLoad();
+    clShown(w, keys, focusId, top, page);
+}
+
+void clReadThread(HWND w, unsigned gen, bool git, std::wstring top, std::wstring cwd) {
+    ClData* d = new ClData(clRead(git, top, cwd));
+    d->gen = gen;
+    if (!PostMessageW(w, WM_APP_CLDATA, 0, (LPARAM)d)) delete d;
+}
+
+// Reads the lists again in the background and shows them when they arrive
+// (WM_APP_CLDATA): something was checked out, saved or reverted in the
+// editor, or the panel is looked at again after a while.
+void clRefreshSoon() {
+    HWND w = g_clWnd;
+    if (!w || g_clBusy || g_clReading || g_cl.dragging || GetTickCount64() - g_clLoaded < 2000) return;
+    g_clReading = true;
+    const unsigned gen = ++g_clGen;
+    std::thread(clReadThread, w, gen, g_cl.git, g_cl.top, g_cl.cwd).detach();
+}
+
+// Folds or unfolds a changelist: `want` 1 folds, 0 unfolds, -1 toggles.
+void clFold(HWND w, int list, int want) {
+    ClState& c = g_cl;
+    if (list < 0 || list >= (int)c.lists.size() || !g_clWords.empty()) return;
+    const std::wstring id = c.lists[(size_t)list].id;
+    const bool folded = clCollapsed(id), fold = want < 0 ? !folded : want == 1;
+    if (fold == folded) return;
+    if (fold) c.collapsed.push_back(id);
+    else c.collapsed.erase(std::remove(c.collapsed.begin(), c.collapsed.end(), id), c.collapsed.end());
+    clFill(w, list);
+}
+
+void clFoldAll(HWND w, bool fold) {
+    ClState& c = g_cl;
+    c.collapsed.clear();
+    if (fold)
+        for (const ClList& l : c.lists) c.collapsed.push_back(l.id);
+    clFill(w, clFocusList(w));
+}
+
+// Moves the picked files into the changelist `target`. Perforce: p4 reopen.
+// Git: untracked files are added (nothing else can move).
+void clMoveTo(HWND w, const std::vector<std::pair<int, int>>& files, const std::wstring& target) {
+    ClState& c = g_cl;
+    std::vector<std::wstring> names;
+    for (const auto& f : files) {
+        if (f.first < 0 || f.first >= (int)c.lists.size()) continue;
+        const ClList& l = c.lists[(size_t)f.first];
+        if (l.id == target || f.second < 0 || f.second >= (int)l.files.size()) continue;  // already there
+        if (c.git && l.id != L"untracked") continue;
+        names.push_back(l.files[(size_t)f.second].name);
+    }
+    if (names.empty()) return;
+    if (c.git) clRunOn(w, gitCmd() + L" add --", names, c.top);
+    else clRunOn(w, p4Cmd() + L" reopen -c " + target, names, L"");
+    scTabsChanged();
+    clReload(w, target);  // and show where they went
+}
+
+// Where the picked files are on disk. Perforce has to be asked, a batch at a time.
+std::vector<std::wstring> clLocalPaths(const std::vector<std::pair<int, int>>& picked) {
+    ClState& c = g_cl;
+    std::vector<ClFile*> files;
+    for (const auto& f : picked) files.push_back(&c.lists[(size_t)f.first].files[(size_t)f.second]);
+    if (!c.git) {
+        HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+        for (size_t i = 0; i < files.size(); i += 40) {
+            std::wstring cmd = p4Cmd() + L" -ztag where";
+            size_t n = 0;
+            for (size_t k = i; k < files.size() && k < i + 40; k++, n++) cmd += L" " + quoted(files[k]->name);
+            const std::vector<std::string> paths = ztagAll(clOut(cmd), "path");
+            if (paths.size() != n) continue;  // a file the workspace does not map: left out
+            for (size_t k = 0; k < n; k++) files[i + k]->local = widenUtf8(paths[k]);
+        }
+        SetCursor(old);
+    }
+    std::vector<std::wstring> out;
+    for (const ClFile* f : files)
+        if (!f->local.empty()) out.push_back(f->local);
+    return out;
+}
+
+void clOpen(HWND w) {
+    const ClBusy busy;
+    std::vector<std::wstring> paths = clLocalPaths(clPickedFiles(w));
+    scOpenFiles(w, paths);
+}
+
+void clMoveNew(HWND w, const std::vector<std::pair<int, int>>& files) {
+    const ClBusy busy;
+    std::wstring desc;
+    if (!inputBox(w, L"New Changelist", L"Description:", desc) || desc.empty()) return;
+    const std::wstring target = clNewChangelist(w, desc);
+    if (target.empty()) return;
+    if (files.empty()) clReload(w, target);
+    else clMoveTo(w, files, target);
+}
+
+void clRevert(HWND w) {
+    const ClBusy busy;
+    ClState& c = g_cl;
+    std::vector<std::wstring> names;
+    for (const auto& f : clPickedFiles(w)) {
+        const ClList& l = c.lists[(size_t)f.first];
+        if (c.git && l.id == L"untracked") continue;  // nothing to go back to
+        names.push_back(l.files[(size_t)f.second].name);
+    }
+    if (names.empty()) return;
+    std::wstring msg = L"Revert " + (names.size() == 1 ? names[0] : std::to_wstring(names.size()) + L" files") + L"?\n\n";
+    msg += names.size() == 1 ? L"Every change to it is discarded" : L"Every change to them is discarded";
+    msg += c.git ? L"." : L" and the files are no longer checked out.";
+    msg += L"\n\nThis cannot be undone.";
+    if (msgBox(w, msg.c_str(), kAppName, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+    if (c.git) clRunOn(w, gitCmd() + L" checkout HEAD --", names, c.top);
+    else clRunOn(w, p4Cmd() + L" revert", names, L"");
+    scTabsChanged();
+    clReload(w);
+}
+
+// Submitting goes through the editor's Submit window, which works from the
+// file in front: that has to be a file of this workspace / repository.
+bool clFront(HWND w) {
+    const ClState& c = g_cl;
+    const auto fits = [&](const DocState* d) -> bool {
+        if (d->path.empty() || d->vcs.toolMissing) return false;
+        if (!c.git) return d->vcs.kind == VcsKind::Perforce;
+        return d->vcs.kind == VcsKind::Git && d->path.size() > c.top.size() &&
+               _wcsnicmp(d->path.c_str(), c.top.c_str(), c.top.size()) == 0;
+    };
+    if (fits(g.d)) return true;
+    for (size_t i = 0; i < g.tabs.size(); i++)
+        if (fits(g.tabs[i].get())) {
+            activateTab((int)i);
+            return true;
+        }
+    msgBox(w, c.git ? L"Open a file of this repository in the editor first." : L"Open a file of this workspace in the editor first.",
+           kAppName, MB_OK | MB_ICONINFORMATION);
+    return false;
+}
+
+// Submit (Perforce: the changelist the focus is in) or commit (Git): tick the
+// files, write the description.
+void clSubmit(HWND w) {
+    const ClBusy busy;
+    ClState& c = g_cl;
+    const int li = clFocusList(w);
+    if (li < 0 || c.lists[(size_t)li].files.empty() || (c.git && c.lists[(size_t)li].id == L"untracked")) return;
+    if (!clFront(w)) return;
+    // What goes in is what is on disk.
+    int unsaved = 0;
+    for (auto& t : g.tabs)
+        if (t.get() != g.d && !t->path.empty() && t->doc.modified()) unsaved++;
+    if (unsaved) {
+        std::wstring msg = std::to_wstring(unsaved) + (unsaved == 1 ? L" other open file has" : L" other open files have") +
+                           L" unsaved changes. Files are submitted as they are on disk.\n\nContinue?";
+        if (msgBox(w, msg.c_str(), kAppName, MB_OKCANCEL | MB_ICONWARNING) != IDOK) return;
+    }
+    const std::wstring id = c.lists[(size_t)li].id;
+    if (vcsSubmit(w, c.git ? std::wstring() : id)) PostMessageW(g.frame, WM_APP_DISKCHECK, 0, 0);
+    if (g_clWnd == w) clReload(w);
+}
+
+void clDelete(HWND w) {
+    const ClBusy busy;
+    const int li = clFocusList(w);
+    if (li < 0 || g_cl.git) return;
+    const ClList& l = g_cl.lists[(size_t)li];
+    if (l.id == L"default" || !l.files.empty()) return;
+    const std::wstring id = l.id;
+    if (msgBox(w, (L"Delete changelist " + id + L"?").c_str(), kAppName, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+    clRun(w, p4Cmd() + L" change -d " + id, L"");
+    clReload(w);
+}
+
+// ---- dragging files onto a changelist, as in P4V
+//
+// The list tells us a drag has started; from then on the window has the
+// mouse. The changelist under it lights up when the files can go there, and
+// releasing the button moves them. Esc, or letting go anywhere else, does nothing.
+
+// Whether any of the dragged files could move into changelist `list`.
+bool clCanDrop(int list) {
+    const ClState& c = g_cl;
+    if (list < 0 || list >= (int)c.lists.size()) return false;
+    if (c.git && c.lists[(size_t)list].id != L"changes") return false;
+    for (const auto& f : c.dragged) {
+        if (f.first == list) continue;  // already there
+        if (c.git && c.lists[(size_t)f.first].id != L"untracked") continue;
+        return true;
+    }
+    return false;
+}
+
+// Lights up changelist `list` as the place the files would go (-1: none).
+void clDropMark(HWND w, int list) {
+    ClState& c = g_cl;
+    if (list == c.dropList) return;
+    c.dropList = list;
+    InvalidateRect(clTree(w), nullptr, FALSE);
+    UpdateWindow(clTree(w));
+}
+
+void clDragMove(HWND w, POINT pt) {
+    ClState& c = g_cl;
+    HWND t = clTree(w);
+    POINT p = pt;
+    MapWindowPoints(w, t, &p, 1);
+    RECT tr;
+    GetClientRect(t, &tr);
+    // Near the top or bottom edge the tree scrolls, so any changelist can be reached.
+    const int edge = scPx(18);
+    if (p.x >= 0 && p.x < tr.right) {
+        if (p.y < edge) SendMessageW(t, WM_VSCROLL, SB_LINEUP, 0);
+        else if (p.y > tr.bottom - edge) SendMessageW(t, WM_VSCROLL, SB_LINEDOWN, 0);
+    }
+    LVHITTESTINFO ht = {};
+    ht.pt = p;
+    const int row = PtInRect(&tr, p) ? ListView_HitTest(t, &ht) : -1;
+    const int list = row >= 0 && row < (int)c.rows.size() ? c.rows[(size_t)row].list : -1;
+    const bool ok = clCanDrop(list);
+    clDropMark(w, ok ? list : -1);
+    SetCursor(LoadCursorW(nullptr, ok ? IDC_ARROW : IDC_NO));
+}
+
+void clDragEnd(HWND w, bool drop) {
+    ClState& c = g_cl;
+    if (!c.dragging) return;
+    c.dragging = false;  // first: releasing the mouse below comes back here
+    const int target = c.dropList;
+    clDropMark(w, -1);
+    if (GetCapture() == w) ReleaseCapture();
+    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+    const std::vector<std::pair<int, int>> files = c.dragged;
+    c.dragged.clear();
+    InvalidateRect(clTree(w), nullptr, FALSE);
+    if (drop && target >= 0 && target < (int)c.lists.size()) {
+        const std::wstring id = c.lists[(size_t)target].id;
+        clMoveTo(w, files, id);
+    }
+}
+
+// A row of the tree. A changelist: fold mark, triangle, title, how many files.
+// A file: its icon, name, folder, and on the right what it is opened for.
+void clDrawRow(const DRAWITEMSTRUCT* di) {
+    const ClState& c = g_cl;
+    if (di->itemID >= c.rows.size()) return;
+    const ClRow row = c.rows[di->itemID];
+    if (row.list < 0 || row.list >= (int)c.lists.size()) return;
+    const ClList& l = c.lists[(size_t)row.list];
+    HDC dc = di->hDC;
+    const RECT rc = di->rcItem;
+    scRowBack(di, g.pal.bg);
+    const int pad = scPx(8), px = edgeW();
+    if (row.file < 0 && c.dragging && row.list == c.dropList) {  // the files would land here
+        fillRect(dc, rc.left, rc.top, rc.right, rc.bottom, g.pal.accent);
+        fillRect(dc, rc.left + px, rc.top + px, rc.right - px, rc.bottom - px, blend(g.pal.accent, g.pal.bg, 16));
+    }
+    SetBkMode(dc, TRANSPARENT);
+    if (row.file < 0) {
+        drawStatusIcon(dc, scIconBox(rc, scPx(4)), clFolded(l.id) ? ICON_FOLDED : ICON_UNFOLDED, g.pal);
+        drawStatusIcon(dc, scIconBox(rc, scPx(22)), c.git && l.id == L"untracked" ? ICON_UNTRACKED : ICON_CHANGELIST, g.pal);
+        size_t shown = 0;
+        for (const ClFile& f : l.files)
+            if (clFileShown(f)) shown++;
+        std::wstring count = std::to_wstring(shown);
+        if (shown != l.files.size()) count += L" of " + std::to_wstring(l.files.size());
+        count += l.files.size() == 1 ? L" file" : L" files";
+        HGDIOBJ of = SelectObject(dc, g.uiFont);
+        RECT r = {rc.left + scPx(46), rc.top, rc.right - pad, rc.bottom};
+        r.right -= scText(dc, r, count, g.pal.dim, DT_RIGHT) + pad;
+        SelectObject(dc, scBold());
+        scText(dc, r, l.title, g.pal.fg);
+        SelectObject(dc, of);
+        return;
+    }
+    if (row.file >= (int)l.files.size()) return;
+    const ClFile& f = l.files[(size_t)row.file];
+    drawStatusIcon(dc, scIconBox(rc, scPx(40)), scActionIcon(f.action, c.git), g.pal);
+    HGDIOBJ of = SelectObject(dc, g.uiFont);
+    RECT r = {rc.left + scPx(64), rc.top, rc.right - pad, rc.bottom};
+    r.right -= scText(dc, r, c.git ? scGitState(f.action) : f.action, g.pal.dim, DT_RIGHT) + 2 * pad;
+    scDrawPath(dc, r, f.name);
+    SelectObject(dc, of);
+}
+
+enum ClMenuIds { CLM_OPEN = 1, CLM_ADD, CLM_REVERT, CLM_COPY, CLM_EXPLORER, CLM_SUBMIT, CLM_NEW, CLM_DELETE, CLM_FOLDALL, CLM_UNFOLDALL,
+                 CLM_REFRESH, CLM_MOVENEW, CLM_MOVE0 = 100 };
+
+// The right-click menu: what can be done with the selected files and the
+// changelist they are in.
+void clMenu(HWND w, POINT pt) {
+    const ClBusy busy;
+    ClState& c = g_cl;
+    const std::vector<std::pair<int, int>> files = clPickedFiles(w);
+    const std::vector<int> sel = clSelectedRows(w);
+    const int li = sel.empty() ? -1 : clFocusList(w);
+    bool onList = false, tracked = false, untracked = false;
+    for (int r : sel) onList = onList || c.rows[(size_t)r].file < 0;
+    for (const auto& f : files) {
+        if (c.git && c.lists[(size_t)f.first].id == L"untracked") untracked = true;
+        else tracked = true;
+    }
+    const UINT none = files.empty() ? MF_GRAYED : 0;
+    HMENU m = CreatePopupMenu();
+    if (!sel.empty()) {
+        AppendMenuW(m, MF_STRING | none, CLM_OPEN, onList ? L"&Open All Files\tEnter" : L"&Open\tEnter");
+        if (c.git) {
+            AppendMenuW(m, MF_STRING | (untracked ? 0 : MF_GRAYED), CLM_ADD, L"&Add to Changes");
+        } else {
+            HMENU mv = CreatePopupMenu();
+            for (size_t i = 0; i < c.lists.size(); i++) {
+                bool all = true;  // nothing to move into the changelist everything is already in
+                for (const auto& f : files) all = all && f.first == (int)i;
+                if (!all) AppendMenuW(mv, MF_STRING, (UINT)(CLM_MOVE0 + i), scMenuLabel(c.lists[i].title).c_str());
+            }
+            if (GetMenuItemCount(mv) > 0) AppendMenuW(mv, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(mv, MF_STRING, CLM_MOVENEW, L"&New Changelist...");
+            AppendMenuW(m, MF_POPUP | none, (UINT_PTR)mv, L"&Move to Changelist");
+        }
+        AppendMenuW(m, MF_STRING | (tracked ? 0 : MF_GRAYED), CLM_REVERT, L"Re&vert...\tDel");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING | none, CLM_COPY, L"&Copy Path\tCtrl+C");
+        AppendMenuW(m, MF_STRING | none, CLM_EXPLORER, L"Show in &Explorer");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        if (li >= 0) {
+            const ClList& l = c.lists[(size_t)li];
+            const bool can = !l.files.empty() && !(c.git && l.id == L"untracked");
+            const std::wstring submit =
+                c.git ? std::wstring(L"Co&mmit...")
+                      : L"&Submit " + (l.id == L"default" ? std::wstring(L"Default Changelist") : L"Changelist " + l.id) + L"...";
+            AppendMenuW(m, MF_STRING | (can ? 0 : MF_GRAYED), CLM_SUBMIT, submit.c_str());
+            if (!c.git)
+                AppendMenuW(m, MF_STRING | (l.id != L"default" && l.files.empty() ? 0 : MF_GRAYED), CLM_DELETE, L"&Delete Changelist");
+        }
+    }
+    if (!c.git) AppendMenuW(m, MF_STRING, CLM_NEW, L"&New Changelist...");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (g_clWords.empty() ? 0 : MF_GRAYED), CLM_UNFOLDALL, L"E&xpand All");
+    AppendMenuW(m, MF_STRING | (g_clWords.empty() ? 0 : MF_GRAYED), CLM_FOLDALL, L"Co&llapse All");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, CLM_REFRESH, L"&Refresh\tCtrl+R");
+    const UINT cmd = scMenu(w, m, pt);
+    if (!cmd || g_clWnd != w) return;
+    switch (cmd) {
+    case CLM_OPEN: clOpen(w); break;
+    case CLM_ADD: clMoveTo(w, files, L"changes"); break;
+    case CLM_REVERT: clRevert(w); break;
+    case CLM_COPY: scCopyPaths(clLocalPaths(files)); break;
+    case CLM_EXPLORER: {
+        const std::vector<std::wstring> paths = clLocalPaths(files);
+        if (!paths.empty()) scShowInExplorer(w, paths[0]);
+        break;
+    }
+    case CLM_SUBMIT: clSubmit(w); break;
+    case CLM_NEW: clMoveNew(w, {}); break;
+    case CLM_DELETE: clDelete(w); break;
+    case CLM_FOLDALL: clFoldAll(w, true); break;
+    case CLM_UNFOLDALL: clFoldAll(w, false); break;
+    case CLM_REFRESH: clReload(w); break;
+    case CLM_MOVENEW: clMoveNew(w, files); break;
+    default:
+        if (cmd >= CLM_MOVE0 && cmd - CLM_MOVE0 < c.lists.size()) {
+            const std::wstring target = c.lists[cmd - CLM_MOVE0].id;
+            clMoveTo(w, files, target);
+        }
+    }
+}
+
+void clLayout(HWND w) {
+    RECT rc;
+    GetClientRect(w, &rc);
+    const int top = stripH(), bottom = std::max(top, (int)rc.bottom - g.statusH);
+    if (g_clBar.wnd) MoveWindow(g_clBar.wnd, 0, 0, rc.right, top, TRUE);
+    MoveWindow(clTree(w), 0, top, rc.right, bottom - top, TRUE);
+    InvalidateRect(w, nullptr, FALSE);
+}
+
+LRESULT CALLBACK clProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    LRESULT res = 0;
+    if (scCommon(w, msg, wp, lp, res)) return res;
+    ClState& c = g_cl;
+    switch (msg) {
+    case WM_CREATE: {
+        createBar(g_clBar, w, false);
+        g_clBar.compact = true;
+        g_clBar.placeholder = L"Filter files";
+        g_clBar.changed = [w]() { SetTimer(w, 1, 120, nullptr); };
+        g_clBar.action = [w](int id) {
+            if (id == BAR_ENTER) SetFocus(clTree(w));
+            else if (id == BAR_ESC) {
+                if (GetWindowTextLengthW(g_clBar.edit) > 0) SetWindowTextW(g_clBar.edit, L"");
+                else scToEditor();
+            }
+        };
+        ShowWindow(g_clBar.wnd, SW_SHOW);
+        g_clBar.tabTo = scList(w, IDC_CL_FILES, 0, g.pal.bg);
+        return 0;
+    }
+    case WM_SIZE: clLayout(w); return 0;
+    case WM_SETFOCUS: SetFocus(clTree(w)); return 0;
+    case WM_APP_SCRELOAD: clRefreshSoon(); return 0;
+    case WM_APP_CLDATA: {  // the lists, read in the background
+        std::unique_ptr<ClData> d((ClData*)lp);
+        g_clReading = false;
+        if (d->gen != g_clGen.load() || g_clBusy || c.dragging) return 0;  // not the latest, or in the way right now
+        HWND t = clTree(w);
+        const int top = ListView_GetTopIndex(t), page = ListView_GetCountPerPage(t);
+        const std::vector<ClKey> keys = clSelectionKeys(w);
+        c.where = d->where;
+        c.lists = std::move(d->lists);
+        clShown(w, keys, std::wstring(), top, page);
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(w, &ps);
+        size_t files = 0;
+        for (const ClList& l : c.lists) files += l.files.size();
+        std::wstring left;
+        if (c.git) left = std::to_wstring(files) + (files == 1 ? L" changed file" : L" changed files");
+        else
+            left = std::to_wstring(c.lists.size()) + (c.lists.size() == 1 ? L" changelist" : L" changelists") + L"   \x00B7   " +
+                   std::to_wstring(files) + (files == 1 ? L" file checked out" : L" files checked out");
+        left += c.git ? L"   \x00B7   drag untracked files onto Changes to add them" : L"   \x00B7   drag files onto a changelist to move them";
+        scStatusStrip(dc, scStatusRect(w), left, c.where);
+        EndPaint(w, &ps);
+        return 0;
+    }
+    case WM_TIMER:
+        if (wp == 1) {  // the filter changed, and typing has paused
+            KillTimer(w, 1);
+            g_clWords = scWords(lowerText(editText(g_clBar.edit)));
+            clFill(w);
+        }
+        return 0;
+    case WM_DRAWITEM:
+        if (wp == IDC_CL_FILES) {
+            clDrawRow((const DRAWITEMSTRUCT*)lp);
+            return TRUE;
+        }
+        break;
+    case WM_NOTIFY: {
+        const NMHDR* nm = (const NMHDR*)lp;
+        if (nm->idFrom != IDC_CL_FILES || g_clFilling) break;
+        if (nm->code == LVN_BEGINDRAG) {
+            c.dragged = clPickedFiles(w);
+            if (!c.dragged.empty()) {
+                c.dragging = true;
+                c.dropList = -1;
+                SetCapture(w);
+            }
+        } else if (nm->code == NM_DBLCLK || nm->code == NM_CLICK) {
+            // A changelist folds and unfolds (a click on its mark is enough); a file opens.
+            const NMITEMACTIVATE* ia = (const NMITEMACTIVATE*)lp;
+            if (ia->iItem >= 0 && ia->iItem < (int)c.rows.size()) {
+                const ClRow row = c.rows[(size_t)ia->iItem];
+                const bool dbl = nm->code == NM_DBLCLK;
+                if (row.file < 0) {
+                    // (A double click on the mark is two clicks: the first has folded it already.)
+                    if (dbl != (ia->ptAction.x < scPx(22))) clFold(w, row.list, -1);
+                } else if (dbl) {
+                    clOpen(w);
+                }
+            }
+        }
+        break;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case SCK_ENTER: {
+            const std::vector<int> sel = clSelectedRows(w);
+            if (sel.size() == 1 && c.rows[(size_t)sel[0]].file < 0) clFold(w, c.rows[(size_t)sel[0]].list, -1);
+            else clOpen(w);
+            return 0;
+        }
+        case SCK_ESC:
+            if (c.dragging) clDragEnd(w, false);  // Esc during a drag only ends the drag
+            else scToEditor();
+            return 0;
+        case SCK_TAB:
+        case SCK_FIND: SetFocus(g_clBar.edit); return 0;
+        case SCK_REFRESH: clReload(w); return 0;
+        case SCK_DELETE: clRevert(w); return 0;
+        case SCK_COPY: scCopyPaths(clLocalPaths(clPickedFiles(w))); return 0;
+        case SCK_LEFT:
+        case SCK_RIGHT: clFold(w, clFocusList(w), LOWORD(wp) == SCK_LEFT ? 1 : 0); return 0;
+        }
+        break;
+    case WM_CONTEXTMENU:
+        if (!c.dragging) clMenu(w, scMenuPoint(clTree(w), lp));
+        return 0;
+    case WM_MOUSEMOVE:
+        if (c.dragging) {
+            POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            clDragMove(w, pt);
+            return 0;
+        }
+        break;
+    case WM_LBUTTONUP:
+        if (c.dragging) {
+            clDragEnd(w, true);
+            return 0;
+        }
+        break;
+    case WM_CAPTURECHANGED:
+        if (c.dragging) clDragEnd(w, false);
+        break;
+    case WM_DESTROY:
+        KillTimer(w, 1);
+        ++g_clGen;  // what is still being read is no longer wanted
+        g_clReading = false;
+        g_clWnd = nullptr;
+        g_cl = ClState();
+        g_clWords.clear();
+        return 0;
+    case WM_NCDESTROY: g_clBar = Bar(); break;
+    }
+    return DefWindowProcW(w, msg, wp, lp);
+}
+
+// Source Control > Changelists (Ctrl+Shift+O): opens the panel, or brings it
+// to the front, and reads the lists again.
+void cmdChangelistFiles() {
+    if (g.d->vcs.kind == VcsKind::None || g.d->vcs.toolMissing || g.d->path.empty()) {
+        if (g_clWnd) {  // not a file under source control: the panel as it is
+            dockFront(DP_CHANGES);
+            SetFocus(clTree(g_clWnd));
+        } else {
+            MessageBeep(MB_OK);
+        }
+        return;
+    }
+    const bool git = g.d->vcs.kind == VcsKind::Git;
+    const std::wstring top = git ? gitTop() : std::wstring();
+    if (git && top.empty()) {
+        MessageBeep(MB_OK);
+        return;
+    }
+    // Another kind of source control, or another repository: start afresh.
+    if (g_clWnd && (g_cl.git != git || lstrcmpiW(g_cl.top.c_str(), top.c_str()) != 0)) DestroyWindow(g_clWnd);
+    if (!g_clWnd) {
+        g_cl = ClState();
+        g_clWnd = scCreate(kClClass);
+        if (!g_clWnd) return;
+    }
+    g_cl.git = git;
+    g_cl.top = top;
+    g_cl.cwd = dirOf(g.d->path);  // p4 finds its settings (P4CONFIG) from here
+    ++g_clGen;
+    clLoad();
+    g_clLoaded = GetTickCount64();
+    // Start on the changelist the file in front is in.
+    int cur = g_cl.lists.empty() ? -1 : 0;
+    if (!git && g.d->vcs.opened) {
+        const std::wstring mine = g.d->vcs.change.empty() ? std::wstring(L"default") : g.d->vcs.change;
+        for (size_t i = 0; i < g_cl.lists.size(); i++)
+            if (g_cl.lists[i].id == mine) cur = (int)i;
+    }
+    clFill(g_clWnd, cur);
+    dockFront(DP_CHANGES);
+    SetFocus(clTree(g_clWnd));
+}
+
+// ---------------------------------------------------------------- Workspace Files
+//
+// Every file source control manages below a folder, with a search box (fuzzy:
+// the letters typed have to appear in the name in that order) and views for
+// the files that need attention: changed but not checked out, writable but
+// not checked out, missing. What can be done with the files is in their
+// right-click menu.
+
+std::vector<size_t> g_wsCounts;  // how many files each view holds
+
+HWND wsViewList(HWND w) { return GetDlgItem(w, IDC_WS_VIEWS); }
+HWND wsFileList(HWND w) { return GetDlgItem(w, IDC_WS_FILES); }
+
+// The selected files, as indices into the files.
+std::vector<int> wsSelected(HWND w) {
+    std::vector<int> v;
+    HWND fl = wsFileList(w);
+    for (int i = ListView_GetNextItem(fl, -1, LVNI_SELECTED); i >= 0; i = ListView_GetNextItem(fl, i, LVNI_SELECTED))
+        if ((size_t)i < g_ws.shown.size()) v.push_back(g_ws.shown[(size_t)i]);
+    return v;
+}
+
+void wsStatus(HWND w) {
+    const RECT r = scStatusRect(w);
+    InvalidateRect(w, &r, FALSE);
+}
+
+// The views on the left, each with how many files it holds.
+void wsViews(HWND w) {
+    const WsState& s = g_ws;
+    HWND vl = wsViewList(w);
+    std::vector<size_t> counts((size_t)wsViewCount(), 0);
+    for (const WsFile& f : s.files)
+        for (int v = 0; v < wsViewCount(); v++)
+            if (wsInView(f, v)) counts[(size_t)v]++;
+    g_wsCounts = counts;
+    g_wsFilling = true;
+    if (ListView_GetItemCount(vl) != wsViewCount()) {
+        ListView_DeleteAllItems(vl);
+        for (int v = 0; v < wsViewCount(); v++) {
+            LVITEMW it = {};
+            it.mask = LVIF_TEXT;
+            it.iItem = v;
+            it.pszText = (LPWSTR)(s.git ? kWsViewsGit[v] : kWsViewsP4[v]);
+            ListView_InsertItem(vl, &it);
+        }
+    }
+    ListView_SetItemState(vl, s.view, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    g_wsFilling = false;
+    InvalidateRect(vl, nullptr, FALSE);
+}
+
+// Works out the rows: the files of the view that match every word in the
+// search box, the best matches first.
+void wsApply(HWND w) {
+    WsState& s = g_ws;
+    const std::vector<std::string> words = scWords(s.filter);
+    s.shown.clear();
+    if (words.empty()) {
+        for (size_t i = 0; i < s.files.size(); i++)
+            if (wsInView(s.files[i], s.view)) s.shown.push_back((int)i);
+    } else {
+        std::vector<std::pair<int, int>> hits;  // (how good, which file)
+        for (size_t i = 0; i < s.files.size(); i++) {
+            const WsFile& f = s.files[i];
+            if (!wsInView(f, s.view)) continue;
+            int total = 0;
+            bool ok = true;
+            for (const std::string& word : words) {
+                const int sc = fuzzyPathScore(f.rel, word);
+                if (sc < 0) {
+                    ok = false;
+                    break;
+                }
+                total += sc;
+            }
+            if (ok) hits.push_back({total, (int)i});
+        }
+        std::stable_sort(hits.begin(), hits.end(),
+                         [](const std::pair<int, int>& a, const std::pair<int, int>& b) { return a.first > b.first; });
+        s.shown.reserve(hits.size());
+        for (const auto& h : hits) s.shown.push_back(h.second);
+    }
+    HWND fl = wsFileList(w);
+    g_wsFilling = true;
+    ListView_SetItemState(fl, -1, 0, LVIS_SELECTED);
+    ListView_SetItemCountEx(fl, (int)s.shown.size(), 0);
+    if (!words.empty() && !s.shown.empty()) {  // the best match is ready for Enter
+        ListView_SetItemState(fl, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_EnsureVisible(fl, 0, FALSE);
+    }
+    g_wsFilling = false;
+    InvalidateRect(fl, nullptr, TRUE);
+    g_wsBar.status = words.empty() || s.loading ? std::wstring() : s.shown.empty() ? std::wstring(L"No results") : std::to_wstring(s.shown.size());
+    g_wsBar.noMatch = !words.empty() && !s.loading && s.shown.empty();
+    if (g_wsBar.wnd) InvalidateRect(g_wsBar.wnd, nullptr, FALSE);
+    wsStatus(w);
+}
+
+// Starts reading the list for the folder in g_ws.root (Perforce: "" is the workspace's root).
+void wsStart(HWND w) {
+    WsState& s = g_ws;
+    const unsigned gen = ++g_wsGen;
+    s.loading = true;
+    s.comparing = false;
+    s.note.clear();
+    s.files.clear();
+    s.extras.clear();
+    wsViews(w);
+    wsApply(w);
+    std::thread(wsLoadThread, w, gen, s.git, s.tool, s.root, s.cwd).detach();
+}
+
+// At most this many files per command (checking out half a million files is a job for p4 itself).
+const size_t kWsActionMax = 2000;
+
+bool wsTooMany(HWND w, size_t n) {
+    if (n <= kWsActionMax) return false;
+    msgBox(w, (std::to_wstring(n) + L" files are selected. Select at most " + std::to_wstring(kWsActionMax) + L" at a time.").c_str(),
+           kAppName, MB_OK | MB_ICONINFORMATION);
+    return true;
+}
+
+std::vector<std::wstring> wsSelectedPaths(HWND w, bool onDiskOnly) {
+    const WsState& s = g_ws;
+    std::vector<std::wstring> paths;
+    for (int i : wsSelected(w))
+        if (!onDiskOnly || !(s.files[(size_t)i].flags & kWsMissing)) paths.push_back(wsLocal(s.files[(size_t)i]));
+    return paths;
+}
+
+void wsOpen(HWND w) {
+    std::vector<std::wstring> paths = wsSelectedPaths(w, true);
+    scOpenFiles(w, paths);
+}
+
+// Check Out: p4 edit, into the default changelist.
+void wsCheckOut(HWND w) {
+    WsState& s = g_ws;
+    std::vector<int> pick;
+    std::vector<std::wstring> names;
+    for (int i : wsSelected(w)) {
+        const WsFile& f = s.files[(size_t)i];
+        if (f.flags & (kWsOpened | kWsMissing | kWsUntracked)) continue;
+        pick.push_back(i);
+        names.push_back(wsLocal(f));
+    }
+    if (names.empty() || wsTooMany(w, names.size())) return;
+    if (!clRunOn(w, s.tool + L" edit", names, s.cwd)) return;
+    s.extras.push_back({L"edit", L"default"});
+    for (int i : pick) {
+        WsFile& f = s.files[(size_t)i];
+        f.flags = (unsigned char)((f.flags | kWsOpened | kWsWritable) & ~(kWsModified | kWsUnchecked));
+        f.extra = (int)s.extras.size() - 1;
+    }
+    scTabsChanged();
+    wsViews(w);
+    wsApply(w);
+}
+
+// Reconcile: files changed or deleted outside Perforce are opened for edit or
+// delete in the default changelist (p4 reconcile -e -d).
+void wsReconcile(HWND w) {
+    WsState& s = g_ws;
+    std::vector<int> pick;
+    std::vector<std::wstring> names;
+    for (int i : wsSelected(w)) {
+        const WsFile& f = s.files[(size_t)i];
+        if ((f.flags & (kWsOpened | kWsUntracked)) || !(f.flags & (kWsModified | kWsMissing | kWsUnchecked | kWsWritable))) continue;
+        pick.push_back(i);
+        names.push_back(wsLocal(f));
+    }
+    if (names.empty()) {
+        msgBox(w, L"None of the selected files is changed or missing.", kAppName, MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (wsTooMany(w, names.size())) return;
+    if (!clRunOn(w, s.tool + L" reconcile -e -d", names, s.cwd)) return;
+    s.extras.push_back({L"edit", L"default"});
+    const int asEdit = (int)s.extras.size() - 1;
+    s.extras.push_back({L"delete", L"default"});
+    const int asDelete = (int)s.extras.size() - 1;
+    for (int i : pick) {
+        WsFile& f = s.files[(size_t)i];
+        if (f.flags & kWsMissing) {
+            f.flags |= kWsOpened;
+            f.extra = asDelete;
+        } else if (f.flags & kWsModified) {
+            f.flags = (unsigned char)((f.flags | kWsOpened) & ~kWsModified);
+            f.extra = asEdit;
+        }
+        // Writable files that are the same as the depot are left alone by p4; the ones not compared: Refresh tells.
+    }
+    scTabsChanged();
+    wsViews(w);
+    wsApply(w);
+}
+
+// Make Read-Only: puts the flag back on writable files that are not checked
+// out and are the same as the depot. Changed files keep it off: the flag is
+// what shows they need attention.
+void wsReadOnly(HWND w) {
+    WsState& s = g_ws;
+    int done = 0, skipped = 0;
+    for (int i : wsSelected(w)) {
+        WsFile& f = s.files[(size_t)i];
+        if ((f.flags & (kWsOpened | kWsMissing | kWsUntracked)) || !(f.flags & kWsWritable)) continue;
+        if ((f.flags & (kWsModified | kWsUnchecked)) || s.comparing) {
+            skipped++;
+            continue;
+        }
+        const std::wstring p = wsLocal(f);
+        const DWORD at = GetFileAttributesW(p.c_str());
+        if (at != INVALID_FILE_ATTRIBUTES && SetFileAttributesW(p.c_str(), at | FILE_ATTRIBUTE_READONLY)) {
+            f.flags = (unsigned char)(f.flags & ~kWsWritable);
+            done++;
+        }
+    }
+    if (skipped)
+        msgBox(w, (std::to_wstring(skipped) + (skipped == 1 ? L" file was" : L" files were") +
+                   L" left writable: changed, or not compared with the depot yet.")
+                      .c_str(),
+               kAppName, MB_OK | MB_ICONINFORMATION);
+    if (done) {
+        scTabsChanged();
+        wsViews(w);
+        wsApply(w);
+    }
+}
+
+// Perforce: lists another folder of the workspace (empty: all of it).
+void wsChangeFolder(HWND w) {
+    WsState& s = g_ws;
+    if (s.git || s.loading) return;
+    std::wstring t = s.root;
+    if (!inputBox(w, L"Workspace Files", L"Folder (empty: the whole workspace):", t)) return;
+    while (!t.empty() && (t.back() == L' ' || (t.size() > 3 && (t.back() == L'\\' || t.back() == L'/')))) t.pop_back();
+    s.root = t;
+    wsStart(w);
+}
+
+StatusIcon wsIcon(const WsFile& f) {
+    const WsState& s = g_ws;
+    if (f.flags & kWsUntracked) return ICON_UNTRACKED;
+    if ((f.flags & kWsOpened) && f.extra >= 0 && f.extra < (int)s.extras.size()) return scActionIcon(s.extras[(size_t)f.extra].action, false);
+    if (f.flags & kWsMissing) return ICON_MISSING;
+    if (f.flags & kWsModified) return s.git ? ICON_EDIT : ICON_CHANGED;
+    if (f.flags & (kWsUnchecked | kWsWritable)) return ICON_WRITABLE;
+    return ICON_FILE;
+}
+
+// A file: icon, name, folder; on the right its state and the changelist it is in.
+void wsDrawFile(const DRAWITEMSTRUCT* di) {
+    const WsState& s = g_ws;
+    if (di->itemID >= s.shown.size()) return;
+    const int fi = s.shown[di->itemID];
+    if (fi < 0 || (size_t)fi >= s.files.size()) return;
+    const WsFile& f = s.files[(size_t)fi];
+    HDC dc = di->hDC;
+    const RECT rc = di->rcItem;
+    scRowBack(di, g.pal.bg);
+    drawStatusIcon(dc, scIconBox(rc, scPx(8)), wsIcon(f), g.pal);
+    HGDIOBJ of = SelectObject(dc, g.uiFont);
+    SetBkMode(dc, TRANSPARENT);
+    const int pad = scPx(8);
+    RECT r = {rc.left + scPx(32), rc.top, rc.right - pad, rc.bottom};
+    std::wstring state = wsStateText(f);
+    if ((f.flags & kWsOpened) && f.extra >= 0 && f.extra < (int)s.extras.size()) {
+        const std::wstring& change = s.extras[(size_t)f.extra].change;
+        if (!change.empty()) state += L"   \x00B7   " + (change == L"default" ? std::wstring(L"default changelist") : L"changelist " + change);
+    }
+    if (!state.empty()) {
+        RECT sr = r;
+        sr.left = std::max(r.left, r.right - (r.right - r.left) * 45 / 100);
+        r.right -= scText(dc, sr, state, g.pal.dim, DT_RIGHT) + 2 * pad;
+    }
+    scDrawPath(dc, r, widenUtf8(f.rel));
+    SelectObject(dc, of);
+}
+
+// A view: its icon, its name and how many files are in it.
+void wsDrawView(const DRAWITEMSTRUCT* di) {
+    const WsState& s = g_ws;
+    const int v = (int)di->itemID;
+    if (v < 0 || v >= wsViewCount()) return;
+    HDC dc = di->hDC;
+    const RECT rc = di->rcItem;
+    scRowBack(di, g.pal.face);
+    static const StatusIcon p4Icons[] = {ICON_FILES, ICON_CHANGED, ICON_WRITABLE, ICON_MISSING, ICON_EDIT};
+    static const StatusIcon gitIcons[] = {ICON_FILES, ICON_EDIT, ICON_UNTRACKED};
+    drawStatusIcon(dc, scIconBox(rc, scPx(8)), s.git ? gitIcons[v] : p4Icons[v], g.pal);
+    HGDIOBJ of = SelectObject(dc, g.uiFont);
+    SetBkMode(dc, TRANSPARENT);
+    const int pad = scPx(8);
+    RECT r = {rc.left + scPx(32), rc.top, rc.right - pad, rc.bottom};
+    if (!s.loading && (size_t)v < g_wsCounts.size()) r.right -= scText(dc, r, std::to_wstring(g_wsCounts[(size_t)v]), g.pal.faceDim, DT_RIGHT) + pad;
+    scText(dc, r, s.git ? kWsViewsGit[v] : kWsViewsP4[v], g.pal.faceText);
+    SelectObject(dc, of);
+}
+
+enum WsMenuIds { WSM_OPEN = 1, WSM_EXPLORER, WSM_COPY, WSM_EDIT, WSM_RECONCILE, WSM_READONLY, WSM_FOLDER, WSM_REFRESH };
+
+void wsMenu(HWND w, POINT pt, bool onFiles) {
+    WsState& s = g_ws;
+    const std::vector<int> sel = onFiles ? wsSelected(w) : std::vector<int>();
+    HMENU m = CreatePopupMenu();
+    if (!sel.empty()) {
+        bool onDisk = false, canEdit = false, canReconcile = false, canReadOnly = false;
+        for (int i : sel) {
+            const unsigned char fl = s.files[(size_t)i].flags;
+            if (!(fl & kWsMissing)) onDisk = true;
+            if (!(fl & (kWsOpened | kWsMissing | kWsUntracked))) canEdit = true;
+            if (!(fl & (kWsOpened | kWsUntracked)) && (fl & (kWsModified | kWsMissing | kWsUnchecked | kWsWritable))) canReconcile = true;
+            if (!(fl & (kWsOpened | kWsMissing | kWsUntracked)) && (fl & kWsWritable)) canReadOnly = true;
+        }
+        AppendMenuW(m, MF_STRING | (onDisk ? 0 : MF_GRAYED), WSM_OPEN, L"&Open\tEnter");
+        AppendMenuW(m, MF_STRING | (onDisk ? 0 : MF_GRAYED), WSM_EXPLORER, L"Show in &Explorer");
+        AppendMenuW(m, MF_STRING, WSM_COPY, L"&Copy Path\tCtrl+C");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        if (!s.git) {
+            AppendMenuW(m, MF_STRING | (canEdit ? 0 : MF_GRAYED), WSM_EDIT, L"Check Ou&t");
+            AppendMenuW(m, MF_STRING | (canReconcile ? 0 : MF_GRAYED), WSM_RECONCILE, L"&Reconcile");
+            AppendMenuW(m, MF_STRING | (canReadOnly ? 0 : MF_GRAYED), WSM_READONLY, L"Make Read-O&nly");
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        }
+    }
+    const UINT busy = s.loading ? MF_GRAYED : 0;
+    if (!s.git) AppendMenuW(m, MF_STRING | busy, WSM_FOLDER, L"Chan&ge Folder...");
+    AppendMenuW(m, MF_STRING | busy, WSM_REFRESH, L"Re&fresh\tCtrl+R");
+    const UINT cmd = scMenu(w, m, pt);
+    if (!cmd || g_wsWnd != w) return;
+    switch (cmd) {
+    case WSM_OPEN: wsOpen(w); break;
+    case WSM_EXPLORER: {
+        const std::vector<std::wstring> paths = wsSelectedPaths(w, true);
+        if (!paths.empty()) scShowInExplorer(w, paths[0]);
+        break;
+    }
+    case WSM_COPY: scCopyPaths(wsSelectedPaths(w, false)); break;
+    case WSM_EDIT: wsCheckOut(w); break;
+    case WSM_RECONCILE: wsReconcile(w); break;
+    case WSM_READONLY: wsReadOnly(w); break;
+    case WSM_FOLDER: wsChangeFolder(w); break;
+    case WSM_REFRESH:
+        if (!s.loading) wsStart(w);
+        break;
+    }
+}
+
+// How wide the views are.
+int wsSideW(HWND w) {
+    RECT rc;
+    GetClientRect(w, &rc);
+    return std::min(scPx(240), (int)rc.right / 3);
+}
+
+void wsLayout(HWND w) {
+    RECT rc;
+    GetClientRect(w, &rc);
+    const int top = stripH(), bottom = std::max(top, (int)rc.bottom - g.statusH), side = wsSideW(w), px = edgeW();
+    if (g_wsBar.wnd) MoveWindow(g_wsBar.wnd, 0, 0, rc.right, top, TRUE);
+    MoveWindow(wsViewList(w), 0, top, side, bottom - top, TRUE);
+    MoveWindow(wsFileList(w), side + px, top, std::max(0, (int)rc.right - side - px), bottom - top, TRUE);
+    InvalidateRect(w, nullptr, FALSE);
+}
+
+LRESULT CALLBACK wsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    LRESULT res = 0;
+    if (scCommon(w, msg, wp, lp, res)) return res;
+    WsState& s = g_ws;
+    switch (msg) {
+    case WM_CREATE: {
+        createBar(g_wsBar, w, false);
+        g_wsBar.compact = true;
+        g_wsBar.placeholder = L"Search files";
+        g_wsBar.changed = [w]() { SetTimer(w, 1, 150, nullptr); };
+        g_wsBar.action = [w](int id) {
+            if (id == BAR_ENTER) {
+                HWND fl = wsFileList(w);
+                if (ListView_GetSelectedCount(fl) == 0 && !g_ws.shown.empty())
+                    ListView_SetItemState(fl, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                wsOpen(w);
+            } else if (id == BAR_ESC) {
+                if (GetWindowTextLengthW(g_wsBar.edit) > 0) SetWindowTextW(g_wsBar.edit, L"");
+                else scToEditor();
+            }
+        };
+        ShowWindow(g_wsBar.wnd, SW_SHOW);
+        scList(w, IDC_WS_VIEWS, LVS_SINGLESEL, g.pal.face);
+        g_wsBar.tabTo = scList(w, IDC_WS_FILES, LVS_OWNERDATA, g.pal.bg);
+        return 0;
+    }
+    case WM_SIZE: wsLayout(w); return 0;
+    case WM_SETFOCUS: SetFocus(g_wsBar.edit); return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(w, &ps);
+        RECT rc;
+        GetClientRect(w, &rc);
+        const RECT st = scStatusRect(w);
+        const int side = wsSideW(w);
+        fillRect(dc, side, stripH(), side + edgeW(), st.top, g.pal.border);  // between the views and the files
+        std::wstring left;
+        if (s.loading) left = L"Reading the file list\x2026";
+        else {
+            left = std::to_wstring(s.shown.size()) + L" of " + std::to_wstring(s.files.size()) + L" files";
+            if (s.comparing) left += L"   \x00B7   comparing writable files with the depot\x2026";
+            if (!s.note.empty()) left += L"   \x00B7   " + s.note;
+        }
+        scStatusStrip(dc, st, left, s.root);
+        EndPaint(w, &ps);
+        return 0;
+    }
+    case WM_APP_WSDATA: {
+        std::unique_ptr<WsData> d((WsData*)lp);
+        if (d->gen != g_wsGen.load()) return 0;  // an older load
+        s.files = std::move(d->files);
+        s.extras = std::move(d->extras);
+        s.root = d->root;
+        s.note = d->note;
+        s.loading = false;
+        s.comparing = !s.git;  // the comparison follows, even if only to say there was nothing to compare
+        wsViews(w);
+        wsApply(w);
+        return 0;
+    }
+    case WM_APP_WSMARKS: {
+        std::unique_ptr<WsMarks> m((WsMarks*)lp);
+        if (m->gen != g_wsGen.load()) return 0;
+        for (int i : m->modified)
+            if (i >= 0 && (size_t)i < s.files.size() && !(s.files[(size_t)i].flags & kWsOpened)) s.files[(size_t)i].flags |= kWsModified;
+        for (int i : m->unchecked)
+            if (i >= 0 && (size_t)i < s.files.size() && !(s.files[(size_t)i].flags & kWsOpened)) s.files[(size_t)i].flags |= kWsUnchecked;
+        s.comparing = false;
+        wsViews(w);
+        // The rows change only where the comparison decides who is in the view.
+        if (s.view == 1) wsApply(w);
+        else {
+            InvalidateRect(wsFileList(w), nullptr, FALSE);
+            wsStatus(w);
+        }
+        return 0;
+    }
+    case WM_TIMER:
+        if (wp == 1) {  // the search box changed, and typing has paused
+            KillTimer(w, 1);
+            std::wstring t = editText(g_wsBar.edit);
+            for (wchar_t& ch : t)
+                if (ch == L'/') ch = L'\\';
+            s.filter = wsLower(toUtf8(t));
+            wsApply(w);
+        }
+        return 0;
+    case WM_DRAWITEM:
+        if (wp == IDC_WS_FILES) {
+            wsDrawFile((const DRAWITEMSTRUCT*)lp);
+            return TRUE;
+        }
+        if (wp == IDC_WS_VIEWS) {
+            wsDrawView((const DRAWITEMSTRUCT*)lp);
+            return TRUE;
+        }
+        break;
+    case WM_NOTIFY: {
+        NMHDR* nm = (NMHDR*)lp;
+        if (nm->idFrom == IDC_WS_FILES && nm->code == LVN_GETDISPINFO) {
+            // The list asks for the text of a row (for screen readers; we draw the rows ourselves).
+            NMLVDISPINFOW* di = (NMLVDISPINFOW*)lp;
+            if ((di->item.mask & LVIF_TEXT) && di->item.pszText && di->item.cchTextMax > 0) {
+                std::wstring t;
+                if (di->item.iItem >= 0 && (size_t)di->item.iItem < s.shown.size() && di->item.iSubItem == 0)
+                    t = widenUtf8(s.files[(size_t)s.shown[(size_t)di->item.iItem]].rel);
+                lstrcpynW(di->item.pszText, t.c_str(), di->item.cchTextMax);
+            }
+            return 0;
+        }
+        if (g_wsFilling) break;
+        if (nm->idFrom == IDC_WS_VIEWS && nm->code == LVN_ITEMCHANGED) {
+            const NMLISTVIEW* lv = (const NMLISTVIEW*)lp;
+            if ((lv->uNewState & LVIS_SELECTED) && !(lv->uOldState & LVIS_SELECTED) && lv->iItem != s.view && lv->iItem >= 0 &&
+                lv->iItem < wsViewCount()) {
+                s.view = lv->iItem;
+                wsApply(w);
+            }
+        } else if (nm->idFrom == IDC_WS_FILES && nm->code == NM_DBLCLK) {
+            wsOpen(w);
+        }
+        break;
+    }
+    case WM_COMMAND: {
+        const bool fromViews = (HWND)lp == wsViewList(w);
+        switch (LOWORD(wp)) {
+        case SCK_ENTER:
+            if (fromViews) SetFocus(wsFileList(w));
+            else wsOpen(w);
+            return 0;
+        case SCK_ESC: scToEditor(); return 0;
+        case SCK_TAB: SetFocus(fromViews ? g_wsBar.edit : wsViewList(w)); return 0;
+        case SCK_FIND:
+            SetFocus(g_wsBar.edit);
+            SendMessageW(g_wsBar.edit, EM_SETSEL, 0, -1);
+            return 0;
+        case SCK_REFRESH:
+            if (!s.loading) wsStart(w);
+            return 0;
+        case SCK_COPY:
+            if (!fromViews) scCopyPaths(wsSelectedPaths(w, false));
+            return 0;
+        }
+        break;
+    }
+    case WM_CONTEXTMENU: {
+        const bool onFiles = (HWND)wp == wsFileList(w);
+        wsMenu(w, scMenuPoint(onFiles ? wsFileList(w) : wsViewList(w), lp), onFiles);
+        return 0;
+    }
+    case WM_DESTROY:
+        ++g_wsGen;  // whatever is still being read is no longer wanted
+        KillTimer(w, 1);
+        g_wsWnd = nullptr;
+        g_ws = WsState();  // the list can be large: let it go
+        g_wsCounts.clear();
+        return 0;
+    case WM_NCDESTROY: g_wsBar = Bar(); break;
+    }
+    return DefWindowProcW(w, msg, wp, lp);
+}
+
+// Source Control > Workspace Files (Ctrl+Shift+W).
+void cmdWorkspaceFiles() {
+    if (g.d->vcs.kind == VcsKind::None || g.d->vcs.toolMissing || g.d->path.empty()) {
+        if (g_wsWnd) {
+            dockFront(DP_WORKSPACE);
+            SetFocus(g_wsBar.edit);
+        } else {
+            MessageBeep(MB_OK);
+        }
+        return;
+    }
+    const bool git = g.d->vcs.kind == VcsKind::Git;
+    const std::wstring top = git ? gitTop() : std::wstring();
+    if (git && top.empty()) {
+        MessageBeep(MB_OK);
+        return;
+    }
+    // The same workspace / repository as the panel shows: it only comes to the front, ready for a search.
+    if (g_wsWnd && g_ws.git == git && (!git || lstrcmpiW(g_ws.cwd.c_str(), top.c_str()) == 0)) {
+        dockFront(DP_WORKSPACE);
+        SetFocus(g_wsBar.edit);
+        SendMessageW(g_wsBar.edit, EM_SETSEL, 0, -1);
+        return;
+    }
+    if (g_wsWnd) DestroyWindow(g_wsWnd);
+    g_ws = WsState();
+    g_ws.git = git;
+    if (git) {
+        g_ws.tool = gitCmd();
+        g_ws.root = top;
+        g_ws.cwd = top;
+    } else {
+        g_ws.tool = p4Cmd();
+        g_ws.cwd = dirOf(g.d->path);  // p4 finds its settings (P4CONFIG) from here
+    }
+    g_wsWnd = scCreate(kWsClass);
+    if (!g_wsWnd) return;
+    wsStart(g_wsWnd);
+    dockFront(DP_WORKSPACE);
+    SetFocus(g_wsBar.edit);
+}
+
+// ---------------------------------------------------------------- File History
+//
+// Every revision of a file, newest first, with the description of the one
+// selected below. Enter (or a double click) diffs the file against that
+// revision; getting it and the rest are in the right-click menu.
+
+struct HiState {
+    std::wstring path;  // the file the history is of
+    VcsKind kind = VcsKind::None;
+};
+HiState g_hi;
+bool g_hiFilling = false;
+
+HWND hiList(HWND w) { return GetDlgItem(w, IDC_H_LIST); }
+HWND hiDescBox(HWND w) { return GetDlgItem(w, IDC_H_DESC); }
+int hiSelection(HWND w) { return ListView_GetNextItem(hiList(w), -1, LVNI_SELECTED); }
+
+// The open tab of that file; nullptr when it has been closed.
+DocState* hiDoc() {
+    for (auto& t : g.tabs)
+        if (!t->path.empty() && lstrcmpiW(t->path.c_str(), g_hi.path.c_str()) == 0) return t.get();
+    return nullptr;
+}
+
+// Brings the file to the front in the editor (opening it again if its tab was
+// closed): diffing and getting a revision work on the file in front.
+bool hiFront(HWND w) {
+    DocState* d = hiDoc();
+    if (d) {
+        if (d != g.d) activateTab(tabIndex(d));
+    } else if (!openInTab(g_hi.path)) {
+        return false;
+    }
+    if (lstrcmpiW(g.d->path.c_str(), g_hi.path.c_str()) != 0 || g.d->vcs.kind != g_hi.kind) {
+        // Opened a moment ago: source control has not answered for it yet.
+        msgBox(w, L"The file was opened again in the editor. Try once more in a moment.", kAppName, MB_OK | MB_ICONINFORMATION);
+        return false;
+    }
+    return true;
+}
+
+// Where the columns start, from the left of a row.
+struct HiCols {
+    int rev, change, date, user, action, desc;
+};
+HiCols hiCols() {
+    const bool p4 = g_hi.kind == VcsKind::Perforce;
+    HiCols c;
+    c.rev = scPx(32);  // after the icon
+    c.change = c.rev + scPx(p4 ? 56 : 84);
+    c.date = c.change + (p4 ? scPx(76) : 0);  // Git has no second number
+    c.user = c.date + scPx(128);
+    c.action = c.user + scPx(124);
+    c.desc = c.action + scPx(88);
+    return c;
+}
+
+// The description of the selected revision, in the box below the list.
+void hiDesc(HWND w) {
+    const int i = hiSelection(w);
+    std::wstring out;
+    if (i >= 0 && (size_t)i < g_history.size()) {
+        const Revision& r = g_history[(size_t)i];
+        const bool p4 = g_hi.kind == VcsKind::Perforce;
+        std::wstring d = (p4 ? L"Change " + r.change + L"  \x00B7  #" + r.rev : L"Commit " + r.change) + L"  \x00B7  " + r.user + L"  \x00B7  " +
+                         formatTime(r.time) + L"\n\n" + r.desc;
+        for (wchar_t ch : d) {  // text boxes want \r\n
+            if (ch == L'\r') continue;
+            if (ch == L'\n') out += L'\r';
+            out += ch;
+        }
+    }
+    SetWindowTextW(hiDescBox(w), out.c_str());
+}
+
+void hiFill(HWND w) {
+    HWND lv = hiList(w);
+    const DocState* d = hiDoc();
+    g_hiFilling = true;
+    SendMessageW(lv, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(lv);
+    int sel = 0;
+    for (size_t i = 0; i < g_history.size(); i++) {
+        const Revision& r = g_history[i];
+        LVITEMW it = {};
+        it.mask = LVIF_TEXT;
+        it.iItem = (int)i;
+        it.pszText = (LPWSTR)r.rev.c_str();
+        ListView_InsertItem(lv, &it);
+        if (d && !d->baseSpec.empty() && r.spec == d->baseSpec) sel = (int)i;  // the one being diffed against
+    }
+    if (!g_history.empty()) {
+        ListView_SetItemState(lv, sel, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_EnsureVisible(lv, sel, FALSE);
+    }
+    SendMessageW(lv, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(lv, nullptr, TRUE);
+    g_hiFilling = false;
+    hiDesc(w);
+    InvalidateRect(w, nullptr, FALSE);
+}
+
+// Reads the history of g_hi.path. False (after saying why) when there is none.
+bool hiLoad(HWND owner) {
+    std::vector<Revision> revs;
+    std::wstring err;
+    HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    const bool ok = fileHistory(g_hi.path, g_hi.kind, revs, err);
+    SetCursor(old);
+    if (!ok) {
+        msgBox(owner, (L"No history for " + fileNameOf(g_hi.path) + L".\n\n" + err).c_str(), kAppName, MB_OK | MB_ICONINFORMATION);
+        return false;
+    }
+    g_history = std::move(revs);
+    return true;
+}
+
+void hiDrawRow(const DRAWITEMSTRUCT* di) {
+    if (di->itemID >= g_history.size()) return;
+    const Revision& r = g_history[di->itemID];
+    const bool p4 = g_hi.kind == VcsKind::Perforce;
+    const DocState* d = hiDoc();
+    const bool base = d && !d->baseSpec.empty() && d->baseSpec == r.spec;  // the editor is diffing against this one
+    HDC dc = di->hDC;
+    const RECT rc = di->rcItem;
+    scRowBack(di, g.pal.bg);
+    const HiCols c = hiCols();
+    const int pad = scPx(8);
+    drawStatusIcon(dc, scIconBox(rc, scPx(8)), scActionIcon(r.action, !p4), g.pal);
+    SetBkMode(dc, TRANSPARENT);
+    const auto cell = [&](int from, int to, const std::wstring& t, COLORREF col) {
+        RECT cr = {rc.left + from, rc.top, std::min((int)rc.right, (int)rc.left + to) - pad, rc.bottom};
+        scText(dc, cr, t, col);
+    };
+    HGDIOBJ of = SelectObject(dc, base ? scBold() : g.uiFont);
+    cell(c.rev, c.change, p4 ? L"#" + r.rev : r.rev, base && !(di->itemState & ODS_SELECTED) ? g.pal.accent : g.pal.fg);
+    SelectObject(dc, g.uiFont);
+    if (p4) cell(c.change, c.date, r.change, g.pal.dim);
+    cell(c.date, c.user, formatTime(r.time), g.pal.dim);
+    cell(c.user, c.action, r.user, g.pal.fg);
+    cell(c.action, c.desc, r.action, g.pal.dim);
+    cell(c.desc, (int)(rc.right - rc.left) + pad, firstLine(r.desc), g.pal.fg);
+    SelectObject(dc, of);
+}
+
+// How high the description box is.
+int hiDescH(HWND w) {
+    RECT rc;
+    GetClientRect(w, &rc);
+    const int avail = std::max(0, (int)rc.bottom - 2 * g.statusH);
+    return std::min(avail / 2, std::max(scRowH() * 4, avail * 28 / 100));
+}
+
+void hiLayout(HWND w) {
+    RECT rc;
+    GetClientRect(w, &rc);
+    const int top = g.statusH, bottom = std::max(top, (int)rc.bottom - g.statusH), dh = hiDescH(w), px = edgeW(), pad = scPx(8);
+    const int listH = std::max(0, bottom - top - dh - px);
+    MoveWindow(hiList(w), 0, top, rc.right, listH, TRUE);
+    MoveWindow(hiDescBox(w), pad, top + listH + px + pad, std::max(0, (int)rc.right - pad), std::max(0, dh - pad), TRUE);
+    InvalidateRect(w, nullptr, FALSE);
+}
+
+enum HiMenuIds { HIM_DIFF = 1, HIM_GET, HIM_LATEST, HIM_COPYREV, HIM_COPYDESC, HIM_REFRESH };
+
+void hiCommand(HWND w, UINT cmd) {
+    const int i = hiSelection(w);
+    const bool have = i >= 0 && (size_t)i < g_history.size();
+    switch (cmd) {
+    case HIM_DIFF:
+        if (have && hiFront(w)) {
+            const Revision r = g_history[(size_t)i];
+            diffAgainstRevision(r);
+            scToEditor();
+        }
+        break;
+    case HIM_GET:
+        if (have && hiFront(w)) {
+            const Revision r = g_history[(size_t)i];
+            if (getRevision(w, r)) scToEditor();
+        }
+        break;
+    case HIM_LATEST:
+        if (hiFront(w)) {
+            diffAgainstLatest();
+            scToEditor();
+        }
+        break;
+    case HIM_COPYREV:
+        if (have) setClipboard(g_history[(size_t)i].change, false);
+        break;
+    case HIM_COPYDESC:
+        if (have) setClipboard(g_history[(size_t)i].desc, false);
+        break;
+    case HIM_REFRESH:
+        if (hiLoad(w)) hiFill(w);
+        break;
+    }
+    if (g_hiWnd == w) InvalidateRect(hiList(w), nullptr, FALSE);  // the revision diffed against may be another now
+}
+
+void hiMenu(HWND w, POINT pt) {
+    const int i = hiSelection(w);
+    const UINT none = i >= 0 && (size_t)i < g_history.size() ? 0 : MF_GRAYED;
+    const DocState* d = hiDoc();
+    const bool p4 = g_hi.kind == VcsKind::Perforce;
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING | none, HIM_DIFF, L"&Diff Against This Revision\tEnter");
+    AppendMenuW(m, MF_STRING | none, HIM_GET, L"&Get This Revision...");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (d && !d->baseSpec.empty() ? 0 : MF_GRAYED), HIM_LATEST, L"Diff Against &Latest");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | none, HIM_COPYREV, p4 ? L"&Copy Change Number\tCtrl+C" : L"&Copy Commit Hash\tCtrl+C");
+    AppendMenuW(m, MF_STRING | none, HIM_COPYDESC, L"Copy D&escription");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, HIM_REFRESH, L"&Refresh\tCtrl+R");
+    const UINT cmd = scMenu(w, m, pt);
+    if (cmd && g_hiWnd == w) hiCommand(w, cmd);
+}
+
+// The description box: Tab, Esc and Ctrl+R are the panel's.
+LRESULT CALLBACK scEditProc(HWND e, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_KEYDOWN && (wp == VK_TAB || wp == VK_ESCAPE || (wp == 'R' && GetKeyState(VK_CONTROL) < 0))) {
+        const int cmd = wp == VK_TAB ? SCK_TAB : wp == VK_ESCAPE ? SCK_ESC : SCK_REFRESH;
+        SendMessageW(GetParent(e), WM_COMMAND, MAKEWPARAM(cmd, 0), (LPARAM)e);
+        return 0;
+    }
+    if (msg == WM_CHAR && (wp == L'\t' || wp == 27 || wp == 18)) return 0;  // 18: Ctrl+R
+    if (msg == WM_CHAR && wp == 1) {  // Ctrl+A
+        SendMessageW(e, EM_SETSEL, 0, -1);
+        return 0;
+    }
+    return DefSubclassProc(e, msg, wp, lp);
+}
+
+LRESULT CALLBACK hiProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    LRESULT res = 0;
+    if (scCommon(w, msg, wp, lp, res)) return res;
+    switch (msg) {
+    case WM_CREATE: {
+        scList(w, IDC_H_LIST, LVS_SINGLESEL, g.pal.bg);
+        HWND e = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 0, 0, 0, 0,
+                                 w, (HMENU)(INT_PTR)IDC_H_DESC, g.inst, nullptr);
+        SendMessageW(e, WM_SETFONT, (WPARAM)g.uiFont, FALSE);
+        SetWindowSubclass(e, scEditProc, 1, 0);
+        return 0;
+    }
+    case WM_SIZE: hiLayout(w); return 0;
+    case WM_SETFOCUS: SetFocus(hiList(w)); return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(w, &ps);
+        RECT rc;
+        GetClientRect(w, &rc);
+        const RECT st = scStatusRect(w);
+        const int px = edgeW(), pad = scPx(8), dh = hiDescH(w);
+        const bool p4 = g_hi.kind == VcsKind::Perforce;
+        // The headings of the columns.
+        fillRect(dc, 0, 0, rc.right, g.statusH, g.pal.face);
+        fillRect(dc, 0, g.statusH - px, rc.right, g.statusH, g.pal.border);
+        HGDIOBJ of = SelectObject(dc, g.uiFont);
+        SetBkMode(dc, TRANSPARENT);
+        const HiCols c = hiCols();
+        const auto head = [&](int from, int to, const wchar_t* t) {
+            RECT hr = {from, 0, std::min((int)rc.right, to) - pad, g.statusH - px};
+            scText(dc, hr, t, g.pal.faceDim);
+        };
+        head(c.rev, c.change, p4 ? L"Rev" : L"Commit");
+        if (p4) head(c.change, c.date, L"Change");
+        head(c.date, c.user, L"Date");
+        head(c.user, c.action, p4 ? L"User" : L"Author");
+        head(c.action, c.desc, L"Action");
+        head(c.desc, (int)rc.right + pad, L"Description");
+        SelectObject(dc, of);
+        // Around the description box.
+        fillRect(dc, 0, st.top - dh - px, rc.right, st.top - dh, g.pal.border);
+        fillRect(dc, 0, st.top - dh, rc.right, st.top, g.pal.bg);
+        scStatusStrip(dc, st, std::to_wstring(g_history.size()) + (g_history.size() == 1 ? L" revision" : L" revisions"), g_hi.path);
+        EndPaint(w, &ps);
+        return 0;
+    }
+    case WM_DRAWITEM:
+        if (wp == IDC_H_LIST) {
+            hiDrawRow((const DRAWITEMSTRUCT*)lp);
+            return TRUE;
+        }
+        break;
+    case WM_NOTIFY: {
+        const NMHDR* nm = (const NMHDR*)lp;
+        if (nm->idFrom != IDC_H_LIST || g_hiFilling) break;
+        if (nm->code == LVN_ITEMCHANGED) {
+            const NMLISTVIEW* lv = (const NMLISTVIEW*)lp;
+            if ((lv->uNewState & LVIS_SELECTED) && !(lv->uOldState & LVIS_SELECTED)) hiDesc(w);
+        } else if (nm->code == NM_DBLCLK) {
+            hiCommand(w, HIM_DIFF);
+        }
+        break;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case SCK_ENTER: hiCommand(w, HIM_DIFF); return 0;
+        case SCK_ESC: scToEditor(); return 0;
+        case SCK_TAB: SetFocus((HWND)lp == hiList(w) ? hiDescBox(w) : hiList(w)); return 0;
+        case SCK_REFRESH: hiCommand(w, HIM_REFRESH); return 0;
+        case SCK_COPY: hiCommand(w, HIM_COPYREV); return 0;
+        }
+        break;
+    case WM_CONTEXTMENU:
+        if ((HWND)wp != hiDescBox(w)) hiMenu(w, scMenuPoint(hiList(w), lp));
+        return 0;
+    case WM_DESTROY:
+        g_hiWnd = nullptr;
+        g_hi = HiState();
+        g_history.clear();
+        return 0;
+    }
+    return DefWindowProcW(w, msg, wp, lp);
+}
+
+// Source Control > File History: of the file in front.
+void cmdHistory() {
+    if (g.d->vcs.kind == VcsKind::None || g.d->vcs.toolMissing || g.d->path.empty()) {
+        if (g_hiWnd) {
+            dockFront(DP_HISTORY);
+            SetFocus(hiList(g_hiWnd));
+        } else {
+            MessageBeep(MB_OK);
+        }
+        return;
+    }
+    const HiState was = g_hi;
+    g_hi.path = g.d->path;
+    g_hi.kind = g.d->vcs.kind;
+    if (!hiLoad(g.frame)) {
+        g_hi = was;  // the panel, if open, still shows the file it showed
+        return;
+    }
+    if (!g_hiWnd) {
+        g_hiWnd = scCreate(kHiClass);
+        if (!g_hiWnd) return;
+    }
+    hiFill(g_hiWnd);
+    dockFront(DP_HISTORY);  // (also puts the file's name in the caption)
+    SetFocus(hiList(g_hiWnd));
+}
+
+// ---- all three
+
+// The theme, the fonts or the DPI changed.
+void scTheme() {
+    if (g_scBold) {
+        DeleteObject(g_scBold);
+        g_scBold = nullptr;
+    }
+    if (g_clWnd) scThemeList(clTree(g_clWnd), g.pal.bg);
+    if (g_wsWnd) {
+        scThemeList(wsViewList(g_wsWnd), g.pal.face);
+        scThemeList(wsFileList(g_wsWnd), g.pal.bg);
+    }
+    if (g_hiWnd) {
+        scThemeList(hiList(g_hiWnd), g.pal.bg);
+        SendMessageW(hiDescBox(g_hiWnd), WM_SETFONT, (WPARAM)g.uiFont, TRUE);
+    }
+    for (HWND w : {g_clWnd, g_wsWnd, g_hiWnd}) {
+        if (!w) continue;
+        SendMessageW(w, WM_SIZE, 0, 0);  // lay out again: the strips follow the font
+        RedrawWindow(w, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+    }
+}
+
+// The editor is closing: the panels go first, while what they use is still there.
+void scCloseAll() {
+    for (HWND w : {g_clWnd, g_wsWnd, g_hiWnd})
+        if (w) DestroyWindow(w);
 }
 
 u64 findFrom(const std::string& nd, u64 from, bool down, bool matchCase, bool word) {
@@ -4073,7 +6891,7 @@ bool findNext(bool down) {
     if (hit == NPOS && findBarOpen()) return false;
     if (hit == NPOS) {
         std::wstring msg = std::wstring(L"Cannot find \"") + g.findBuf + L"\"";
-        MessageBoxW(g.findDlg ? g.findDlg : g.frame, msg.c_str(), kAppName, MB_OK | MB_ICONINFORMATION);
+        msgBox(g.findDlg ? g.findDlg : g.frame, msg.c_str(), kAppName, MB_OK | MB_ICONINFORMATION);
         return false;
     }
     g.d->anchor = hit;
@@ -4125,7 +6943,7 @@ void replaceAll() {
         g_findBar.noMatch = count == 0;
         InvalidateRect(g_findBar.wnd, nullptr, FALSE);
     } else {
-        MessageBoxW(g.frame, b, kAppName, MB_OK | MB_ICONINFORMATION);
+        msgBox(g.frame, b, kAppName, MB_OK | MB_ICONINFORMATION);
     }
 }
 
@@ -4337,8 +7155,8 @@ INT_PTR CALLBACK gotoProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
 
 void cmdGoto() {
     if (!g.d->doc.linesKnown()) {
-        MessageBoxW(g.frame, L"Lines are still being counted for this file. Try again in a moment.", kAppName,
-                    MB_OK | MB_ICONINFORMATION);
+        msgBox(g.frame, L"Lines are still being counted for this file. Try again in a moment.", kAppName,
+               MB_OK | MB_ICONINFORMATION);
         return;
     }
     if (DialogBoxParamW(g.inst, MAKEINTRESOURCEW(IDD_GOTO), g.frame, gotoProc, 0) != 1) return;
@@ -4378,6 +7196,7 @@ void loadSettings() {
     g.showWs = GetPrivateProfileIntW(L"view", L"whitespace", 0, f) != 0;
     g_fv.split = std::clamp((int)GetPrivateProfileIntW(L"view", L"folderSplit", 200, f), 80, 600) / 1000.0;
     g_fvStartOn = GetPrivateProfileIntW(L"view", L"folderView", 0, f) != 0;
+    loadDockSettings(f);
     g.termSplit = std::clamp((int)GetPrivateProfileIntW(L"view", L"terminalSplit", 320, f), 80, 850) / 1000.0;
     g.recent.clear();
     for (int i = 0; i < 12; i++) {
@@ -4436,6 +7255,7 @@ void saveSettings() {
     putInt(L"view", L"whitespace", g.showWs ? 1 : 0, f);
     putInt(L"view", L"terminalSplit", (int)(g.termSplit * 1000 + 0.5), f);
     putInt(L"view", L"folderView", g_fv.on ? 1 : 0, f);
+    saveDock();
     putInt(L"view", L"folderSplit", (int)(g_fv.split * 1000 + 0.5), f);
 
     putInt(L"view", L"diffSplit", (int)(g.diffSplit * 1000 + 0.5), f);
@@ -5194,7 +8014,7 @@ const u64 kWholeFileMax = 256ull << 20;
 
 bool wholeFileOk() {
     if (g.d->doc.size() <= kWholeFileMax) return true;
-    MessageBoxW(g.frame, L"This file is too large to convert (limit 256 MB).", kAppName, MB_OK | MB_ICONINFORMATION);
+    msgBox(g.frame, L"This file is too large to convert (limit 256 MB).", kAppName, MB_OK | MB_ICONINFORMATION);
     return false;
 }
 
@@ -5217,9 +8037,9 @@ void setEncoding(FileEnc e) {
         int m = w.empty() ? 0 : WideCharToMultiByte(to, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, toAnsi ? &lossy : nullptr);
         std::string out((size_t)m, '\0');
         if (m) WideCharToMultiByte(to, 0, w.data(), (int)w.size(), &out[0], m, nullptr, toAnsi ? &lossy : nullptr);
-        if (lossy && MessageBoxW(g.frame,
-                                 L"Some characters in this file have no ANSI equivalent and will become \"?\".\n\nConvert anyway?",
-                                 kAppName, MB_OKCANCEL | MB_ICONWARNING) != IDOK)
+        if (lossy && msgBox(g.frame,
+                            L"Some characters in this file have no ANSI equivalent and will become \"?\".\n\nConvert anyway?",
+                            kAppName, MB_OKCANCEL | MB_ICONWARNING) != IDOK)
             return;
         g.d->enc = e;  // first, so the new text is laid out with the right decoding
         if (out != t) replaceWhole(out);
@@ -5397,7 +8217,7 @@ void checkDisk(bool mayAsk) {
         std::wstring msg = fileNameOf(g.d->path) +
                            L"\n\nThis file was changed outside JustNotepad. Reload it and lose the changes made here?";
         DocState* asked = g.d;
-        int r = MessageBoxW(g.frame, msg.c_str(), kAppName, MB_YESNO | MB_ICONWARNING);
+        int r = msgBox(g.frame, msg.c_str(), kAppName, MB_YESNO | MB_ICONWARNING);
         busy = false;
         if (g.d != asked) return;
         if (r != IDYES) {
@@ -5474,7 +8294,7 @@ void openRecent(size_t i) {
     const std::wstring p = g.recent[i];
     if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) {
         std::wstring msg = p + L"\n\nThis file no longer exists. Remove it from the list?";
-        if (MessageBoxW(g.frame, msg.c_str(), kAppName, MB_YESNO | MB_ICONQUESTION) == IDYES) {
+        if (msgBox(g.frame, msg.c_str(), kAppName, MB_YESNO | MB_ICONQUESTION) == IDYES) {
             g.recent.erase(g.recent.begin() + (std::ptrdiff_t)i);
             saveRecent();
         }
@@ -5577,7 +8397,7 @@ void cmdPrint() {
     DeleteObject(font);
     DeleteDC(dc);
     SetCursor(oldCur);
-    if (!ok) MessageBoxW(g.frame, L"Printing failed.", kAppName, MB_OK | MB_ICONWARNING);
+    if (!ok) msgBox(g.frame, L"Printing failed.", kAppName, MB_OK | MB_ICONWARNING);
 }
 
 // ====================================================================== encoding menu (File > Encoding, status bar)
@@ -5871,7 +8691,7 @@ bool applyNodeEdit(int id, const std::wstring& text) {
     case DataNode::Attribute: raw = xmlEscape(v, true); break;
     case DataNode::Comment:
         if (v.find("--") != std::string::npos) {
-            MessageBoxW(g.frame, L"An XML comment cannot contain \"--\".", kAppName, MB_OK | MB_ICONINFORMATION);
+            msgBox(g.frame, L"An XML comment cannot contain \"--\".", kAppName, MB_OK | MB_ICONINFORMATION);
             return false;
         }
         raw = v;
@@ -6045,8 +8865,8 @@ void layoutMarkdown(int width) {
     L.version = g.d->doc.version();
     L.doc = g.d;
     const int px = MulDiv(1, g.dpi, 96);
-    const int pad = 18 * px, maxX = std::max(pad + 40 * px, width - pad);
-    const COLORREF fg = g.pal.fg, bg = g.pal.bg, dim = blend(fg, bg, 55), codeBg = blend(fg, bg, g.pal.dark ? 9 : 6);
+    const int pad = MulDiv(16, g.dpi, 96), maxX = std::max(pad + MulDiv(40, g.dpi, 96), width - pad);
+    const COLORREF fg = g.pal.fg, bg = g.pal.bg, dim = g.pal.dim, codeBg = blend(fg, bg, g.pal.dark ? 9 : 6);
     const COLORREF heading = g.pal.dark ? RGB(240, 240, 240) : RGB(10, 10, 10);
     const int bodyH = fontHeight(dc, MF_BODY);
     int y = pad;
@@ -6097,7 +8917,7 @@ void layoutMarkdown(int width) {
                     while (!core.empty() && core.back() == L' ') core.pop_back();
                     MdOp b;
                     b.kind = MdOp::Fill;
-                    b.rc = {x - 2 * px, yy, x + measure(core, f) + 2 * px, yy + lh - 2 * px};
+                    b.rc = {x - MulDiv(2, g.dpi, 96), yy, x + measure(core, f) + MulDiv(2, g.dpi, 96), yy + lh - MulDiv(2, g.dpi, 96)};
                     b.color = codeBg;
                     L.ops.push_back(b);
                 }
@@ -6121,7 +8941,7 @@ void layoutMarkdown(int width) {
     L.blockTop.resize(g_mdBlocks.size());
     for (size_t bi = 0; bi < g_mdBlocks.size(); bi++) {
         const MdBlock& b = g_mdBlocks[bi];
-        const int qx = pad + b.quote * 16 * px;
+        const int qx = pad + b.quote * MulDiv(16, g.dpi, 96);
         const int blockY = y;
         L.blockTop[bi] = y;
         switch (b.kind) {
@@ -6133,23 +8953,23 @@ void layoutMarkdown(int width) {
             if (b.level <= 2) {  // a rule under the big headings
                 MdOp r;
                 r.kind = MdOp::Fill;
-                r.rc = {qx, y + 2 * px, maxX, y + 3 * px};
+                r.rc = {qx, y + MulDiv(2, g.dpi, 96), maxX, y + MulDiv(3, g.dpi, 96)};
                 r.color = g.pal.border;
                 L.ops.push_back(r);
-                y += 6 * px;
+                y += MulDiv(6, g.dpi, 96);
             }
-            y += 6 * px;
+            y += MulDiv(6, g.dpi, 96);
             break;
         }
         case MdBlock::Paragraph: y = flow(b.runs, qx, y, MF_BODY, fg) + bodyH * 6 / 10; break;
         case MdBlock::ListItem: {
-            const int ind = qx + b.level * 22 * px, textX = ind + 20 * px;
+            const int ind = qx + b.level * MulDiv(22, g.dpi, 96), textX = ind + MulDiv(20, g.dpi, 96);
             const int lh = bodyH * 135 / 100;
             if (b.task >= 0) {  // a square check box
                 const int s = bodyH * 7 / 10;
                 MdOp box;
                 box.kind = MdOp::Box;
-                box.rc = {ind + 2 * px, y + (lh - s) / 2, ind + 2 * px + s, y + (lh - s) / 2 + s};
+                box.rc = {ind + MulDiv(2, g.dpi, 96), y + (lh - s) / 2, ind + MulDiv(2, g.dpi, 96) + s, y + (lh - s) / 2 + s};
                 box.color = b.task ? g.pal.accent : dim;
                 box.strike = b.task == 1;  // "checked"
                 L.ops.push_back(box);
@@ -6165,11 +8985,11 @@ void layoutMarkdown(int width) {
             y = flow(b.runs, textX, y, MF_BODY, b.task == 1 ? dim : fg);
             // A small gap after the last item of a list.
             bool lastInList = bi + 1 == g_mdBlocks.size() || g_mdBlocks[bi + 1].kind != MdBlock::ListItem;
-            y += lastInList ? bodyH * 6 / 10 : 2 * px;
+            y += lastInList ? bodyH * 6 / 10 : MulDiv(2, g.dpi, 96);
             break;
         }
         case MdBlock::CodeBlock: {
-            const int lh = fontHeight(dc, MF_CODE) * 125 / 100, ip = 10 * px;
+            const int lh = fontHeight(dc, MF_CODE) * 125 / 100, ip = MulDiv(10, g.dpi, 96);
             MdOp box;
             box.kind = MdOp::Fill;
             box.rc = {qx, y, maxX, y + (int)b.code.size() * lh + 2 * ip};
@@ -6195,7 +9015,7 @@ void layoutMarkdown(int width) {
         case MdBlock::Rule: {
             MdOp r;
             r.kind = MdOp::Fill;
-            r.rc = {qx, y + bodyH / 2, maxX, y + bodyH / 2 + 2 * px};
+            r.rc = {qx, y + bodyH / 2, maxX, y + bodyH / 2 + MulDiv(2, g.dpi, 96)};
             r.color = g.pal.border;
             L.ops.push_back(r);
             y += bodyH + bodyH * 6 / 10;
@@ -6203,7 +9023,7 @@ void layoutMarkdown(int width) {
         }
         case MdBlock::Table: {
             const size_t cols = b.align.size();
-            const int cp = 8 * px, lh = bodyH * 150 / 100;
+            const int cp = MulDiv(8, g.dpi, 96), lh = bodyH * 150 / 100;
             std::vector<int> w(cols, 0);
             auto cellText = [&](const std::vector<MdRun>& runs) {
                 std::wstring s;
@@ -6217,7 +9037,7 @@ void layoutMarkdown(int width) {
             for (int v : w) total += v;
             const int avail = maxX - qx;
             if (total > avail && total > 0)  // too wide: shrink the columns in proportion
-                for (int& v : w) v = std::max(24 * px, v * avail / total);
+                for (int& v : w) v = std::max(MulDiv(24, g.dpi, 96), v * avail / total);
             for (size_t r = 0; r < b.rows.size(); r++) {
                 int x = qx;
                 if (r == 0) {
@@ -6258,8 +9078,8 @@ void layoutMarkdown(int width) {
             for (int q = 0; q < b.quote; q++) {
                 MdOp bar;
                 bar.kind = MdOp::Fill;
-                bar.rc = {pad + q * 16 * px, blockY, pad + q * 16 * px + 3 * px, y - bodyH * 4 / 10};
-                bar.color = blend(fg, bg, 30);
+                bar.rc = {pad + q * MulDiv(16, g.dpi, 96), blockY, pad + q * MulDiv(16, g.dpi, 96) + MulDiv(3, g.dpi, 96), y - bodyH * 4 / 10};
+                bar.color = g.pal.faint;
                 L.ops.push_back(bar);
             }
         }
@@ -6394,7 +9214,7 @@ void paintPreview(HWND hwnd) {
     }
     if (g_mdBlocks.empty()) {
         SelectObject(dc, g.uiFont);
-        SetTextColor(dc, blend(g.pal.fg, g.pal.bg, 45));
+        SetTextColor(dc, g.pal.dim);
         RECT t = rc;
         DrawTextW(dc, g.d->doc.size() > kSideMax ? L"The file is too large to preview (limit 64 MB)." : L"Nothing to preview yet.",
                   -1, &t, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -6442,11 +9262,9 @@ LRESULT CALLBACK splitProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT rc;
         GetClientRect(hwnd, &rc);
         fillRect(dc, 0, 0, rc.right, rc.bottom, g.pal.face);
-        fillRect(dc, 0, 0, 1, rc.bottom, g.pal.dark ? blend(RGB(255, 255, 255), g.pal.face, 18) : RGB(255, 255, 255));
-        fillRect(dc, rc.right - 1, 0, rc.right, rc.bottom, g.pal.border);
         // Grip: three small squares in the middle.
         const int cx = rc.right / 2, cy = rc.bottom / 2, k = std::max(2, MulDiv(2, g.dpi, 96));
-        for (int n = -1; n <= 1; n++) fillRect(dc, cx - k / 2, cy + n * 3 * k, cx - k / 2 + k, cy + n * 3 * k + k, blend(g.pal.faceText, g.pal.face, 45));
+        for (int n = -1; n <= 1; n++) fillRect(dc, cx - k / 2, cy + n * 3 * k, cx - k / 2 + k, cy + n * 3 * k + k, g.pal.faceFaint);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -6628,7 +9446,7 @@ void paintHex(HWND hwnd) {
     HDC dc = CreateCompatibleDC(wdc);
     HBITMAP bmp = CreateCompatibleBitmap(wdc, std::max(1, W), std::max(1, H));
     HGDIOBJ ob = SelectObject(dc, bmp);
-    const COLORREF bg = g.pal.bg, fg = g.pal.fg, dim = blend(fg, bg, 40), sel = g.pal.selection;
+    const COLORREF bg = g.pal.bg, fg = g.pal.fg, dim = g.pal.dim, sel = g.pal.selection;
     fillRect(dc, 0, 0, W, H, bg);
     HGDIOBJ of = SelectObject(dc, g.font);
     SetBkMode(dc, TRANSPARENT);
@@ -6980,7 +9798,7 @@ void paintCsv(HWND hwnd) {
     HDC dc = CreateCompatibleDC(wdc);
     HBITMAP bmp = CreateCompatibleBitmap(wdc, std::max(1, W), std::max(1, H));
     HGDIOBJ ob = SelectObject(dc, bmp);
-    const COLORREF bg = g.pal.bg, fg = g.pal.fg, grid = g.pal.border, head = g.pal.face, dim = blend(fg, bg, 45);
+    const COLORREF bg = g.pal.bg, fg = g.pal.fg, grid = g.pal.border, head = g.pal.face, dim = g.pal.dim;
     fillRect(dc, 0, 0, W, H, bg);
     HGDIOBJ of = SelectObject(dc, g.font);
     SetBkMode(dc, TRANSPARENT);
@@ -7344,7 +10162,7 @@ void themeSidePane() {
     SetWindowTheme(g.sideTree, g.pal.dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
     TreeView_SetBkColor(g.sideTree, g.pal.bg);
     TreeView_SetTextColor(g.sideTree, g.pal.fg);
-    TreeView_SetLineColor(g.sideTree, blend(g.pal.fg, g.pal.bg, 35));
+    TreeView_SetLineColor(g.sideTree, g.pal.faint);
     SendMessageW(g.sideTree, WM_SETFONT, (WPARAM)g.font, TRUE);
     SetWindowTheme(g.sidePreview, g.pal.dark ? L"DarkMode_Explorer" : nullptr, nullptr);
     for (HWND w : {g.sideHex, g.sideCsv}) {
@@ -7360,11 +10178,13 @@ void updateSidePane() {
     if (!g.sideTree) return;
     const bool vis = sideVisible();
     const int kind = sideKind();
-    ShowWindow(g.sideTree, vis && (kind == SIDE_JSON || kind == SIDE_XML) ? SW_SHOW : SW_HIDE);
-    if (g_dataBar.wnd) ShowWindow(g_dataBar.wnd, vis && (kind == SIDE_JSON || kind == SIDE_XML) ? SW_SHOW : SW_HIDE);
-    ShowWindow(g.sidePreview, vis && kind == SIDE_MD ? SW_SHOW : SW_HIDE);
-    ShowWindow(g.sideHex, vis && kind == SIDE_HEX ? SW_SHOW : SW_HIDE);
-    ShowWindow(g.sideCsv, vis && kind == SIDE_CSV ? SW_SHOW : SW_HIDE);
+    const bool shown = vis && dockShowing(DP_SIDE);  // and in front in its dock group
+    ShowWindow(g.sideTree, shown && (kind == SIDE_JSON || kind == SIDE_XML) ? SW_SHOW : SW_HIDE);
+    if (g_dataBar.wnd) ShowWindow(g_dataBar.wnd, shown && (kind == SIDE_JSON || kind == SIDE_XML) ? SW_SHOW : SW_HIDE);
+    ShowWindow(g.sidePreview, shown && kind == SIDE_MD ? SW_SHOW : SW_HIDE);
+    ShowWindow(g.sideHex, shown && kind == SIDE_HEX ? SW_SHOW : SW_HIDE);
+    ShowWindow(g.sideCsv, shown && kind == SIDE_CSV ? SW_SHOW : SW_HIDE);
+    dockSideChanged();  // its caption names the view, which may have changed
     if (vis && kind == SIDE_HEX) {
         g_hex.caret = std::min(g.d->caret, g.d->doc.size());
         g_hex.syncedTop = NPOS;
@@ -7480,8 +10300,10 @@ void applyTheme() {
     themeMenuColors(g.menu, g.pal);
     themeSidePane();
     themeBars();
-    if (g.term) termSetStyle(g.font, g.uiFont, g.cw, g.ch, MulDiv(5, g.dpi, 96), g.pal);
+    scTheme();
+    if (g.term) termSetStyle(g.font, g.uiFont, g.cw, g.ch, 0, g.pal);
     fvTheme();
+    dockTheme();
     if (g.sidePreview) InvalidateRect(g.sidePreview, nullptr, FALSE);
     DrawMenuBar(g.frame);
     RedrawWindow(g.frame, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
@@ -7493,6 +10315,140 @@ INT_PTR dialogTheme(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_DRAWITEM && themeDrawDialogButton((DRAWITEMSTRUCT*)lp, g.pal)) return TRUE;
     if (msg >= WM_CTLCOLORMSGBOX && msg <= WM_CTLCOLORSTATIC) return themeCtlColor(msg, wp, g.pal);
     return 0;
+}
+
+// ---- message boxes
+//
+// Windows' own message box stays light in the dark theme, so this is ours: a
+// small dialog drawn like the others. It takes the same arguments and gives
+// the same answers as MessageBoxW; the buttons it knows are OK, OK / Cancel,
+// Yes / No and Yes / No / Cancel.
+
+struct MsgBoxData {
+    const wchar_t* text;
+    const wchar_t* title;
+    UINT flags;
+};
+
+// Whether a message box of this type has the button `id`.
+bool msgBoxHas(UINT type, int id) {
+    switch (type) {
+    case MB_OKCANCEL: return id == IDOK || id == IDCANCEL;
+    case MB_YESNO: return id == IDYES || id == IDNO;
+    case MB_YESNOCANCEL: return id == IDYES || id == IDNO || id == IDCANCEL;
+    default: return id == IDOK;
+    }
+}
+
+INT_PTR CALLBACK msgBoxProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg != WM_INITDIALOG) {  // on WM_INITDIALOG the buttons are set up first, then the dialog is themed
+        if (INT_PTR br = dialogTheme(dlg, msg, wp, lp)) return br;
+    }
+    switch (msg) {
+    case WM_INITDIALOG: {
+        const MsgBoxData* d = (const MsgBoxData*)lp;
+        const wchar_t* text = d->text ? d->text : L"";
+        const UINT type = d->flags & MB_TYPEMASK;
+        SetWindowLongPtrW(dlg, DWLP_USER, (LONG_PTR)type);
+        SetWindowTextW(dlg, d->title ? d->title : kAppName);
+        SetDlgItemTextW(dlg, IDC_MESSAGE_TEXT, text);
+
+        // Which buttons, left to right, and which one Enter presses.
+        const int order[4] = {IDOK, IDYES, IDNO, IDCANCEL};
+        int ids[4] = {IDOK, 0, 0, 0}, n = 0;
+        for (int id : order)
+            if (msgBoxHas(type, id)) ids[n++] = id;
+        int def = 0;
+        if ((d->flags & MB_DEFMASK) == MB_DEFBUTTON2 && n > 1) def = 1;
+        if ((d->flags & MB_DEFMASK) == MB_DEFBUTTON3 && n > 2) def = 2;
+        for (int id : order) {
+            HWND b = GetDlgItem(dlg, id);
+            const bool used = msgBoxHas(type, id);
+            ShowWindow(b, used ? SW_SHOW : SW_HIDE);
+            // Cancel stays enabled even when hidden: Esc and the close box arrive as Cancel.
+            EnableWindow(b, used || id == IDCANCEL);
+            SendMessageW(b, BM_SETSTYLE, id == ids[def] ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON, FALSE);
+        }
+        SendMessageW(dlg, DM_SETDEFID, (WPARAM)ids[def], 0);
+
+        const UINT ic = d->flags & MB_ICONMASK;
+        HICON icon = LoadIconW(nullptr, ic == MB_ICONERROR ? IDI_ERROR : ic == MB_ICONWARNING ? IDI_WARNING
+                                        : ic == MB_ICONQUESTION ? IDI_QUESTION : IDI_INFORMATION);
+        SendDlgItemMessageW(dlg, IDC_MESSAGE_ICON, STM_SETICON, (WPARAM)icon, 0);
+
+        // Size the text, then the window around it, centred on its owner.
+        HWND owner = GetWindow(dlg, GW_OWNER);
+        MONITORINFO mi = {sizeof(mi)};
+        GetMonitorInfoW(MonitorFromWindow(owner ? owner : dlg, MONITOR_DEFAULTTONEAREST), &mi);
+        const RECT work = mi.rcWork;
+        const int workW = (int)(work.right - work.left), workH = (int)(work.bottom - work.top);
+        RECT u = {8, 14, 36, 8};  // dialog units: side margin, button height, where the text starts, top margin
+        MapDialogRect(dlg, &u);
+        RECT bu = {50, 0, 6, 0};  // dialog units: button width, gap between buttons
+        MapDialogRect(dlg, &bu);
+        const int mx = (int)u.left, btnH = (int)u.top, textX = (int)u.right, my = (int)u.bottom;
+        const int btnW = (int)bu.left, gap = (int)bu.right;
+        HWND label = GetDlgItem(dlg, IDC_MESSAGE_TEXT);
+        HDC dc = GetDC(dlg);
+        HGDIOBJ of = SelectObject(dc, (HFONT)SendMessageW(label, WM_GETFONT, 0, 0));
+        RECT tr = {0, 0, std::min(btnW * 9, workW * 2 / 3), 0};
+        DrawTextW(dc, text, -1, &tr, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EXPANDTABS);
+        SelectObject(dc, of);
+        ReleaseDC(dlg, dc);
+        const int btnsW = n * btnW + (n - 1) * gap;
+        const int textW = std::max((int)tr.right + 2, btnsW - (textX - mx));
+        const int textH = std::min((int)tr.bottom, workH * 2 / 3);
+        const int bodyH = std::max(textH, GetSystemMetrics(SM_CYICON));
+        const int cw = textX + textW + mx, chh = my + bodyH + my + btnH + my;
+        MoveWindow(label, textX, my + (bodyH - textH) / 2, textW, textH, FALSE);
+        int x = cw - mx - btnsW;
+        for (int k = 0; k < n; k++) {
+            MoveWindow(GetDlgItem(dlg, ids[k]), x, my + bodyH + my, btnW, btnH, FALSE);
+            x += btnW + gap;
+        }
+        RECT wr = {0, 0, cw, chh};
+        AdjustWindowRectExForDpi(&wr, (DWORD)GetWindowLongW(dlg, GWL_STYLE), FALSE, (DWORD)GetWindowLongW(dlg, GWL_EXSTYLE),
+                                 GetDpiForWindow(dlg));
+        const int W = (int)(wr.right - wr.left), H = (int)(wr.bottom - wr.top);
+        RECT orc = work;
+        if (owner && !IsIconic(owner)) GetWindowRect(owner, &orc);
+        int X = (int)orc.left + ((int)(orc.right - orc.left) - W) / 2, Y = (int)orc.top + ((int)(orc.bottom - orc.top) - H) / 2;
+        X = std::max((int)work.left, std::min(X, (int)work.right - W));
+        Y = std::max((int)work.top, std::min(Y, (int)work.bottom - H));
+        SetWindowPos(dlg, nullptr, X, Y, W, H, SWP_NOZORDER | SWP_NOACTIVATE);
+
+        themeDialog(dlg, g.pal);
+        MessageBeep(ic);
+        SetFocus(GetDlgItem(dlg, ids[def]));
+        return FALSE;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        if (id != IDOK && id != IDYES && id != IDNO && id != IDCANCEL) break;
+        const UINT type = (UINT)GetWindowLongPtrW(dlg, DWLP_USER);
+        // Enter presses the button that has the focus, not always the default one.
+        if (GetKeyState(VK_RETURN) < 0) {
+            HWND f = GetFocus();
+            const int fid = f && GetParent(f) == dlg ? GetDlgCtrlID(f) : 0;
+            if (fid && msgBoxHas(type, fid)) id = fid;
+        }
+        if (!msgBoxHas(type, id)) {
+            // Esc or the close box where there is no Cancel: OK for a plain notice, nothing for Yes / No.
+            if (id == IDCANCEL && type == MB_OK) id = IDOK;
+            else return TRUE;
+        }
+        EndDialog(dlg, id);
+        return TRUE;
+    }
+    }
+    return FALSE;
+}
+
+int msgBox(HWND owner, const wchar_t* text, const wchar_t* title, UINT flags) {
+    MsgBoxData d = {text, title, flags};
+    const INT_PTR r = DialogBoxParamW(g.inst, MAKEINTRESOURCEW(IDD_MESSAGE), owner, msgBoxProc, (LPARAM)&d);
+    if (r <= 0) return ::MessageBoxW(owner, text, title, flags);  // the dialog could not be shown
+    return (int)r;
 }
 
 // ====================================================================== session
@@ -7752,7 +10708,7 @@ HMENU buildMenu() {
     AppendMenuW(line, MF_STRING, IDM_LINE_DELETE, L"&Delete Line\tCtrl+Shift+L");
     AppendMenuW(line, MF_STRING, IDM_LINE_DUP, L"D&uplicate\tCtrl+D");
     AppendMenuW(line, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(line, MF_STRING, IDM_LINE_UP, L"Move &Up\tAlt+Up");
+    AppendMenuW(line, MF_STRING, IDM_LINE_UP, L"Move U&p\tAlt+Up");
     AppendMenuW(line, MF_STRING, IDM_LINE_DOWN, L"Move Dow&n\tAlt+Down");
     AppendMenuW(line, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(line, MF_STRING, IDM_LINE_ABOVE, L"Insert Line &Above\tCtrl+Enter");
@@ -7763,8 +10719,8 @@ HMENU buildMenu() {
     AppendMenuW(line, MF_STRING, IDM_SORT_ASC, L"&Sort Lines");
     AppendMenuW(line, MF_STRING, IDM_SORT_DESC, L"Sort Lines Des&cending");
     AppendMenuW(line, MF_STRING, IDM_DEDUPE, L"Remove Duplicate &Lines");
-    AppendMenuW(line, MF_STRING, IDM_TRIM, L"&Trim Trailing Whitespace");
-    AppendMenuW(edit, MF_POPUP, (UINT_PTR)line, L"&Line");
+    AppendMenuW(line, MF_STRING, IDM_TRIM, L"T&rim Trailing Whitespace");
+    AppendMenuW(edit, MF_POPUP, (UINT_PTR)line, L"L&ine");
     HMENU carets = CreatePopupMenu();
     AppendMenuW(carets, MF_STRING, IDM_ADDNEXT, L"Add Caret at &Next Match\tShift+Alt+.");
     AppendMenuW(carets, MF_STRING, IDM_ADDALL, L"Add Carets at &All Matches\tShift+Alt+;");
@@ -7778,21 +10734,21 @@ HMENU buildMenu() {
     AppendMenuW(adv, MF_STRING, IDM_UPPER, L"Make &Uppercase\tCtrl+Shift+U");
     AppendMenuW(adv, MF_STRING, IDM_LOWER, L"Make &Lowercase\tCtrl+U");
     AppendMenuW(adv, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(adv, MF_STRING, IDM_BRACKET, L"Go to Matching &Bracket\tCtrl+]");
+    AppendMenuW(adv, MF_STRING, IDM_BRACKET, L"Go To Matching &Bracket\tCtrl+]");
     AppendMenuW(adv, MF_STRING, IDM_BRACKET_SEL, L"&Select to Matching Bracket\tCtrl+Shift+]");
     AppendMenuW(adv, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(adv, MF_STRING, IDM_FINDWORD, L"Find &Next Occurrence\tCtrl+F3");
     AppendMenuW(adv, MF_STRING, IDM_FINDWORD_PREV, L"Find &Previous Occurrence\tCtrl+Shift+F3");
-    AppendMenuW(edit, MF_POPUP, (UINT_PTR)adv, L"Ad&vanced");
+    AppendMenuW(edit, MF_POPUP, (UINT_PTR)adv, L"A&dvanced");
     HMENU view = CreatePopupMenu();
     AppendMenuW(view, MF_STRING, IDM_WRAP, L"&Word Wrap\tAlt+Z");
     AppendMenuW(view, MF_STRING, IDM_LINENUMBERS, L"&Line Numbers");
     AppendMenuW(view, MF_STRING, IDM_HIGHLIGHT, L"Syntax &Highlighting");
     AppendMenuW(view, MF_STRING, IDM_SHOWWS, L"Show White&space");
-    AppendMenuW(view, MF_STRING, IDM_SIDEVIEW, L"Data View / &Preview\tCtrl+Shift+V");
+    AppendMenuW(view, MF_STRING, IDM_SIDEVIEW, L"Data &View / Preview\tCtrl+Shift+V");
     AppendMenuW(view, MF_STRING, IDM_HEXVIEW, L"Show as He&x");
-    AppendMenuW(view, MF_STRING, IDM_TERMINAL, L"&Terminal\tF5 / Ctrl+`");
-    AppendMenuW(view, MF_STRING, IDM_FOLDERVIEW, L"F&older View\tF6");
+    AppendMenuW(view, MF_STRING, IDM_TERMINAL_SHOW, L"&Terminal\tF5");
+    AppendMenuW(view, MF_STRING, IDM_FOLDERVIEW, L"Fol&der View\tF6");
     AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(view, MF_STRING, IDM_FONT, L"&Font...");
     AppendMenuW(view, MF_STRING, IDM_ZOOMIN, L"Zoom &In\tCtrl+Plus");
@@ -7803,13 +10759,18 @@ HMENU buildMenu() {
     AppendMenuW(theme, MF_STRING, IDM_THEME_SYSTEM, L"Use &System Setting");
     AppendMenuW(theme, MF_STRING, IDM_THEME_LIGHT, L"&Light");
     AppendMenuW(theme, MF_STRING, IDM_THEME_DARK, L"&Dark");
-    AppendMenuW(view, MF_POPUP, (UINT_PTR)theme, L"&Theme");
+    AppendMenuW(view, MF_POPUP, (UINT_PTR)theme, L"The&me");
     HMENU sc = CreatePopupMenu();
+    // This file: compare, look back, go back. Then everything checked out, in one window.
     AppendMenuW(sc, MF_STRING, IDM_DIFF, L"&Diff\tF8");
-    AppendMenuW(sc, MF_STRING, IDM_VCS_FILES, L"&Open Changelist Files\tCtrl+Shift+O");
     AppendMenuW(sc, MF_STRING, IDM_VCS_HISTORY, L"File &History...\tCtrl+Shift+H");
-    AppendMenuW(sc, MF_STRING, IDM_VCS_COMMIT, L"&Submit Current Changelist...");
+    g.revMenu = CreatePopupMenu();
+    AppendMenuW(g.revMenu, MF_STRING | MF_GRAYED, IDM_REV0 + kRevMenuMax, L"No revisions");  // filled when it opens
+    AppendMenuW(sc, MF_POPUP, (UINT_PTR)g.revMenu, L"&Get Revision");
     AppendMenuW(sc, MF_STRING, IDM_VCS_REVERTFILE, L"&Revert Changes...");
+    AppendMenuW(sc, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(sc, MF_STRING, IDM_VCS_FILES, L"Change&lists...\tCtrl+Shift+O");
+    AppendMenuW(sc, MF_STRING, IDM_VCS_WORKSPACE, L"&Workspace Files...\tCtrl+Shift+W");
     AppendMenuW(sc, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(sc, MF_STRING, IDM_VCS_REFRESH, L"Re&fresh Status");
     AppendMenuW(sc, MF_STRING, IDM_VCS_CONNECT, L"&Connect...");
@@ -7833,6 +10794,7 @@ HACCEL buildAccelerators() {
         {FVIRTKEY | FCONTROL, VK_TAB, IDM_NEXTTAB},
         {FVIRTKEY | FCONTROL | FSHIFT, VK_TAB, IDM_PREVTAB},
         {FVIRTKEY | FCONTROL | FSHIFT, 'O', IDM_VCS_FILES},
+        {FVIRTKEY | FCONTROL | FSHIFT, 'W', IDM_VCS_WORKSPACE},
         {FVIRTKEY | FCONTROL | FSHIFT, 'V', IDM_SIDEVIEW},
         {FVIRTKEY | FCONTROL | FSHIFT, 'H', IDM_VCS_HISTORY},
         {FVIRTKEY | FCONTROL, 'S', IDM_SAVE},
@@ -7888,7 +10850,7 @@ HACCEL buildAccelerators() {
         {FVIRTKEY, VK_F7, IDM_NEXTCHANGE},
         {FVIRTKEY | FSHIFT, VK_F7, IDM_PREVCHANGE},
         {FVIRTKEY | FCONTROL, 'R', IDM_REVERTCHANGE},
-        {FVIRTKEY, VK_F5, IDM_TERMINAL_FOCUS},
+        {FVIRTKEY, VK_F5, IDM_TERMINAL_SHOW},
         {FVIRTKEY, VK_F6, IDM_FOLDERVIEW},
         {FVIRTKEY | FCONTROL, 'P', IDM_PRINT},
         {FVIRTKEY | FCONTROL, VK_OEM_3, IDM_TERMINAL},
@@ -7902,66 +10864,1229 @@ HACCEL buildAccelerators() {
     return CreateAcceleratorTableW(a, (int)(sizeof(a) / sizeof(a[0])));
 }
 
+// ====================================================================== docking
+//
+// The folder view, the side view (data / Markdown / hex / table) and the
+// terminal are panels. Each sits in a group; a group is docked on one side of
+// the editor (left, right, top or bottom; several groups on one side share it)
+// or floats in a window of its own. A group with several panels shows tabs at
+// its bottom. Drag a group by its caption, or a tab out of a group, and dock
+// guides show where it can go: the four edges of the window, or another
+// group (as a tab, or next to it). The editor, with the diff glued to it,
+// stays in the middle.
+
+
+struct DockGroup;
+
+struct DockPanel {
+    int id = 0;
+    std::function<std::wstring()> title;
+    std::function<std::vector<HWND>()> windows;  // what it is made of (those that exist)
+    std::function<void(const RECT&)> place;      // lays them out in the group and shows them
+    std::function<bool()> wanted;                // open right now
+    std::function<void()> close;                 // the × in its caption
+    DockGroup* group = nullptr;
+};
+
+struct DockGroup {
+    HWND wnd = nullptr;       // the group (caption, content, tabs)
+    HWND floatWnd = nullptr;  // its own window, while floating
+    std::vector<DockPanel*> panels;
+    int active = 0;
+    int side = DS_LEFT;
+    double weight = 1;        // share of its side
+    RECT floatRect = {};      // where it floats (screen)
+    int lastSide = DS_LEFT;   // where it was docked before floating
+    // as last painted
+    RECT closeRc = {};
+    std::vector<RECT> tabRc;
+    std::vector<DockPanel*> tabPanels;
+    int hot = 0;  // 1 the ×, 2.. a tab (2 + index)
+};
+
+struct DockSplit {
+    RECT rc;
+    bool vertical;   // a vertical bar (drags left / right)
+    int side;
+    int index;       // -1: the side's thickness; otherwise between group index and index + 1
+    int from, to;    // the range the drag maps onto (outer edge .. inner limit, or the two groups' span)
+    int total;       // the dimension the side's size is a share of
+};
+
+struct Dock {
+    std::vector<std::unique_ptr<DockGroup>> groups;
+    std::vector<DockGroup*> sides[4];
+    double size[4] = {0.2, 0.42, 0.25, 0.32};  // share of the window for each side
+    DockPanel panels[DP_COUNT];
+    RECT area = {};  // where docking happens (frame client)
+    std::vector<DockSplit> splits;
+    int dragSplit = -1;
+    std::wstring saved[DP_COUNT];  // from settings, applied once the panels exist
+    bool ready = false;
+};
+Dock D;
+
+const wchar_t* const kDockGroupClass = L"JustNotepadDockGroup";
+const wchar_t* const kDockFloatClass = L"JustNotepadDockFloat";
+const wchar_t* const kDockOverlayClass = L"JustNotepadDockGuides";
+// A floating group is an ordinary window: title bar, minimise, maximise, close,
+// its own button on the taskbar.
+const DWORD kFloatStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, kFloatEx = 0;
+
+// A dialog stops its owner. With several windows of ours open it has to stop
+// all of them, or the editor could be used (tabs closed, files saved) in the
+// middle of a question a floating panel asked, and the other way round. So
+// when one of our windows is disabled or enabled again, the others follow.
+bool g_enabling = false;
+void enableOurWindows(HWND from, bool enable) {
+    if (g_enabling) return;
+    g_enabling = true;
+    if (g.frame && g.frame != from) EnableWindow(g.frame, enable);
+    for (auto& gr : D.groups)
+        if (gr->floatWnd && gr->floatWnd != from) EnableWindow(gr->floatWnd, enable);
+    g_enabling = false;
+}
+
+int dockCapH() { return g.statusH; }
+// A docked group has a caption of ours; a floating one has the window's title bar instead.
+int groupCapH(const DockGroup* gr) { return gr->side == DS_FLOAT ? 0 : dockCapH(); }
+int dockTabH() { return g.statusH; }
+
+bool panelWanted(const DockPanel* p) { return p->wanted && p->wanted(); }
+
+std::vector<DockPanel*> wantedPanels(const DockGroup* gr) {
+    std::vector<DockPanel*> v;
+    for (DockPanel* p : gr->panels)
+        if (panelWanted(p)) v.push_back(p);
+    return v;
+}
+
+DockPanel* activePanel(DockGroup* gr) {
+    if (gr->panels.empty()) return nullptr;
+    gr->active = std::clamp(gr->active, 0, (int)gr->panels.size() - 1);
+    if (panelWanted(gr->panels[(size_t)gr->active])) return gr->panels[(size_t)gr->active];
+    for (size_t i = 0; i < gr->panels.size(); i++)
+        if (panelWanted(gr->panels[i])) {
+            gr->active = (int)i;
+            return gr->panels[i];
+        }
+    return nullptr;
+}
+
+// The panel is open and is the tab in front of its group.
+bool dockShowing(int id) {
+    if (!D.ready) return true;
+    DockPanel* p = &D.panels[id];
+    return p->group && panelWanted(p) && activePanel(p->group) == p;
+}
+
+void hideWindows(DockPanel* p) {
+    for (HWND w : p->windows()) ShowWindow(w, SW_HIDE);
+}
+
+// Lays out the caption, the front panel and the tabs inside a group.
+void groupLayout(DockGroup* gr) {
+    RECT rc;
+    GetClientRect(gr->wnd, &rc);
+    auto vis = wantedPanels(gr);
+    DockPanel* front = activePanel(gr);
+    RECT content = {0, groupCapH(gr), rc.right, rc.bottom - (vis.size() > 1 ? dockTabH() : 0)};
+    if (content.bottom < content.top) content.bottom = content.top;
+    if (gr->floatWnd && front) {  // the floating window is named after the panel in front
+        const std::wstring t = front->title();
+        wchar_t cur[200] = L"";
+        GetWindowTextW(gr->floatWnd, cur, 200);
+        if (t != cur) SetWindowTextW(gr->floatWnd, t.c_str());
+    }
+    for (DockPanel* p : gr->panels) {
+        for (HWND w : p->windows())
+            if (GetParent(w) != gr->wnd) SetParent(w, gr->wnd);
+        if (p == front) p->place(content);
+        else hideWindows(p);
+    }
+    InvalidateRect(gr->wnd, nullptr, FALSE);
+}
+
+// ---- the model
+
+DockGroup* newGroup(int side) {
+    auto gr = std::make_unique<DockGroup>();
+    gr->side = side;
+    gr->lastSide = side == DS_FLOAT ? DS_RIGHT : side;
+    gr->wnd = CreateWindowExW(0, kDockGroupClass, L"", WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 0, 0, g.frame,
+                              nullptr, g.inst, nullptr);
+    SetWindowLongPtrW(gr->wnd, GWLP_USERDATA, (LONG_PTR)gr.get());
+    DockGroup* raw = gr.get();
+    D.groups.push_back(std::move(gr));
+    return raw;
+}
+
+void removeFromSide(DockGroup* gr) {
+    if (gr->side >= 0 && gr->side < 4) {
+        auto& v = D.sides[gr->side];
+        v.erase(std::remove(v.begin(), v.end(), gr), v.end());
+    }
+}
+
+void attachPanel(DockPanel* p, DockGroup* gr, int at = -1) {
+    p->group = gr;
+    if (at < 0 || at > (int)gr->panels.size()) at = (int)gr->panels.size();
+    gr->panels.insert(gr->panels.begin() + at, p);
+    for (HWND w : p->windows()) SetParent(w, gr->wnd);
+}
+
+void destroyGroup(DockGroup* gr) {
+    removeFromSide(gr);
+    if (gr->floatWnd) {
+        SetParent(gr->wnd, g.frame);
+        DestroyWindow(gr->floatWnd);
+        gr->floatWnd = nullptr;
+    }
+    DestroyWindow(gr->wnd);
+    for (size_t i = 0; i < D.groups.size(); i++)
+        if (D.groups[i].get() == gr) {
+            D.groups.erase(D.groups.begin() + (std::ptrdiff_t)i);
+            break;
+        }
+}
+
+// Takes a panel out of its group (the group goes when it empties).
+void detachPanel(DockPanel* p) {
+    DockGroup* gr = p->group;
+    if (!gr) return;
+    for (HWND w : p->windows()) {
+        ShowWindow(w, SW_HIDE);
+        SetParent(w, g.frame);
+    }
+    gr->panels.erase(std::remove(gr->panels.begin(), gr->panels.end(), p), gr->panels.end());
+    p->group = nullptr;
+    if (gr->panels.empty()) destroyGroup(gr);
+}
+
+void floatGroup(DockGroup* gr, RECT screen) {
+    if (gr->side != DS_FLOAT) {
+        gr->lastSide = gr->side;
+        removeFromSide(gr);
+    }
+    gr->side = DS_FLOAT;
+    gr->floatRect = screen;
+    if (!gr->floatWnd) {
+        gr->floatWnd = CreateWindowExW(kFloatEx, kDockFloatClass, L"", kFloatStyle, screen.left, screen.top,
+                                       screen.right - screen.left, screen.bottom - screen.top, nullptr, nullptr, g.inst, nullptr);
+        SetWindowLongPtrW(gr->floatWnd, GWLP_USERDATA, (LONG_PTR)gr);
+        themeWindow(gr->floatWnd, g.pal.dark);
+    } else {
+        SetWindowPos(gr->floatWnd, nullptr, screen.left, screen.top, screen.right - screen.left, screen.bottom - screen.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    SetParent(gr->wnd, gr->floatWnd);
+    RECT c;
+    GetClientRect(gr->floatWnd, &c);
+    MoveWindow(gr->wnd, 0, 0, c.right, c.bottom, TRUE);
+    ShowWindow(gr->wnd, SW_SHOWNA);
+    ShowWindow(gr->floatWnd, SW_SHOWNA);
+    groupLayout(gr);
+}
+
+void dockGroupTo(DockGroup* gr, int side, int index) {
+    if (gr->side == DS_FLOAT) {
+        if (gr->floatWnd) GetWindowRect(gr->floatWnd, &gr->floatRect);
+        SetParent(gr->wnd, g.frame);
+        if (gr->floatWnd) DestroyWindow(gr->floatWnd);
+        gr->floatWnd = nullptr;
+    } else {
+        removeFromSide(gr);
+    }
+    gr->side = side;
+    gr->lastSide = side;
+    auto& v = D.sides[side];
+    if (index < 0 || index > (int)v.size()) index = (int)v.size();
+    v.insert(v.begin() + index, gr);
+}
+
+void mergeGroup(DockGroup* src, DockGroup* dst) {
+    std::vector<DockPanel*> moving = src->panels;
+    DockPanel* front = activePanel(src);
+    for (DockPanel* p : moving) {
+        src->panels.erase(std::remove(src->panels.begin(), src->panels.end(), p), src->panels.end());
+        attachPanel(p, dst);
+    }
+    for (size_t i = 0; i < dst->panels.size(); i++)
+        if (dst->panels[i] == front) dst->active = (int)i;
+    destroyGroup(src);
+}
+
+// ---- layout of the whole area
+
+void placeStrip(int side, RECT r, const std::vector<DockGroup*>& vis) {
+    const bool vertical = side == DS_LEFT || side == DS_RIGHT;  // groups stacked top to bottom
+    const int gap = splitW();
+    double sum = 0;
+    for (DockGroup* gr : vis) sum += std::max(0.05, gr->weight);
+    const int len = (vertical ? r.bottom - r.top : r.right - r.left) - gap * ((int)vis.size() - 1);
+    int at = vertical ? r.top : r.left;
+    for (size_t i = 0; i < vis.size(); i++) {
+        DockGroup* gr = vis[i];
+        int n = i + 1 == vis.size() ? (vertical ? r.bottom : r.right) - at : (int)(len * std::max(0.05, gr->weight) / sum);
+        RECT gr2 = vertical ? RECT{r.left, at, r.right, at + n} : RECT{at, r.top, at + n, r.bottom};
+        MoveWindow(gr->wnd, gr2.left, gr2.top, gr2.right - gr2.left, gr2.bottom - gr2.top, TRUE);
+        ShowWindow(gr->wnd, SW_SHOWNA);
+        groupLayout(gr);
+        at += n;
+        if (i + 1 < vis.size()) {
+            DockSplit s;
+            s.rc = vertical ? RECT{r.left, at, r.right, at + gap} : RECT{at, r.top, at + gap, r.bottom};
+            s.vertical = !vertical;
+            s.side = side;
+            s.index = (int)i;
+            s.from = vertical ? gr2.top : gr2.left;
+            // the next group's far end is filled in below
+            s.to = 0;
+            s.total = 0;
+            D.splits.push_back(s);
+            at += gap;
+        }
+    }
+    // Ranges for the dividers between groups: from the first's start to the second's end.
+    for (DockSplit& s : D.splits)
+        if (s.side == side && s.index >= 0 && s.to == 0) {
+            RECT nr;
+            GetWindowRect(vis[(size_t)s.index + 1]->wnd, &nr);
+            MapWindowPoints(nullptr, g.frame, (POINT*)&nr, 2);
+            s.to = vertical ? nr.bottom : nr.right;
+        }
+}
+
+// Places every group around `area` and returns what is left for the editor.
+RECT dockLayout(RECT area) {
+    D.area = area;
+    D.splits.clear();
+    std::vector<DockGroup*> vis[4];
+    for (int s = 0; s < 4; s++)
+        for (DockGroup* gr : D.sides[s])
+            if (!wantedPanels(gr).empty()) vis[s].push_back(gr);
+            else ShowWindow(gr->wnd, SW_HIDE);
+    for (auto& gr : D.groups)
+        if (gr->side == DS_FLOAT && gr->floatWnd) {
+            const bool on = !wantedPanels(gr.get()).empty();
+            ShowWindow(gr->floatWnd, on ? SW_SHOWNA : SW_HIDE);
+            if (on) groupLayout(gr.get());
+        }
+    const int gap = splitW(), minIn = MulDiv(80, g.dpi, 96), minOut = MulDiv(120, g.dpi, 96);
+    RECT a = area;
+    auto thick = [&](int s, int total) {
+        int t = (int)(total * D.size[s]);
+        return std::clamp(t, std::min(minIn, total / 3), std::max(minIn, total - minOut - gap));
+    };
+    // Top and bottom span the width; left and right sit between them.
+    for (int s : {DS_TOP, DS_BOTTOM}) {
+        if (vis[s].empty()) continue;
+        const int total = area.bottom - area.top, t = thick(s, total);
+        RECT r = s == DS_TOP ? RECT{a.left, a.top, a.right, a.top + t} : RECT{a.left, a.bottom - t, a.right, a.bottom};
+        placeStrip(s, r, vis[s]);
+        DockSplit sp;
+        sp.rc = s == DS_TOP ? RECT{a.left, r.bottom, a.right, r.bottom + gap} : RECT{a.left, r.top - gap, a.right, r.top};
+        sp.vertical = false;
+        sp.side = s;
+        sp.index = -1;
+        sp.from = s == DS_TOP ? a.top : a.bottom;
+        sp.to = 0;
+        sp.total = total;
+        D.splits.push_back(sp);
+        if (s == DS_TOP) a.top = r.bottom + gap;
+        else a.bottom = r.top - gap;
+    }
+    for (int s : {DS_LEFT, DS_RIGHT}) {
+        if (vis[s].empty()) continue;
+        const int total = area.right - area.left, t = thick(s, total);
+        RECT r = s == DS_LEFT ? RECT{a.left, a.top, a.left + t, a.bottom} : RECT{a.right - t, a.top, a.right, a.bottom};
+        placeStrip(s, r, vis[s]);
+        DockSplit sp;
+        sp.rc = s == DS_LEFT ? RECT{r.right, a.top, r.right + gap, a.bottom} : RECT{r.left - gap, a.top, r.left, a.bottom};
+        sp.vertical = true;
+        sp.side = s;
+        sp.index = -1;
+        sp.from = s == DS_LEFT ? a.left : a.right;
+        sp.to = 0;
+        sp.total = total;
+        D.splits.push_back(sp);
+        if (s == DS_LEFT) a.left = r.right + gap;
+        else a.right = r.left - gap;
+    }
+    return a;
+}
+
+void paintDockSplits(HDC dc) {
+    for (const DockSplit& s : D.splits) {
+        const RECT& r = s.rc;
+        fillRect(dc, r.left, r.top, r.right, r.bottom, g.pal.face);
+        const int k = std::max(2, MulDiv(2, g.dpi, 96));
+        const int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+        for (int n = -1; n <= 1; n++) {  // grip: three small squares
+            const int x = s.vertical ? cx - k / 2 : cx + n * 3 * k, y = s.vertical ? cy + n * 3 * k : cy - k / 2;
+            fillRect(dc, x, y, x + k, y + k, g.pal.faceFaint);
+        }
+    }
+}
+
+int dockSplitAt(POINT pt) {
+    for (size_t i = 0; i < D.splits.size(); i++)
+        if (PtInRect(&D.splits[i].rc, pt)) return (int)i;
+    return -1;
+}
+
+void dockSplitDrag(POINT pt) {
+    if (D.dragSplit < 0 || D.dragSplit >= (int)D.splits.size()) return;
+    const DockSplit s = D.splits[(size_t)D.dragSplit];
+    const int v = s.vertical ? pt.x : pt.y;
+    if (s.index < 0) {
+        const int t = s.side == DS_LEFT || s.side == DS_TOP ? v - s.from : s.from - v;
+        if (s.total > 0) D.size[s.side] = std::clamp((double)t / s.total, 0.05, 0.9);
+    } else {
+        // Between two groups of a side: share their two weights by where the divider is.
+        std::vector<DockGroup*> vis;
+        for (DockGroup* gr : D.sides[s.side])
+            if (!wantedPanels(gr).empty()) vis.push_back(gr);
+        if (s.index + 1 >= (int)vis.size() || s.to <= s.from) return;
+        DockGroup *a = vis[(size_t)s.index], *b = vis[(size_t)s.index + 1];
+        const double w = a->weight + b->weight, f = std::clamp((double)(v - s.from) / (s.to - s.from), 0.1, 0.9);
+        a->weight = w * f;
+        b->weight = w * (1 - f);
+    }
+    layoutFrame();
+    UpdateWindow(g.frame);
+}
+
+// ---- dragging groups and tabs, with the dock guides
+
+struct DockDrag {
+    DockGroup* gr = nullptr;   // what is being moved
+    DockPanel* tab = nullptr;  // a tab pressed (it leaves its group when dragged)
+    HWND capture = nullptr;
+    POINT start = {};          // screen
+    POINT grab = {};           // where in the caption it is held
+    bool active = false;
+    int kind = 0;              // target: 0 none, 1 an edge, 2 a group's tabs, 3 before / 4 after a group
+    int side = 0;
+    DockGroup* target = nullptr;
+    RECT preview = {};         // screen
+    int hotGuide = -1;
+    HWND overlay = nullptr;
+};
+DockDrag g_dd;
+bool g_ddReparenting = false;  // capture moves while a group changes windows
+
+struct Guide {
+    RECT rc;  // screen
+    int kind, side;
+    DockGroup* gr;
+    int icon;  // 0..3 a side, 4 tabs
+};
+
+std::vector<Guide> dockGuides(POINT pt) {
+    std::vector<Guide> v;
+    RECT a = D.area;
+    MapWindowPoints(g.frame, nullptr, (POINT*)&a, 2);
+    const int G = MulDiv(30, g.dpi, 96), m = MulDiv(12, g.dpi, 96);
+    const int cx = (a.left + a.right) / 2, cy = (a.top + a.bottom) / 2;
+    v.push_back({{a.left + m, cy - G / 2, a.left + m + G, cy + G / 2}, 1, DS_LEFT, nullptr, DS_LEFT});
+    v.push_back({{a.right - m - G, cy - G / 2, a.right - m, cy + G / 2}, 1, DS_RIGHT, nullptr, DS_RIGHT});
+    v.push_back({{cx - G / 2, a.top + m, cx + G / 2, a.top + m + G}, 1, DS_TOP, nullptr, DS_TOP});
+    v.push_back({{cx - G / 2, a.bottom - m - G, cx + G / 2, a.bottom - m}, 1, DS_BOTTOM, nullptr, DS_BOTTOM});
+    // Over a docked group: into it as a tab, or before / after it on its side.
+    for (int s = 0; s < 4; s++)
+        for (DockGroup* gr : D.sides[s]) {
+            if (gr == g_dd.gr || !IsWindowVisible(gr->wnd)) continue;
+            RECT r;
+            GetWindowRect(gr->wnd, &r);
+            if (!PtInRect(&r, pt)) continue;
+            const int gx = (r.left + r.right) / 2, gy = (r.top + r.bottom) / 2, d = G + MulDiv(4, g.dpi, 96);
+            v.push_back({{gx - G / 2, gy - G / 2, gx + G / 2, gy + G / 2}, 2, s, gr, 4});
+            const bool stacked = s == DS_LEFT || s == DS_RIGHT;
+            if (stacked) {
+                v.push_back({{gx - G / 2, gy - d - G / 2, gx + G / 2, gy - d + G / 2}, 3, s, gr, DS_TOP});
+                v.push_back({{gx - G / 2, gy + d - G / 2, gx + G / 2, gy + d + G / 2}, 4, s, gr, DS_BOTTOM});
+            } else {
+                v.push_back({{gx - d - G / 2, gy - G / 2, gx - d + G / 2, gy + G / 2}, 3, s, gr, DS_LEFT});
+                v.push_back({{gx + d - G / 2, gy - G / 2, gx + d + G / 2, gy + G / 2}, 4, s, gr, DS_RIGHT});
+            }
+        }
+    return v;
+}
+
+RECT previewFor(const Guide& gd) {
+    RECT a = D.area;
+    MapWindowPoints(g.frame, nullptr, (POINT*)&a, 2);
+    const int w = a.right - a.left, h = a.bottom - a.top;
+    if (gd.kind == 1) {
+        const double f = std::clamp(D.size[gd.side], 0.1, 0.5);
+        switch (gd.side) {
+        case DS_LEFT: return {a.left, a.top, a.left + (int)(w * f), a.bottom};
+        case DS_RIGHT: return {a.right - (int)(w * f), a.top, a.right, a.bottom};
+        case DS_TOP: return {a.left, a.top, a.right, a.top + (int)(h * f)};
+        default: return {a.left, a.bottom - (int)(h * f), a.right, a.bottom};
+        }
+    }
+    RECT r;
+    GetWindowRect(gd.gr->wnd, &r);
+    if (gd.kind == 2) return r;
+    const bool stacked = gd.side == DS_LEFT || gd.side == DS_RIGHT;
+    if (stacked) {
+        const int my = (r.top + r.bottom) / 2;
+        return gd.kind == 3 ? RECT{r.left, r.top, r.right, my} : RECT{r.left, my, r.right, r.bottom};
+    }
+    const int mx = (r.left + r.right) / 2;
+    return gd.kind == 3 ? RECT{r.left, r.top, mx, r.bottom} : RECT{mx, r.top, r.right, r.bottom};
+}
+
+// The guides and the preview, drawn into a see-through window over the frame.
+void paintOverlay(const std::vector<Guide>& guides) {
+    RECT fr;
+    GetWindowRect(g.frame, &fr);
+    const int W = fr.right - fr.left, H = fr.bottom - fr.top;
+    if (W <= 0 || H <= 0) return;
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = W;
+    bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HDC sdc = GetDC(nullptr);
+    HDC mdc = CreateCompatibleDC(sdc);
+    HBITMAP bmp = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) {
+        DeleteDC(mdc);
+        ReleaseDC(nullptr, sdc);
+        return;
+    }
+    uint32_t* px = (uint32_t*)bits;
+    memset(px, 0, (size_t)W * H * 4);
+    auto fill = [&](RECT r, COLORREF c, int alpha) {  // screen rect, premultiplied
+        OffsetRect(&r, -fr.left, -fr.top);
+        r.left = std::max<LONG>(r.left, 0);
+        r.top = std::max<LONG>(r.top, 0);
+        r.right = std::min<LONG>(r.right, W);
+        r.bottom = std::min<LONG>(r.bottom, H);
+        const uint32_t v = ((uint32_t)alpha << 24) | ((uint32_t)(GetRValue(c) * alpha / 255) << 16) |
+                           ((uint32_t)(GetGValue(c) * alpha / 255) << 8) | (uint32_t)(GetBValue(c) * alpha / 255);
+        for (LONG y = r.top; y < r.bottom; y++)
+            for (LONG x = r.left; x < r.right; x++) px[(size_t)y * W + x] = v;
+    };
+    if (g_dd.kind) {
+        fill(g_dd.preview, g.pal.accent, 70);
+        RECT p = g_dd.preview;
+        const int b = MulDiv(2, g.dpi, 96);
+        fill({p.left, p.top, p.right, p.top + b}, g.pal.accent, 220);
+        fill({p.left, p.bottom - b, p.right, p.bottom}, g.pal.accent, 220);
+        fill({p.left, p.top, p.left + b, p.bottom}, g.pal.accent, 220);
+        fill({p.right - b, p.top, p.right, p.bottom}, g.pal.accent, 220);
+    }
+    const int one = std::max(1, MulDiv(1, g.dpi, 96));
+    for (size_t i = 0; i < guides.size(); i++) {
+        const Guide& gd = guides[i];
+        const bool hot = (int)i == g_dd.hotGuide;
+        RECT r = gd.rc;
+        fill(r, g.pal.ctlBorder, 255);
+        InflateRect(&r, -one, -one);
+        fill(r, hot ? g.pal.hot : g.pal.face, 245);
+        // A small window with the part it docks to filled in.
+        RECT w = r;
+        InflateRect(&w, -MulDiv(6, g.dpi, 96), -MulDiv(6, g.dpi, 96));
+        fill(w, g.pal.faceText, 255);
+        RECT in = w;
+        InflateRect(&in, -one, -one);
+        fill(in, g.pal.bg, 255);
+        const int q = std::max(3, (int)(w.right - w.left) / 3);
+        RECT part = in;
+        switch (gd.icon) {
+        case DS_LEFT: part.right = part.left + q; break;
+        case DS_RIGHT: part.left = part.right - q; break;
+        case DS_TOP: part.bottom = part.top + q; break;
+        case DS_BOTTOM: part.top = part.bottom - q; break;
+        default: InflateRect(&part, -MulDiv(3, g.dpi, 96), -MulDiv(3, g.dpi, 96)); break;
+        }
+        fill(part, g.pal.accent, 255);
+    }
+    HGDIOBJ ob = SelectObject(mdc, bmp);
+    POINT src = {0, 0}, dst = {fr.left, fr.top};
+    SIZE sz = {W, H};
+    BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    UpdateLayeredWindow(g_dd.overlay, sdc, &dst, &sz, mdc, &src, 0, &bf, ULW_ALPHA);
+    SelectObject(mdc, ob);
+    DeleteObject(bmp);
+    DeleteDC(mdc);
+    ReleaseDC(nullptr, sdc);
+}
+
+void dragMove(POINT scr) {
+    DockGroup* gr = g_dd.gr;
+    if (!gr || !gr->floatWnd) return;
+    RECT wr;
+    GetWindowRect(gr->floatWnd, &wr);
+    // Keep the point that was grabbed under the mouse. It is measured from the
+    // top left of the content, which sits this far inside the window.
+    POINT org = {0, 0};
+    ClientToScreen(gr->floatWnd, &org);
+    SetWindowPos(gr->floatWnd, nullptr, scr.x - g_dd.grab.x + (wr.left - org.x), scr.y - g_dd.grab.y + (wr.top - org.y), 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    auto guides = dockGuides(scr);
+    int hot = -1;
+    for (size_t i = 0; i < guides.size(); i++)
+        if (PtInRect(&guides[i].rc, scr)) hot = (int)i;
+    g_dd.hotGuide = hot;
+    g_dd.kind = hot >= 0 ? guides[(size_t)hot].kind : 0;
+    if (hot >= 0) {
+        g_dd.side = guides[(size_t)hot].side;
+        g_dd.target = guides[(size_t)hot].gr;
+        g_dd.preview = previewFor(guides[(size_t)hot]);
+    }
+    paintOverlay(guides);
+}
+
+// The drag passed the threshold: what is dragged floats, the guides appear.
+void dragBegin(POINT scr) {
+    DockGroup* gr = g_dd.gr;
+    const bool tear = g_dd.tab && wantedPanels(gr).size() > 1;
+    // A window that floats already (held by its title bar) only starts to move.
+    if (tear || gr->side != DS_FLOAT || !gr->floatWnd) {
+        RECT cur;
+        GetWindowRect(gr->wnd, &cur);
+        const int w = std::min<int>(cur.right - cur.left, MulDiv(900, g.dpi, 96)),
+                  h = std::min<int>(cur.bottom - cur.top, MulDiv(600, g.dpi, 96));
+        if (tear) {
+            // A tab torn out of its group: a group of its own.
+            DockPanel* p = g_dd.tab;
+            detachPanel(p);
+            DockGroup* ng = newGroup(DS_FLOAT);
+            attachPanel(p, ng);
+            gr = g_dd.gr = ng;
+            g_dd.grab.x = std::min<LONG>(g_dd.grab.x, w / 2);
+        }
+        g_dd.grab.x = std::min<LONG>(g_dd.grab.x, w - MulDiv(40, g.dpi, 96));
+        RECT bar = {0, 0, 0, 0};  // how far the frame and the title bar reach beyond the content
+        AdjustWindowRectEx(&bar, kFloatStyle, FALSE, kFloatEx);
+        g_dd.grab.y = bar.top / 2;  // the new window is held by its title bar
+        RECT adj = {0, 0, w, h};
+        AdjustWindowRectEx(&adj, kFloatStyle, FALSE, kFloatEx);
+        RECT fr = {scr.x - g_dd.grab.x + adj.left, scr.y - g_dd.grab.y + adj.top, 0, 0};
+        fr.right = fr.left + (adj.right - adj.left);
+        fr.bottom = fr.top + (adj.bottom - adj.top);
+        g_ddReparenting = true;
+        floatGroup(gr, fr);
+        layoutFrame();
+        g_ddReparenting = false;
+    }
+    g_dd.active = true;
+    if (!g_dd.overlay)
+        g_dd.overlay = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, kDockOverlayClass, L"",
+                                       WS_POPUP, 0, 0, 0, 0, g.frame, nullptr, g.inst, nullptr);
+    ShowWindow(g_dd.overlay, SW_SHOWNA);
+    SetWindowPos(g_dd.overlay, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetCapture(g_dd.capture);
+    dragMove(scr);
+}
+
+void saveDock();
+
+void dragEnd(bool drop) {
+    if (g_dd.overlay) ShowWindow(g_dd.overlay, SW_HIDE);
+    DockGroup* gr = g_dd.gr;
+    if (g_dd.active && drop && gr && g_dd.kind) {
+        if (g_dd.kind == 1) {
+            dockGroupTo(gr, g_dd.side, -1);
+        } else if (g_dd.kind == 2 && g_dd.target) {
+            mergeGroup(gr, g_dd.target);
+        } else if (g_dd.target) {
+            auto& v = D.sides[g_dd.target->side];
+            int at = (int)(std::find(v.begin(), v.end(), g_dd.target) - v.begin());
+            if (g_dd.kind == 4) at++;
+            gr->weight = g_dd.target->weight;
+            dockGroupTo(gr, g_dd.target->side, at);
+        }
+    } else if (g_dd.active && gr && gr->floatWnd) {
+        GetWindowRect(gr->floatWnd, &gr->floatRect);
+    }
+    const bool was = g_dd.active;
+    g_dd.gr = nullptr;
+    g_dd.tab = nullptr;
+    g_dd.active = false;
+    g_dd.kind = 0;
+    if (was) {
+        layoutFrame();
+        saveDock();
+    }
+}
+
+// Double click on a caption: float it, or dock it back where it was.
+void toggleFloat(DockGroup* gr) {
+    if (gr->side == DS_FLOAT) {
+        if (gr->floatWnd) GetWindowRect(gr->floatWnd, &gr->floatRect);
+        dockGroupTo(gr, gr->lastSide, -1);
+    } else {
+        RECT r;
+        GetWindowRect(gr->wnd, &r);
+        if (!IsRectEmpty(&gr->floatRect)) r = gr->floatRect;
+        else OffsetRect(&r, MulDiv(40, g.dpi, 96), MulDiv(40, g.dpi, 96));
+        floatGroup(gr, r);
+    }
+    layoutFrame();
+    saveDock();
+}
+
+// ---- the group window: caption with the panel's name and ×, tabs below
+
+void paintGroup(DockGroup* gr) {
+    PAINTSTRUCT ps;
+    HDC wdc = BeginPaint(gr->wnd, &ps);
+    RECT rc;
+    GetClientRect(gr->wnd, &rc);
+    HDC dc = CreateCompatibleDC(wdc);
+    HBITMAP bmp = CreateCompatibleBitmap(wdc, std::max(1, (int)rc.right), std::max(1, (int)rc.bottom));
+    HGDIOBJ ob = SelectObject(dc, bmp);
+    fillRect(dc, 0, 0, rc.right, rc.bottom, g.pal.bg);
+    HGDIOBJ of = SelectObject(dc, g.uiFont);
+    SetBkMode(dc, TRANSPARENT);
+    const int ch = dockCapH(), pad = MulDiv(8, g.dpi, 96);
+    HWND f = GetFocus();
+    const bool focused = f && (f == gr->wnd || IsChild(gr->wnd, f));
+    DockPanel* front = activePanel(gr);
+    gr->closeRc = {};
+    if (gr->side != DS_FLOAT) {  // (a floating group has the window's title bar instead)
+        // Caption: the accent line marks the group with the keyboard focus.
+        fillRect(dc, 0, 0, rc.right, ch, g.pal.face);
+        fillRect(dc, 0, ch - 1, rc.right, ch, g.pal.border);
+        if (focused) fillRect(dc, 0, 0, rc.right, MulDiv(2, g.dpi, 96), g.pal.accent);
+        const int xs = ch - MulDiv(4, g.dpi, 96);  // the close button: the same box as on a tab
+        gr->closeRc = {rc.right - pad / 2 - xs, (ch - xs) / 2, rc.right - pad / 2, (ch - xs) / 2 + xs};
+        if (front) {
+            std::wstring t = front->title();
+            RECT tr = {pad, 0, gr->closeRc.left - pad / 2, ch};
+            SetTextColor(dc, g.pal.faceText);
+            DrawTextW(dc, t.c_str(), (int)t.size(), &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
+        drawGhostButton(dc, gr->closeRc, gr->hot == 1 ? BTN_HOT : BTN_NORMAL, g.pal);
+        drawGlyph(dc, glyphBox(gr->closeRc), GLYPH_CLOSE, gr->hot == 1 ? g.pal.faceText : g.pal.faceDim, 0, false);
+    }
+    // Tabs, when it holds more than one panel.
+    auto vis = wantedPanels(gr);
+    gr->tabRc.clear();
+    gr->tabPanels.clear();
+    if (vis.size() > 1) {
+        const int th = dockTabH(), y0 = rc.bottom - th;
+        fillRect(dc, 0, y0, rc.right, rc.bottom, g.pal.face);
+        fillRect(dc, 0, y0, rc.right, y0 + 1, g.pal.border);
+        int x = 0;
+        for (size_t i = 0; i < vis.size(); i++) {
+            std::wstring t = vis[i]->title();
+            SIZE sz = {};
+            GetTextExtentPoint32W(dc, t.c_str(), (int)t.size(), &sz);
+            const int w = std::min<int>(sz.cx + 2 * pad, std::max(MulDiv(60, g.dpi, 96), (int)rc.right / (int)vis.size()));
+            RECT r = {x, y0, x + w, rc.bottom};
+            const bool on = vis[i] == front, hot = gr->hot == 2 + (int)i;
+            fillRect(dc, r.left, r.top + (on ? 0 : 1), r.right, r.bottom, on ? g.pal.bg : hot ? g.pal.hot : g.pal.face);
+            if (on) fillRect(dc, r.left, r.bottom - MulDiv(2, g.dpi, 96), r.right, r.bottom, g.pal.accent);
+            SetTextColor(dc, on ? g.pal.fg : g.pal.faceDim);
+            RECT tr = {r.left + pad, r.top, r.right - pad / 2, r.bottom};
+            DrawTextW(dc, t.c_str(), (int)t.size(), &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            gr->tabRc.push_back(r);
+            gr->tabPanels.push_back(vis[i]);
+            x += w + MulDiv(1, g.dpi, 96);
+        }
+    }
+    SelectObject(dc, of);
+    BitBlt(wdc, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, ob);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    EndPaint(gr->wnd, &ps);
+}
+
+LRESULT CALLBACK dockGroupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    DockGroup* gr = (DockGroup*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+    // What the panels' controls tell their parent goes to the frame, as before.
+    case WM_NOTIFY:
+    case WM_COMMAND:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORLISTBOX:
+        return SendMessageW(g.frame, msg, wp, lp);
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT:
+        if (gr) paintGroup(gr);
+        else ValidateRect(hwnd, nullptr);
+        return 0;
+    case WM_SIZE:
+        if (gr) groupLayout(gr);
+        return 0;
+    case WM_MOUSEMOVE: {
+        if (!gr) return 0;
+        POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (g_dd.capture && (wp & MK_LBUTTON) && (g_dd.gr || g_dd.tab)) {
+            POINT scr = pt;
+            ClientToScreen(hwnd, &scr);
+            if (!g_dd.active) {
+                if (std::abs(scr.x - g_dd.start.x) >= GetSystemMetrics(SM_CXDRAG) * 2 ||
+                    std::abs(scr.y - g_dd.start.y) >= GetSystemMetrics(SM_CYDRAG) * 2)
+                    dragBegin(scr);
+            } else {
+                dragMove(scr);
+            }
+            return 0;
+        }
+        int hot = PtInRect(&gr->closeRc, pt) ? 1 : 0;
+        for (size_t i = 0; i < gr->tabRc.size(); i++)
+            if (PtInRect(&gr->tabRc[i], pt)) hot = 2 + (int)i;
+        if (hot != gr->hot) {
+            gr->hot = hot;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (gr && gr->hot) {
+            gr->hot = 0;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_LBUTTONDOWN: {
+        if (!gr) return 0;
+        POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (PtInRect(&gr->closeRc, pt)) {
+            if (DockPanel* p = activePanel(gr)) p->close();
+            return 0;
+        }
+        DockPanel* tab = nullptr;
+        for (size_t i = 0; i < gr->tabRc.size(); i++)
+            if (PtInRect(&gr->tabRc[i], pt)) tab = gr->tabPanels[i];
+        if (tab) {  // a tab: to the front, and it can be dragged out
+            for (size_t i = 0; i < gr->panels.size(); i++)
+                if (gr->panels[i] == tab) gr->active = (int)i;
+            groupLayout(gr);
+        } else if (pt.y >= groupCapH(gr)) {
+            return 0;
+        }
+        // The caption (or a tab): maybe the start of a drag.
+        g_dd = DockDrag{nullptr, nullptr, nullptr, {}, {}, false, 0, 0, nullptr, {}, -1, g_dd.overlay};
+        g_dd.gr = gr;
+        g_dd.tab = tab;
+        g_dd.capture = hwnd;
+        GetCursorPos(&g_dd.start);
+        g_dd.grab = tab ? POINT{pt.x - gr->tabRc.front().left, dockCapH() / 2} : pt;
+        SetCapture(hwnd);
+        if (DockPanel* p = activePanel(gr)) {  // the click also puts the keyboard there
+            auto w = p->windows();
+            for (HWND x : w)
+                if (IsWindowVisible(x)) {
+                    SetFocus(x);
+                    break;
+                }
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP:
+        if (g_dd.capture == hwnd) {
+            g_dd.capture = nullptr;
+            ReleaseCapture();
+            dragEnd(true);
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        if (g_dd.capture == hwnd && (HWND)lp != hwnd && !g_ddReparenting) {
+            g_dd.capture = nullptr;
+            dragEnd(true);
+        }
+        return 0;
+    case WM_LBUTTONDBLCLK: {
+        POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (gr && pt.y < groupCapH(gr) && !PtInRect(&gr->closeRc, pt)) toggleFloat(gr);
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE && g_dd.active) {  // cancel: it stays where it floats now
+            g_dd.kind = 0;
+            ReleaseCapture();
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// A floating group's window: an ordinary window around the group. We move it
+// ourselves when it is dragged by its title bar, so that it can be dropped on
+// a dock guide.
+LRESULT CALLBACK dockFloatProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    DockGroup* gr = (DockGroup*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_NOTIFY:
+    case WM_COMMAND: return SendMessageW(g.frame, msg, wp, lp);
+    case WM_ERASEBKGND: return 1;
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO* mm = (MINMAXINFO*)lp;
+        mm->ptMinTrackSize.x = MulDiv(260, g.dpi, 96);
+        mm->ptMinTrackSize.y = MulDiv(160, g.dpi, 96);
+        return 0;
+    }
+    case WM_NCLBUTTONDOWN:
+        if (wp == HTCAPTION && gr && gr->wnd && !IsZoomed(hwnd) && !IsIconic(hwnd)) {
+            POINT scr = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            POINT grab = scr;
+            ScreenToClient(hwnd, &grab);  // above the content: y is negative
+            g_dd = DockDrag{nullptr, nullptr, nullptr, {}, {}, false, 0, 0, nullptr, {}, -1, g_dd.overlay};
+            g_dd.gr = gr;
+            g_dd.capture = gr->wnd;
+            g_dd.start = scr;
+            g_dd.grab = grab;
+            SetCapture(gr->wnd);
+            return 0;
+        }
+        break;
+    case WM_ACTIVATE:  // the keys go back to where they were when the window is used again
+        if (LOWORD(wp) == WA_INACTIVE) {
+            HWND f = GetFocus();
+            if (f && IsChild(hwnd, f)) SetPropW(hwnd, kScFocusProp, (HANDLE)f);
+        }
+        break;
+    case WM_SETFOCUS: {
+        HWND f = (HWND)GetPropW(hwnd, kScFocusProp);
+        if (f && IsWindow(f) && IsChild(hwnd, f) && IsWindowVisible(f)) {
+            SetFocus(f);
+            return 0;
+        }
+        HWND to = nullptr;
+        if (gr)
+            if (DockPanel* p = activePanel(gr))
+                for (HWND x : p->windows())
+                    if (IsWindowVisible(x)) to = x;  // the last one: the content, below any search bar
+        if (to) SetFocus(to);
+        return 0;
+    }
+    case WM_ENABLE: enableOurWindows(hwnd, wp != 0); break;
+    case WM_NCDESTROY: RemovePropW(hwnd, kScFocusProp); break;
+    case WM_SIZE:
+        if (gr && gr->wnd && GetParent(gr->wnd) == hwnd) MoveWindow(gr->wnd, 0, 0, LOWORD(lp), HIWORD(lp), TRUE);
+        return 0;
+    case WM_EXITSIZEMOVE:
+        if (gr) {
+            GetWindowRect(hwnd, &gr->floatRect);
+            saveDock();
+        }
+        return 0;
+    case WM_CLOSE:  // Alt+F4 on it: close its panels
+        if (gr) {
+            std::vector<DockPanel*> v = wantedPanels(gr);
+            for (DockPanel* p : v) p->close();
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK dockOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCHITTEST) return HTTRANSPARENT;
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void dockRegister(HINSTANCE inst) {
+    WNDCLASSEXW c = {sizeof(c)};
+    c.style = CS_DBLCLKS;
+    c.lpfnWndProc = dockGroupProc;
+    c.hInstance = inst;
+    c.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    c.lpszClassName = kDockGroupClass;
+    RegisterClassExW(&c);
+    c.style = 0;
+    c.lpfnWndProc = dockFloatProc;
+    c.lpszClassName = kDockFloatClass;
+    c.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(IDI_APP));
+    c.hIconSm = c.hIcon;
+    RegisterClassExW(&c);
+    c.hIcon = nullptr;
+    c.hIconSm = nullptr;
+    c.lpfnWndProc = dockOverlayProc;
+    c.lpszClassName = kDockOverlayClass;
+    RegisterClassExW(&c);
+}
+
+// ---- the three panels
+
+void placeSide(const RECT& r) {
+    const int kind = sideKind();
+    const bool data = kind == SIDE_JSON || kind == SIDE_XML;
+    const int sb = data ? barRowH() : 0;
+    const int w = r.right - r.left, h = r.bottom - r.top;
+    if (g_dataBar.wnd) MoveWindow(g_dataBar.wnd, r.left, r.top, w, sb, TRUE);
+    MoveWindow(g.sideTree, r.left, r.top + sb, w, std::max(0, h - sb), TRUE);
+    MoveWindow(g.sidePreview, r.left, r.top, w, h, TRUE);
+    MoveWindow(g.sideHex, r.left, r.top, w, h, TRUE);
+    MoveWindow(g.sideCsv, r.left, r.top, w, h, TRUE);
+    ShowWindow(g.sideTree, data ? SW_SHOWNA : SW_HIDE);
+    if (g_dataBar.wnd) ShowWindow(g_dataBar.wnd, data ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(g.sidePreview, kind == SIDE_MD ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(g.sideHex, kind == SIDE_HEX ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(g.sideCsv, kind == SIDE_CSV ? SW_SHOWNA : SW_HIDE);
+}
+
+void dockSideChanged() {
+    if (!D.ready || !D.panels[DP_SIDE].group) return;
+    layoutFrame();
+    InvalidateRect(D.panels[DP_SIDE].group->wnd, nullptr, FALSE);
+}
+
+void hideTerminalPanel() {
+    if (!g.termOn) return;
+    g.termOn = false;
+    layoutFrame();
+    SetFocus(g.view);
+    refresh(false);
+}
+
+void dockInitPanels() {
+    DockPanel& fv = D.panels[DP_FOLDER];
+    fv.id = DP_FOLDER;
+    fv.title = []() { return std::wstring(L"Folder View"); };
+    fv.windows = []() {
+        std::vector<HWND> v;
+        if (g_fvBar.wnd) v.push_back(g_fvBar.wnd);
+        if (g_fv.tree) v.push_back(g_fv.tree);
+        return v;
+    };
+    fv.place = [](const RECT& r) {
+        const int bh = barRowH();
+        if (g_fvBar.wnd) MoveWindow(g_fvBar.wnd, r.left, r.top, r.right - r.left, bh, TRUE);
+        MoveWindow(g_fv.tree, r.left, r.top + bh, r.right - r.left, std::max<int>(0, r.bottom - r.top - bh), TRUE);
+        if (g_fvBar.wnd) ShowWindow(g_fvBar.wnd, SW_SHOWNA);
+        ShowWindow(g_fv.tree, SW_SHOWNA);
+    };
+    fv.wanted = []() { return g_fv.on && g_fv.tree != nullptr; };
+    fv.close = []() {
+        if (g_fv.on) toggleFolderView();
+    };
+
+    DockPanel& sd = D.panels[DP_SIDE];
+    sd.id = DP_SIDE;
+    sd.title = []() {
+        const int k = sideKind();
+        return std::wstring(k == SIDE_MD ? L"Markdown Preview" : k == SIDE_HEX ? L"Hex View" : k == SIDE_CSV ? L"Table View" : L"Data View");
+    };
+    sd.windows = []() {
+        std::vector<HWND> v;
+        for (HWND w : {g_dataBar.wnd, g.sideTree, g.sidePreview, g.sideHex, g.sideCsv})
+            if (w) v.push_back(w);
+        return v;
+    };
+    sd.place = placeSide;
+    sd.wanted = []() { return g.sideTree != nullptr && sideVisible(); };
+    sd.close = []() {
+        g.sideOn = false;
+        saveSettings();
+        layoutFrame();
+        updateSidePane();
+        SetFocus(g.view);
+    };
+
+    DockPanel& tm = D.panels[DP_TERMINAL];
+    tm.id = DP_TERMINAL;
+    tm.title = []() { return std::wstring(L"Terminal"); };
+    tm.windows = []() {
+        std::vector<HWND> v;
+        if (g.term) v.push_back(g.term);
+        return v;
+    };
+    tm.place = [](const RECT& r) {
+        MoveWindow(g.term, r.left, r.top, r.right - r.left, r.bottom - r.top, TRUE);
+        ShowWindow(g.term, SW_SHOWNA);
+    };
+    tm.wanted = []() { return g.termOn && g.term != nullptr; };
+    tm.close = hideTerminalPanel;
+
+    // The source-control panels: each is one window, there while the panel is open.
+    DockPanel& cl = D.panels[DP_CHANGES];
+    cl.id = DP_CHANGES;
+    cl.title = []() { return std::wstring(g_cl.git ? L"Pending Changes" : L"Changelists"); };
+    cl.windows = []() { return g_clWnd ? std::vector<HWND>{g_clWnd} : std::vector<HWND>(); };
+    cl.place = [](const RECT& r) {
+        MoveWindow(g_clWnd, r.left, r.top, r.right - r.left, r.bottom - r.top, TRUE);
+        ShowWindow(g_clWnd, SW_SHOWNA);
+    };
+    cl.wanted = []() { return g_clWnd != nullptr; };
+    cl.close = []() { scClose(g_clWnd); };
+
+    DockPanel& ws = D.panels[DP_WORKSPACE];
+    ws.id = DP_WORKSPACE;
+    ws.title = []() { return std::wstring(g_ws.git ? L"Repository Files" : L"Workspace Files"); };
+    ws.windows = []() { return g_wsWnd ? std::vector<HWND>{g_wsWnd} : std::vector<HWND>(); };
+    ws.place = [](const RECT& r) {
+        MoveWindow(g_wsWnd, r.left, r.top, r.right - r.left, r.bottom - r.top, TRUE);
+        ShowWindow(g_wsWnd, SW_SHOWNA);
+    };
+    ws.wanted = []() { return g_wsWnd != nullptr; };
+    ws.close = []() { scClose(g_wsWnd); };
+
+    DockPanel& hi = D.panels[DP_HISTORY];
+    hi.id = DP_HISTORY;
+    hi.title = []() { return g_hi.path.empty() ? std::wstring(L"File History") : L"History  \x2013  " + fileNameOf(g_hi.path); };
+    hi.windows = []() { return g_hiWnd ? std::vector<HWND>{g_hiWnd} : std::vector<HWND>(); };
+    hi.place = [](const RECT& r) {
+        MoveWindow(g_hiWnd, r.left, r.top, r.right - r.left, r.bottom - r.top, TRUE);
+        ShowWindow(g_hiWnd, SW_SHOWNA);
+    };
+    hi.wanted = []() { return g_hiWnd != nullptr; };
+    hi.close = []() { scClose(g_hiWnd); };
+}
+
+// Shows a panel that is open: in front of the others in its group, and its
+// window on top when it floats.
+void dockFront(int id) {
+    if (!D.ready) return;
+    DockPanel* p = &D.panels[id];
+    DockGroup* gr = p->group;
+    if (gr)
+        for (size_t i = 0; i < gr->panels.size(); i++)
+            if (gr->panels[i] == p) gr->active = (int)i;
+    layoutFrame();
+    if (gr && gr->side == DS_FLOAT && gr->floatWnd) {
+        if (IsIconic(gr->floatWnd)) ShowWindow(gr->floatWnd, SW_RESTORE);
+        SetForegroundWindow(gr->floatWnd);
+    } else if (GetActiveWindow() != g.frame) {
+        SetActiveWindow(g.frame);  // asked for from a floating panel: the docked one is in the editor's window
+    }
+}
+
+// Settings: one line per panel ("side group tab weight floatX floatY floatW floatH"),
+// and the size of each side.
+void saveDock() {
+    if (!D.ready) return;
+    std::wstring p = settingsPath(true);
+    if (p.empty()) return;
+    const wchar_t* f = p.c_str();
+    std::vector<DockGroup*> floats;
+    for (auto& gr : D.groups)
+        if (gr->side == DS_FLOAT) floats.push_back(gr.get());
+    for (int i = 0; i < DP_COUNT; i++) {
+        DockPanel& pn = D.panels[i];
+        DockGroup* gr = pn.group;
+        if (!gr) continue;
+        int gi = 0;
+        if (gr->side == DS_FLOAT) gi = (int)(std::find(floats.begin(), floats.end(), gr) - floats.begin());
+        else gi = (int)(std::find(D.sides[gr->side].begin(), D.sides[gr->side].end(), gr) - D.sides[gr->side].begin());
+        const int ti = (int)(std::find(gr->panels.begin(), gr->panels.end(), &pn) - gr->panels.begin());
+        RECT fr = gr->floatRect;
+        if (gr->floatWnd) {  // where it is when it is neither minimised nor maximised
+            WINDOWPLACEMENT wpl = {};
+            wpl.length = sizeof(wpl);
+            if (GetWindowPlacement(gr->floatWnd, &wpl)) fr = wpl.rcNormalPosition;
+        }
+        wchar_t b[160];
+        swprintf(b, 160, L"%d %d %d %d %d %d %d %d %d %d", gr->side, gi, ti, (int)(gr->weight * 1000), (int)fr.left, (int)fr.top,
+                 (int)(fr.right - fr.left), (int)(fr.bottom - fr.top), gr->lastSide, gr->panels[(size_t)gr->active] == &pn ? 1 : 0);
+        wchar_t key[16];
+        swprintf(key, 16, L"panel%d", i);
+        WritePrivateProfileStringW(L"dock", key, b, f);
+    }
+    for (int s = 0; s < 4; s++) {
+        wchar_t key[16];
+        swprintf(key, 16, L"size%d", s);
+        putInt(L"dock", key, (int)(D.size[s] * 1000 + 0.5), f);
+    }
+}
+
+void loadDockSettings(const wchar_t* f) {
+    for (int i = 0; i < DP_COUNT; i++) {
+        wchar_t key[16], val[160];
+        swprintf(key, 16, L"panel%d", i);
+        GetPrivateProfileStringW(L"dock", key, L"", val, 160, f);
+        D.saved[i] = val;
+    }
+    for (int s = 0; s < 4; s++) {
+        wchar_t key[16];
+        swprintf(key, 16, L"size%d", s);
+        const int v = (int)GetPrivateProfileIntW(L"dock", key, 0, f);
+        if (v >= 50 && v <= 900) D.size[s] = v / 1000.0;
+    }
+}
+
+// Builds the groups: the saved layout, or folder view left, side view right,
+// terminal at the bottom.
+void dockInit() {
+    dockInitPanels();
+    struct Want { int side, group, tab, weight, x, y, w, h, last, front, panel; };
+    std::vector<Want> v;
+    // Changelists share the right side with the side view (as tabs), Workspace
+    // Files and File History the bottom with the terminal, until they are moved.
+    const int defSide[DP_COUNT] = {DS_LEFT, DS_RIGHT, DS_BOTTOM, DS_RIGHT, DS_BOTTOM, DS_BOTTOM};
+    for (int i = 0; i < DP_COUNT; i++) {
+        Want x = {defSide[i], 0, i, 1000, 0, 0, 0, 0, defSide[i], i < DP_CHANGES ? 1 : 0, i};
+        if (!D.saved[i].empty())
+            swscanf(D.saved[i].c_str(), L"%d %d %d %d %d %d %d %d %d %d", &x.side, &x.group, &x.tab, &x.weight, &x.x, &x.y, &x.w,
+                    &x.h, &x.last, &x.front);
+        if (x.side < 0 || x.side > DS_FLOAT) x.side = defSide[i];
+        if (x.last < 0 || x.last > 3) x.last = defSide[i];
+        v.push_back(x);
+    }
+    std::sort(v.begin(), v.end(), [](const Want& a, const Want& b) {
+        if (a.side != b.side) return a.side < b.side;
+        if (a.group != b.group) return a.group < b.group;
+        return a.tab < b.tab;
+    });
+    DockGroup* cur = nullptr;
+    int curSide = -1, curGroup = -1;
+    for (const Want& x : v) {
+        if (!cur || x.side != curSide || x.group != curGroup) {
+            cur = newGroup(x.side);
+            cur->weight = std::max(0.05, x.weight / 1000.0);
+            cur->lastSide = x.last;
+            curSide = x.side;
+            curGroup = x.group;
+            if (x.side == DS_FLOAT) {
+                cur->floatRect = {x.x, x.y, x.x + std::max(200, x.w), x.y + std::max(120, x.h)};
+                // Back on screen if the monitor it was on is gone.
+                if (!MonitorFromRect(&cur->floatRect, MONITOR_DEFAULTTONULL)) OffsetRect(&cur->floatRect, 100 - x.x, 100 - x.y);
+            } else {
+                D.sides[x.side].push_back(cur);
+            }
+        }
+        attachPanel(&D.panels[x.panel], cur);
+        if (x.front) cur->active = (int)cur->panels.size() - 1;
+    }
+    for (auto& gr : D.groups)
+        if (gr->side == DS_FLOAT) {
+            RECT r = gr->floatRect;
+            gr->side = DS_FLOAT;
+            floatGroup(gr.get(), r);
+            ShowWindow(gr->floatWnd, SW_HIDE);  // shown by the layout when one of its panels is open
+        }
+    D.ready = true;
+}
+
+void dockTheme() {
+    for (auto& gr : D.groups) {
+        if (gr->floatWnd) themeWindow(gr->floatWnd, g.pal.dark);
+        InvalidateRect(gr->wnd, nullptr, FALSE);
+    }
+}
+
+
 void layoutFrame() {
     if (!g.d) return;  // no tab yet (the window is still being set up)
     RECT rc;
     GetClientRect(g.frame, &rc);
     const int statusTop = std::max<int>(0, rc.bottom - g.statusH);
-    int h = statusTop;
-    if (g.term) {
-        // The terminal spans the width of the window, right above the status bar.
-        if (g.termOn) {
-            const int minH = g.statusH * 3, maxH = std::max(minH, statusTop - titleH() - tabBarH() - MulDiv(120, g.dpi, 96));
-            const int th = std::clamp((int)(rc.bottom * g.termSplit), minH, maxH);
-            h = std::max(0, statusTop - th);
-            MoveWindow(g.term, 0, h, rc.right, statusTop - h, TRUE);
-        }
-        ShowWindow(g.term, g.termOn ? SW_SHOWNA : SW_HIDE);
-    }
     const int headerTop = titleH() + tabBarH() + headerH();
     // The find bar sits right above the text, across the window.
     const int fb = barHeight(g_findBar);
     if (g_findBar.wnd && fb) MoveWindow(g_findBar.wnd, 0, headerTop, rc.right, fb, TRUE);
-    const int top = headerTop + fb;
-    int left = 0;
-    int right = rc.right;
-    // The folder view on the left, with its own divider.
-    if (g_fv.tree) {
-        if (g_fv.on) {
-            const int gap = splitW(), min = MulDiv(120, g.dpi, 96);
-            const int fw = std::clamp((int)(rc.right * g_fv.split), std::min(min, (int)rc.right / 3), std::max(min, (int)rc.right / 2));
-            const int bh = barRowH();
-            if (g_fvBar.wnd) MoveWindow(g_fvBar.wnd, 0, top, fw, bh, TRUE);
-            MoveWindow(g_fv.tree, 0, top + bh, fw, std::max(0, h - top - bh), TRUE);
-            MoveWindow(g_fv.splitter, fw, top, gap, std::max(0, h - top), TRUE);
-            left = fw + gap;
-        }
-        ShowWindow(g_fv.tree, g_fv.on ? SW_SHOWNA : SW_HIDE);
-        if (g_fvBar.wnd) ShowWindow(g_fvBar.wnd, g_fv.on ? SW_SHOWNA : SW_HIDE);
-        ShowWindow(g_fv.splitter, g_fv.on ? SW_SHOWNA : SW_HIDE);
-    }
+    // The docked panels around the editor (see dockLayout); the editor gets the middle.
+    RECT center = {0, headerTop + fb, rc.right, statusTop};
+    if (D.ready) center = dockLayout(center);
+    const int top = center.top, h = std::max<int>(center.top, center.bottom);
+    int left = center.left;
+    const int right = std::max<int>(center.left, center.right);
     const int base = left;
     SetRectEmpty(&g.sideSplitRect);
-    if (g.sideSplitter && !sideVisible()) ShowWindow(g.sideSplitter, SW_HIDE);
-    if (sideVisible()) {
-        // The data view / preview on the right, after a divider you can drag.
-        const int min = MulDiv(160, g.dpi, 96), gap = splitW();
-        int sw = (int)(rc.right * g.sideSplit);
-        sw = std::clamp(sw, std::min(min, (int)rc.right / 2), std::max(0, (int)rc.right - min - gap));
-        right = rc.right - sw - gap;
-        g.sideSplitRect = {right, top, right + gap, h};
-        if (g.sideSplitter) {
-            MoveWindow(g.sideSplitter, right, top, gap, h - top, TRUE);
-            ShowWindow(g.sideSplitter, SW_SHOW);
-        }
-        // The data view's search box on top of its tree.
-        const int sb = barRowH();
-        if (g_dataBar.wnd) MoveWindow(g_dataBar.wnd, right + gap, top, sw, sb, TRUE);
-        MoveWindow(g.sideTree, right + gap, top + sb, sw, std::max(0, h - top - sb), TRUE);
-        MoveWindow(g.sidePreview, right + gap, top, sw, h - top, TRUE);
-        MoveWindow(g.sideHex, right + gap, top, sw, h - top, TRUE);
-        MoveWindow(g.sideCsv, right + gap, top, sw, h - top, TRUE);
-    }
     if (g.diffOn) {
         // The strip in the middle can be dragged: the left side gets diffSplit of the rest.
         int sw = stripW();
@@ -7977,7 +12102,7 @@ void layoutFrame() {
     InvalidateRect(g.frame, &s, FALSE);
     RECT hd = {0, 0, rc.right, headerTop};
     InvalidateRect(g.frame, &hd, FALSE);
-    if (!IsRectEmpty(&g.sideSplitRect)) InvalidateRect(g.frame, &g.sideSplitRect, FALSE);
+    for (const DockSplit& d : D.splits) InvalidateRect(g.frame, &d.rc, FALSE);
 }
 
 // ====================================================================== tabs
@@ -8064,6 +12189,8 @@ bool openInTab(const std::wstring& path) {
         return false;
     }
     addRecent(path);
+    // An empty Untitled tab was reused: its terminal, if it had one, belongs to no file.
+    if (!added && g.term) termClose((UINT_PTR)g.d);
     termFollowFile();
     invalidateTabs();
     InvalidateRect(g.diffPane, nullptr, FALSE);
@@ -8083,7 +12210,9 @@ bool closeTab(int i) {
     const bool wasActive = keep == g.d;
     g.d = keep;
     if (g.tabs.size() == 1) {  // the last tab becomes an empty Untitled
+        if (g.term) termClose((UINT_PTR)g.d);  // and gets a new terminal when it needs one
         newDocument();
+        termFollowFile();
         invalidateTabs();
         return true;
     }
@@ -8104,7 +12233,9 @@ bool closeTab(int i) {
         refresh(false);
     }
     dead->index.reset();  // stop its worker before the file it reads is released
+    if (g.term) termClose((UINT_PTR)dead.get());  // its terminal goes with it
     dead.reset();
+    termFollowFile();
     invalidateTabs();
     InvalidateRect(g.diffPane, nullptr, FALSE);
     InvalidateRect(g.strip, nullptr, FALSE);
@@ -8124,10 +12255,13 @@ bool closeAllTabs() {
 void paintTabs(HDC dc) {
     RECT rc;
     GetClientRect(g.frame, &rc);
-    const int H = tabBarH(), pad = MulDiv(12, g.dpi, 96), xw = MulDiv(16, g.dpi, 96), gap = MulDiv(1, g.dpi, 96);
+    const int H = tabBarH(), pad = MulDiv(12, g.dpi, 96), xw = MulDiv(20, g.dpi, 96), gap = MulDiv(1, g.dpi, 96);
+    const int xpad = MulDiv(4, g.dpi, 96);  // right of the close button
     const int T0 = titleH();  // the tabs sit right below the title bar
-    const COLORREF face = g.pal.face, text = g.pal.faceText, bg = g.pal.bg;
-    fillRect(dc, 0, T0, rc.right, T0 + H, blend(face, text, 92));
+    const COLORREF face = g.pal.face, bg = g.pal.bg;
+    // The row is part of the chrome; a line closes it at the bottom, and the open tab breaks that line.
+    fillRect(dc, 0, T0, rc.right, T0 + H, face);
+    fillRect(dc, 0, T0 + H - edgeW(), rc.right, T0 + H, g.pal.border);
     g.tabRects.assign(g.tabs.size(), RECT{});
     g.tabCloseRects.assign(g.tabs.size(), RECT{});
     HGDIOBJ of = SelectObject(dc, g.uiFont);
@@ -8185,18 +12319,19 @@ void paintTabs(HDC dc) {
         std::wstring title = tabTitle(t);
         const int tw = std::min(w[i], avail - x);
         RECT r = {x, T0, x + tw, T0 + H};
-        fillRect(dc, r.left, r.top, r.right, r.bottom, active ? bg : hot ? blend(face, bg, 50) : blend(face, text, 92));
+        if (active) fillRect(dc, r.left, r.top, r.right, r.bottom, bg);
+        else if (hot) fillRect(dc, r.left, r.top, r.right, r.bottom - edgeW(), g.pal.hot);
         if (active) fillRect(dc, r.left, r.top, r.right, r.top + MulDiv(2, g.dpi, 96), g.pal.accent);  // the open one
-        RECT tr = {r.left + pad, T0, r.right - pad / 2 - xw, T0 + H};
-        SetTextColor(dc, active ? g.pal.fg : blend(text, face, 75));
+        RECT tr = {r.left + pad, T0, r.right - xpad - xw, T0 + H};
+        SetTextColor(dc, active ? g.pal.fg : g.pal.faceDim);
         DrawTextW(dc, title.c_str(), (int)title.size(), &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         // Close button: shown on the open tab and the one under the mouse.
-        RECT xr = {r.right - pad / 2 - xw, T0 + (H - xw) / 2, r.right - pad / 2, T0 + (H - xw) / 2 + xw};
+        RECT xr = {r.right - xpad - xw, T0 + (H - xw) / 2, r.right - xpad, T0 + (H - xw) / 2 + xw};
         if (active || hot) {
-            // A flat × that rises into a 3D button when hovered, and goes in when pressed.
+            // A plain × that gets the hover fill under the mouse, darker while held.
             const bool xhot = (int)i == g.tabCloseHover, xheld = xhot && g.tabClosePress == (int)i;
-            if (xhot) drawButton3D(dc, xr, xheld ? BTN_PRESSED : BTN_HOT, g.pal, 0);
-            drawGlyph(dc, xr, GLYPH_CLOSE, xhot ? g.pal.fg : blend(text, face, 70), 0, xheld);
+            drawGhostButton(dc, xr, xheld ? BTN_PRESSED : xhot ? BTN_HOT : BTN_NORMAL, g.pal);
+            drawGlyph(dc, glyphBox(xr), GLYPH_CLOSE, xhot ? g.pal.faceText : g.pal.faceDim, 0, false);
         }
         g.tabRects[i] = r;
         g.tabCloseRects[i] = xr;
@@ -8205,10 +12340,10 @@ void paintTabs(HDC dc) {
     // The list of all tabs, when they do not fit.
     if (!IsRectEmpty(&g.tabListRect)) {
         RECT lr = g.tabListRect;
-        InflateRect(&lr, -MulDiv(3, g.dpi, 96), -MulDiv(3, g.dpi, 96));
+        InflateRect(&lr, -MulDiv(4, g.dpi, 96), -MulDiv(4, g.dpi, 96));
         const bool held = g.tabListPress;
-        if (g.tabListHot || held) drawButton3D(dc, lr, held ? BTN_PRESSED : BTN_HOT, g.pal, 0);
-        drawGlyph(dc, lr, GLYPH_DOWN, g.tabListHot ? g.pal.fg : blend(text, face, 70), 0, held);
+        drawGhostButton(dc, lr, held ? BTN_PRESSED : g.tabListHot ? BTN_HOT : BTN_NORMAL, g.pal);
+        drawGlyph(dc, glyphBox(lr), GLYPH_DOWN, g.tabListHot || held ? g.pal.faceText : g.pal.faceDim, 0, false);
     }
     SelectObject(dc, of);
 }
@@ -8241,6 +12376,81 @@ void showTabList() {
     if (cmd) activateTab((int)cmd - 1);
 }
 
+void fvReveal(const std::wstring& file);
+
+// Right-click on a tab, or on the empty part of the tab row (`tab` is -1 then).
+void showTabMenu(int tab, POINT screen) {
+    enum { T_CLOSE = 1, T_CLOSEOTHERS, T_CLOSERIGHT, T_CLOSEALL, T_REOPEN, T_NEW, T_SAVE, T_COPYPATH, T_COPYNAME,
+           T_EXPLORER, T_FOLDERVIEW, T_TERMINAL, T_LEFT, T_RIGHT };
+    const int n = (int)g.tabs.size();
+    const DocState* t = tab >= 0 && tab < n ? g.tabs[(size_t)tab].get() : nullptr;
+    const bool file = t && !t->path.empty();
+    const std::wstring path = t ? t->path : std::wstring();
+    HMENU m = CreatePopupMenu();
+    auto item = [&](UINT id, const wchar_t* text, bool enabled = true) {
+        AppendMenuW(m, MF_STRING | (enabled ? 0 : MF_GRAYED), id, text);
+    };
+    auto sep = [&]() { AppendMenuW(m, MF_SEPARATOR, 0, nullptr); };
+    if (t) {
+        item(T_CLOSE, L"&Close\tCtrl+W");
+        item(T_CLOSEOTHERS, L"Close &Other Tabs", n > 1);
+        item(T_CLOSERIGHT, L"Close Tabs to the &Right", tab < n - 1);
+    }
+    item(T_CLOSEALL, L"Close &All Tabs");
+    item(T_REOPEN, L"Reopen Closed &Tab\tCtrl+Shift+T", !g.closed.empty());
+    item(T_NEW, L"&New Tab\tCtrl+T");
+    if (t) {
+        sep();
+        item(T_SAVE, L"&Save\tCtrl+S", t->doc.modified() || t->path.empty());
+        sep();
+        item(T_COPYPATH, L"Copy Full &Path", file);
+        item(T_COPYNAME, L"Copy File Na&me", file);
+        item(T_EXPLORER, L"Show in File &Explorer", file);
+        item(T_FOLDERVIEW, L"Show in &Folder View", file);
+        item(T_TERMINAL, L"Open Term&inal Here");
+        sep();
+        item(T_LEFT, L"Move &Left\tCtrl+Shift+PgUp", tab > 0);
+        item(T_RIGHT, L"Move Ri&ght\tCtrl+Shift+PgDn", tab < n - 1);
+    }
+    themeOwnerDrawPopup(m);
+    themePopupColors(m, g.pal);
+    const UINT cmd = (UINT)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, screen.x, screen.y, g.frame, nullptr);
+    themeReleasePopup(m);
+    DestroyMenu(m);
+    switch (cmd) {
+    case 0: break;
+    case T_CLOSE: closeTab(tab); break;
+    case T_CLOSERIGHT:
+        for (int i = (int)g.tabs.size() - 1; i > tab; i--)
+            if (!closeTab(i)) break;
+        break;
+    case T_CLOSEALL:
+        for (int i = (int)g.tabs.size() - 1; i >= 0; i--)
+            if (!closeTab(i)) break;
+        break;
+    case T_NEW: onCommand(IDM_NEWTAB); break;
+    case T_REOPEN: onCommand(IDM_REOPENTAB); break;
+    case T_COPYPATH: setClipboard(path, false); break;
+    case T_COPYNAME: setClipboard(fileNameOf(path), false); break;
+    case T_EXPLORER:
+        ShellExecuteW(g.frame, L"open", L"explorer.exe", (L"/select,\"" + path + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+        break;
+    default:
+        // The rest are commands on the file in front: the clicked tab comes to the front first.
+        activateTab(tab);
+        if (cmd == T_CLOSEOTHERS) onCommand(IDM_CLOSEOTHERS);
+        else if (cmd == T_SAVE) onCommand(IDM_SAVE);
+        else if (cmd == T_TERMINAL) onCommand(IDM_TERMINAL_FOCUS);
+        else if (cmd == T_LEFT) onCommand(IDM_MOVETABLEFT);
+        else if (cmd == T_RIGHT) onCommand(IDM_MOVETABRIGHT);
+        else if (cmd == T_FOLDERVIEW) {
+            if (!g_fv.on) toggleFolderView();
+            else fvReveal(g.d->path);
+        }
+        break;
+    }
+}
+
 int tabAt(POINT pt, bool* onClose) {
     for (size_t i = 0; i < g.tabRects.size(); i++)
         if (PtInRect(&g.tabRects[i], pt)) {
@@ -8255,8 +12465,11 @@ void setZoom(int pt) {
     if (pt == g.fontPt) return;
     g.fontPt = pt;
     makeFonts();
-    if (g.term) termSetStyle(g.font, g.uiFont, g.cw, g.ch, MulDiv(5, g.dpi, 96), g.pal);
+    themeBars();  // the UI font was made anew: everything that holds it gets the new one
+    scTheme();
+    if (g.term) termSetStyle(g.font, g.uiFont, g.cw, g.ch, 0, g.pal);
     fvTheme();
+    dockTheme();
     themeSidePane();
     refresh(true);
 }
@@ -8281,6 +12494,8 @@ void cmdFont() {
     g.fontFace = lf.lfFaceName;
     g.fontPt = std::max(6, std::min(72, cf.iPointSize / 10));
     makeFonts();
+    themeBars();
+    scTheme();
     themeSidePane();
     refresh(true);
 }
@@ -8364,7 +12579,7 @@ void showEditorMenu(POINT screen) {
     item(m, IDM_SELECTWORD, L"Select &Word");
     sep(m);
     // Selection: case, find more of it.
-    item(m, IDM_UPPER, L"Make U&ppercase\tCtrl+Shift+U", sel);
+    item(m, IDM_UPPER, L"Make Upperca&se\tCtrl+Shift+U", sel);
     item(m, IDM_LOWER, L"Make &Lowercase\tCtrl+U", sel);
     item(m, IDM_FINDWORD, sel ? L"Find &Next of Selection\tCtrl+F3" : L"Find &Next of Word\tCtrl+F3");
     item(m, IDM_FINDWORD_PREV, sel ? L"Find Pre&vious of Selection\tCtrl+Shift+F3" : L"Find Pre&vious of Word\tCtrl+Shift+F3");
@@ -8373,24 +12588,24 @@ void showEditorMenu(POINT screen) {
     item(line, IDM_LINE_DUP, sel ? L"D&uplicate Selection\tCtrl+D" : L"D&uplicate Line\tCtrl+D");
     item(line, IDM_LINE_DELETE, L"&Delete Line\tCtrl+Shift+L");
     sep(line);
-    item(line, IDM_LINE_UP, L"Move &Up\tAlt+Up");
+    item(line, IDM_LINE_UP, L"Move U&p\tAlt+Up");
     item(line, IDM_LINE_DOWN, L"Move Dow&n\tAlt+Down");
     sep(line);
     item(line, IDM_OUTDENT, L"&Outdent\tShift+Tab");
     item(line, IDM_LINE_ABOVE, L"Insert Line &Above\tCtrl+Enter");
     item(line, IDM_LINE_BELOW, L"Insert Line &Below\tCtrl+Shift+Enter");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)line, sel ? L"&Lines" : L"&Line");
-    item(m, IDM_BRACKET, L"Go to Matching &Bracket\tCtrl+]");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)line, sel ? L"L&ines" : L"L&ine");
+    item(m, IDM_BRACKET, L"Go To Matching &Bracket\tCtrl+]");
     // Version control and views, when they apply to this file.
     const bool vcs = g.d->vcs.kind != VcsKind::None && !g.d->vcs.toolMissing;
     if (vcs || sideKind() != SIDE_NONE) sep(m);
     if (vcs) {
-        item(m, IDM_DIFF, g.diffOn ? L"Hide &Diff\tF8" : L"Show &Diff\tF8");
+        item(m, IDM_DIFF, g.diffOn ? L"Hide Di&ff\tF8" : L"Show Di&ff\tF8");
         item(m, IDM_VCS_HISTORY, L"File &History...\tCtrl+Shift+H", g.d->vcs.tracked);
-        if (g.diffOn) item(m, IDM_REVERTCHANGE, L"Use Depot &Version of This Change\tCtrl+R", !g.d->hunks.empty());
+        if (g.diffOn) item(m, IDM_REVERTCHANGE, L"Use Depot Version of This Chan&ge\tCtrl+R", !g.d->hunks.empty());
     }
-    if (sideKind() == SIDE_MD) item(m, IDM_SIDEVIEW, sideVisible() ? L"Hide Markdown &Preview\tCtrl+Shift+V" : L"Markdown &Preview\tCtrl+Shift+V");
-    else if (sideKind() != SIDE_NONE) item(m, IDM_SIDEVIEW, sideVisible() ? L"Hide Data &View\tCtrl+Shift+V" : L"Data &View\tCtrl+Shift+V");
+    if (sideKind() == SIDE_MD) item(m, IDM_SIDEVIEW, sideVisible() ? L"Hide Mar&kdown Preview\tCtrl+Shift+V" : L"Mar&kdown Preview\tCtrl+Shift+V");
+    else if (sideKind() != SIDE_NONE) item(m, IDM_SIDEVIEW, sideVisible() ? L"Hide Data Vi&ew\tCtrl+Shift+V" : L"Data Vi&ew\tCtrl+Shift+V");
 
     themeOwnerDrawPopup(m);
     themePopupColors(m, g.pal);
@@ -8866,15 +13081,22 @@ void fvFilter() {
         InvalidateRect(g_fvBar.wnd, nullptr, FALSE);
         return;
     }
-    // Best first: name starts with it, then shorter names, then by path.
+    // Best first: name starts with it, contains it, has its letters in order; then shorter names, then by path.
     struct Hit { const FileIndex::Entry* e; int rank; };
     std::vector<Hit> hits;
     const bool sameRoot = _wcsicmp(x->root.c_str(), g_fv.root.c_str()) == 0;
     for (const auto& e : x->files) {
+        // The text as it stands first (at the start of the name, then anywhere
+        // in it), then names that have its letters in order: fuzzy, best first.
         const size_t at = e.lowerName.find(q);
-        if (at == std::wstring::npos) continue;
+        int rank = at == 0 ? 0 : 1;
+        if (at == std::wstring::npos) {
+            const int s = fuzzyScore(e.lowerName, 0, q);
+            if (s < 0) continue;
+            rank = 100000 - s;
+        }
         if (!sameRoot && !isUnder(e.path, g_fv.root)) continue;
-        hits.push_back({&e, at == 0 ? 0 : 1});
+        hits.push_back({&e, rank});
     }
     const size_t total = hits.size(), shown = std::min<size_t>(total, 2000);
     std::partial_sort(hits.begin(), hits.begin() + (std::ptrdiff_t)shown, hits.end(), [](const Hit& a, const Hit& b) {
@@ -8996,6 +13218,7 @@ void toggleFolderView() {
         SetWindowLongPtrW(g_fv.splitter, GWLP_USERDATA, 1);  // the folder view's divider
         setupFvBar();
         fvTheme();
+    dockTheme();
     }
     g_fv.on = !g_fv.on;
     if (g_fv.on) {
@@ -9019,19 +13242,27 @@ std::wstring fileFolder() {
     return k == std::wstring::npos ? std::wstring() : g.d->path.substr(0, k);
 }
 
-// The terminal follows the file in front: it goes to that file's folder.
-// (and so does the folder view).
+// Every tab has a terminal of its own, started in its file's folder (the
+// home folder for Untitled) the first time it is shown. The panel shows the
+// one of the file in front; the folder view follows that file too.
 void termFollowFile() {
-    if (g.term && g.termOn) termCd(fileFolder());
+    if (g.term && g.termOn) {
+        std::wstring folder = fileFolder();
+        if (folder.empty()) {
+            wchar_t home[MAX_PATH];
+            if (GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH)) folder = home;
+        }
+        termSelect((UINT_PTR)g.d, folder);
+    }
     if (g_fv.on && !g_fv.revealing && !g_fv.searching) fvReveal(g.d->path);
 }
 
-// Ctrl+`: shows the terminal (starting PowerShell in the current file's
-// folder the first time), goes to it, or hides it when it already has focus.
+// Ctrl+`: shows the terminal of the file in front (starting PowerShell in
+// its folder the first time), goes to it, or hides it when it already has focus.
 void toggleTerminal() {
     if (!g.term) {
         g.term = termCreate(g.frame, g.inst);
-        termSetStyle(g.font, g.uiFont, g.cw, g.ch, MulDiv(5, g.dpi, 96), g.pal);
+        termSetStyle(g.font, g.uiFont, g.cw, g.ch, 0, g.pal);
     }
     if (g.termOn && GetFocus() != g.term) {
         termFollowFile();
@@ -9041,17 +13272,29 @@ void toggleTerminal() {
     g.termOn = !g.termOn;
     layoutFrame();
     if (g.termOn) {
-        std::wstring folder = fileFolder();
-        if (folder.empty()) {
-            wchar_t home[MAX_PATH];
-            if (GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH)) folder = home;
-        }
-        if (termRunning()) termFollowFile();
-        else termStart(folder);
+        termFollowFile();
         SetFocus(g.term);
     } else {
         SetFocus(g.view);
     }
+    refresh(false);
+}
+
+// F5 (and View > Terminal): shows the terminal of the file in front and goes
+// to it, or hides it when it is showing, wherever the keys are.
+void showHideTerminal() {
+    if (g.termOn && g.term && dockShowing(DP_TERMINAL)) {
+        hideTerminalPanel();
+        return;
+    }
+    if (!g.term) {
+        g.term = termCreate(g.frame, g.inst);
+        termSetStyle(g.font, g.uiFont, g.cw, g.ch, 0, g.pal);
+    }
+    g.termOn = true;
+    dockFront(DP_TERMINAL);  // open, and in front of the panels it shares a group with
+    termFollowFile();
+    SetFocus(g.term);
     refresh(false);
 }
 
@@ -9075,6 +13318,14 @@ void onCommand(int id) {
     default:
         if (multi()) clearExtras();
         g.boxActive = false;
+    }
+    if (id >= IDM_REV0 && id < IDM_REV0 + kRevMenuMax) {
+        cmdGetRevisionAt(id - IDM_REV0);
+        return;
+    }
+    if (id == IDM_REV_FILTER || id == IDM_REV_CLEAR) {
+        cmdRevisionFilter(id == IDM_REV_CLEAR);
+        return;
     }
     if (id >= IDM_RECENT0 && id < IDM_RECENT0 + 12) {
         openRecent((size_t)(id - IDM_RECENT0));
@@ -9235,12 +13486,14 @@ void onCommand(int id) {
         saveSettings();
         break;
     case IDM_VCS_FILES: cmdChangelistFiles(); break;
+    case IDM_VCS_WORKSPACE: cmdWorkspaceFiles(); break;
     case IDM_VCS_HISTORY: cmdHistory(); break;
     case IDM_ABOUT: DialogBoxParamW(g.inst, MAKEINTRESOURCEW(IDD_ABOUT), g.frame, aboutProc, 0); break;
     case IDM_PRINT: cmdPrint(); break;
     case IDM_TERMINAL: toggleTerminal(); break;
+    case IDM_TERMINAL_SHOW: showHideTerminal(); break;
     case IDM_FOLDERVIEW: toggleFolderView(); break;
-    case IDM_TERMINAL_FOCUS:  // F5: open the terminal, or go to it; never hides it
+    case IDM_TERMINAL_FOCUS:  // a tab's "Open Terminal Here": open the terminal, or go to it; never hides it
         if (g.termOn && g.term) {
             termFollowFile();
             SetFocus(g.term);
@@ -9292,11 +13545,11 @@ void updateMenu() {
     CheckMenuItem(g.menu, IDM_HIGHLIGHT, MF_BYCOMMAND | (g.highlight ? MF_CHECKED : MF_UNCHECKED));
     {
         const int k = sideKind();
-        themeSetMenuText(g.menu, IDM_SIDEVIEW, k == SIDE_MD                     ? L"Markdown &Preview\tCtrl+Shift+V"
-                                               : k == SIDE_JSON || k == SIDE_XML ? L"&Data View\tCtrl+Shift+V"
-                                               : k == SIDE_HEX                   ? L"&Hex View\tCtrl+Shift+V"
-                                               : k == SIDE_CSV                   ? L"&Table View\tCtrl+Shift+V"
-                                                                                 : L"Data View / &Preview\tCtrl+Shift+V");
+        themeSetMenuText(g.menu, IDM_SIDEVIEW, k == SIDE_MD                     ? L"Markdown Pre&view\tCtrl+Shift+V"
+                                               : k == SIDE_JSON || k == SIDE_XML ? L"Data &View\tCtrl+Shift+V"
+                                               : k == SIDE_HEX                   ? L"Hex &View\tCtrl+Shift+V"
+                                               : k == SIDE_CSV                   ? L"Table &View\tCtrl+Shift+V"
+                                                                                 : L"Data &View / Preview\tCtrl+Shift+V");
         CheckMenuItem(g.menu, IDM_HEXVIEW, MF_BYCOMMAND | (g.d->forceHex || g.d->binary ? MF_CHECKED : MF_UNCHECKED));
         en(IDM_HEXVIEW, !g.d->binary);
         en(IDM_SIDEVIEW, k != SIDE_NONE);
@@ -9306,16 +13559,17 @@ void updateMenu() {
     CheckMenuItem(g.menu, IDM_DIFF, MF_BYCOMMAND | (g.diffOn ? MF_CHECKED : MF_UNCHECKED));
     const bool p4 = g.d->vcs.kind == VcsKind::Perforce;
     const bool vcs = g.d->vcs.kind != VcsKind::None && !g.d->vcs.toolMissing;
-    themeSetMenuText(g.menu, IDM_VCS_COMMIT, p4 || !vcs ? L"&Submit Current Changelist..." : L"&Commit All Changes...");
-    en(IDM_VCS_COMMIT, vcs && (!p4 || g.d->vcs.opened));
+    themeSetMenuText(g.menu, IDM_VCS_FILES, p4 || !vcs ? L"Change&lists...\tCtrl+Shift+O" : L"&Pending Changes...\tCtrl+Shift+O");
     en(IDM_VCS_REVERTFILE, vcs && g.d->vcs.tracked);
     en(IDM_VCS_REFRESH, !g.d->path.empty());
     en(IDM_VCS_FILES, vcs);
+    themeSetMenuText(g.menu, IDM_VCS_WORKSPACE, p4 || !vcs ? L"&Workspace Files...\tCtrl+Shift+W" : L"Repositor&y Files...\tCtrl+Shift+W");
+    en(IDM_VCS_WORKSPACE, vcs);
     en(IDM_VCS_HISTORY, vcs && g.d->vcs.tracked);
     for (int k = 0; k < 3; k++)
         CheckMenuItem(g.menu, IDM_THEME_SYSTEM + k, MF_BYCOMMAND | (g.themeMode == k ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(g.menu, IDM_SHOWWS, MF_BYCOMMAND | (g.showWs ? MF_CHECKED : MF_UNCHECKED));
-    CheckMenuItem(g.menu, IDM_TERMINAL, MF_BYCOMMAND | (g.termOn ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(g.menu, IDM_TERMINAL_SHOW, MF_BYCOMMAND | (g.termOn ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(g.menu, IDM_FOLDERVIEW, MF_BYCOMMAND | (g_fv.on ? MF_CHECKED : MF_UNCHECKED));
     checkEncodingItems(g.menu);
 }
@@ -9666,7 +13920,7 @@ LRESULT CALLBACK viewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 // client, and WM_NCHITTEST tells Windows which parts of it act as caption,
 // buttons or resize edge.
 
-int titleH() { return MulDiv(32, g.dpi, 96); }
+int titleH() { return std::max(MulDiv(32, g.dpi, 96), stripH()); }  // follows the UI font
 
 int frameBorder(HWND hwnd) {
     const UINT dpi = GetDpiForWindow(hwnd);
@@ -9694,7 +13948,7 @@ std::wstring menuName(int i) {
 void layoutTitle() {
     RECT rc;
     GetClientRect(g.frame, &rc);
-    const int H = titleH(), bw = MulDiv(46, g.dpi, 96), pad = MulDiv(9, g.dpi, 96);
+    const int H = titleH(), bw = MulDiv(46, g.dpi, 96), pad = MulDiv(8, g.dpi, 96);
     g_tb.closeB = {rc.right - bw, 0, rc.right, H};
     g_tb.maxB = {rc.right - 2 * bw, 0, rc.right - bw, H};
     g_tb.minB = {rc.right - 3 * bw, 0, rc.right - 2 * bw, H};
@@ -9739,7 +13993,7 @@ void paintTitle(HDC dc) {
     GetClientRect(g.frame, &rc);
     const int H = titleH();
     const COLORREF face = g.pal.face;
-    const COLORREF text = g_tb.active ? g.pal.faceText : blend(g.pal.faceText, face, 55);
+    const COLORREF text = g_tb.active ? g.pal.faceText : g.pal.faceDim;
     fillRect(dc, 0, 0, rc.right, H, face);
 
     // The app's icon.
@@ -9777,7 +14031,7 @@ void paintTitle(HDC dc) {
             int x = (int)(rc.right - sz.cx) / 2;
             x = std::clamp(x, l, std::max(l, r - (int)sz.cx));
             RECT tr = {x, 0, r, H};
-            SetTextColor(dc, blend(text, face, 75));
+            SetTextColor(dc, g_tb.active ? g.pal.faceDim : g.pal.faceFaint);
             DrawTextW(dc, g.title.c_str(), (int)g.title.size(), &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         }
     }
@@ -9791,7 +14045,7 @@ void paintTitle(HDC dc) {
             bg = down ? RGB(241, 112, 122) : RGB(232, 17, 35);
             fg = RGB(255, 255, 255);
         } else if (hot) {
-            bg = down ? blend(g.pal.hot, g.pal.faceText, 80) : g.pal.hot;
+            bg = down ? g.pal.pressed : g.pal.hot;
         }
         fillRect(dc, r.left, r.top, r.right, r.bottom, bg);
         HPEN pen = CreatePen(PS_SOLID, g1, fg);
@@ -10064,27 +14318,40 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g.sideSplitter = CreateWindowExW(0, kSplitClass, L"", WS_CHILD, 0, 0, 0, 0, hwnd, nullptr, g.inst, nullptr);
         g.sidePreview = CreateWindowExW(0, kPreviewClass, L"", WS_CHILD | WS_VSCROLL, 0, 0, 0, 0, hwnd, nullptr, g.inst, nullptr);
         SetTimer(hwnd, kTimerDisk, 2000, nullptr);
+        dockInit();
         return 0;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: paintStatus(hwnd); return 0;
     case WM_SIZE:
         if (g.view) layoutFrame();
         return 0;
-    case WM_SETFOCUS:
-        if (g.view) SetFocus(g.view);
+    case WM_ACTIVATE:  // where the keys were (a docked panel, the terminal, a search box): they go back there
+        if (LOWORD(wp) == WA_INACTIVE) {
+            HWND f = GetFocus();
+            if (f && IsChild(hwnd, f)) SetPropW(hwnd, kScFocusProp, (HANDLE)f);
+        }
+        break;
+    case WM_SETFOCUS: {
+        HWND f = (HWND)GetPropW(hwnd, kScFocusProp);
+        if (f && IsWindow(f) && IsChild(hwnd, f) && IsWindowVisible(f)) SetFocus(f);
+        else if (g.view) SetFocus(g.view);
         return 0;
+    }
     case WM_DPICHANGED: {
         g.dpi = HIWORD(wp);
         makeFonts();
         const RECT* r = (const RECT*)lp;
         SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
+        themeBars();
+        scTheme();
         layoutFrame();
         refresh(true);
         return 0;
     }
     case WM_INITMENUPOPUP:
         if ((HMENU)wp == g.recentMenu) rebuildRecentMenu();
+        if ((HMENU)wp == g.revMenu) rebuildRevisionMenu();
         updateMenu();
         return 0;
     case WM_SETCURSOR:
@@ -10092,6 +14359,11 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             POINT pt;
             GetCursorPos(&pt);
             ScreenToClient(hwnd, &pt);
+            const int ds = D.dragSplit >= 0 ? D.dragSplit : dockSplitAt(pt);
+            if (ds >= 0 && ds < (int)D.splits.size()) {
+                SetCursor(LoadCursorW(nullptr, D.splits[(size_t)ds].vertical ? IDC_SIZEWE : IDC_SIZENS));
+                return TRUE;
+            }
             if (PtInRect(&g.sideSplitRect, pt) || g.dragSplit == 2) {
                 SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
                 return TRUE;
@@ -10104,8 +14376,23 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (i >= 0) closeTab(i);
         return 0;
     }
+    case WM_RBUTTONUP: {
+        // The tab row: a menu for the tab under the mouse, or for the row itself.
+        POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (pt.y >= titleH() && pt.y < titleH() + tabBarH()) {
+            POINT sp = pt;
+            ClientToScreen(hwnd, &sp);
+            showTabMenu(tabAt(pt, nullptr), sp);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
     case WM_MOUSEMOVE: {
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (D.dragSplit >= 0) {  // moving a dock divider
+            dockSplitDrag(pt);
+            return 0;
+        }
         if (g.dragSplit == 2) {  // moving the side divider
             RECT rc;
             GetClientRect(hwnd, &rc);
@@ -10165,6 +14452,11 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK: {
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (const int ds = dockSplitAt(pt); ds >= 0 && msg == WM_LBUTTONDOWN) {
+            D.dragSplit = ds;
+            SetCapture(hwnd);
+            return 0;
+        }
         if (pt.y < titleH()) {
             const int j = menuAt(pt);
             if (j >= 0 && msg == WM_LBUTTONDOWN) openMenu(j, false);
@@ -10214,6 +14506,13 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_LBUTTONUP: {
         if (GetCapture() != hwnd) return 0;
+        if (D.dragSplit >= 0) {
+            D.dragSplit = -1;
+            ReleaseCapture();
+            saveDock();
+            SetFocus(g.view);
+            return 0;
+        }
         if (g.dragSplit == 2) {
             g.dragSplit = 0;
             ReleaseCapture();
@@ -10237,6 +14536,7 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_CAPTURECHANGED:
+        D.dragSplit = -1;
         if (g.dragSplit == 2) g.dragSplit = 0;
         if (g.tabClosePress >= 0 || g.navPress) {
             g.tabClosePress = -1;
@@ -10271,7 +14571,10 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
         return 0;
-    case WM_APP_VCS: onVcsResult((unsigned)wp, (VcsInfo*)lp); return 0;
+    case WM_APP_VCS:
+        onVcsResult((unsigned)wp, (VcsInfo*)lp);
+        clRefreshSoon();  // a file's state changed: the Changelists panel may be behind
+        return 0;
     case WM_APP_BLAME: onBlame((unsigned)wp, (Blame*)lp); return 0;
     case WM_COPYDATA:
         onOpenFromOtherCopy((const COPYDATASTRUCT*)lp);
@@ -10303,7 +14606,10 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ACTIVATEAPP:
         if (wp) PostMessageW(hwnd, WM_APP_DISKCHECK, 0, 0);
         return 0;
-    case WM_APP_P4EDITED: onP4Edited((unsigned)wp, (RunResult*)lp); return 0;
+    case WM_APP_P4EDITED:
+        onP4Edited((unsigned)wp, (RunResult*)lp);
+        clRefreshSoon();
+        return 0;
     case WM_UPDATE_STATUS:
         g.updatePct = (int)(INT_PTR)wp;
         updateStatus();
@@ -10311,7 +14617,7 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_UPDATE_DONE: {
         wchar_t* m = (wchar_t*)lp;
         if (m) {
-            MessageBoxW(hwnd, m, kAppName, MB_OK | (wp == UPDATE_FAILED ? MB_ICONWARNING : MB_ICONINFORMATION));
+            msgBox(hwnd, m, kAppName, MB_OK | (wp == UPDATE_FAILED ? MB_ICONWARNING : MB_ICONINFORMATION));
             Updater_FreeString(m);
         }
         Updater_Reset();
@@ -10363,15 +14669,28 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // Nothing to ask: unsaved work is kept in the session (see saveSession).
         saveSession();
         saveSettings();
+        scCloseAll();  // the source-control windows go with the editor
         DestroyWindow(hwnd);
         return 0;
     case WM_SETTINGCHANGE:
         // Windows light/dark switch, when following the system setting.
         if (g.themeMode == 0 && lp && lstrcmpiW((LPCWSTR)lp, L"ImmersiveColorSet") == 0) applyTheme();
         return DefWindowProcW(hwnd, msg, wp, lp);
+    case WM_ENABLE:  // a dialog of ours opened or closed: the floating panels wait with us
+        enableOurWindows(hwnd, wp != 0);
+        break;
     case WM_DESTROY:
+        scCloseAll();
         termShutdown();
         for (auto& t : g.tabs) t->index.reset();
+        // The floating panels are windows of their own: they go with the editor.
+        for (auto& gr : D.groups)
+            if (gr->floatWnd) {
+                HWND fw = gr->floatWnd;
+                gr->floatWnd = nullptr;
+                DestroyWindow(fw);
+            }
+        RemovePropW(hwnd, kScFocusProp);
         PostQuitMessage(0);
         return 0;
     }
@@ -10431,7 +14750,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g.inst = inst;
     if (handToRunningCopy()) return 0;
     loadSettings();
-    INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_LINK_CLASS | ICC_TREEVIEW_CLASSES};
+    INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_LINK_CLASS | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES};
     InitCommonControlsEx(&icc);
     themeInit();
     gdiplusStart();
@@ -10448,6 +14767,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     fc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     fc.lpszClassName = kFrameClass;
     RegisterClassExW(&fc);
+
+    // Changelists, Workspace Files, File History: windows of their own.
+    WNDCLASSEXW scc = fc;
+    scc.lpfnWndProc = clProc;
+    scc.lpszClassName = kClClass;
+    RegisterClassExW(&scc);
+    scc.lpfnWndProc = wsProc;
+    scc.lpszClassName = kWsClass;
+    RegisterClassExW(&scc);
+    scc.lpfnWndProc = hiProc;
+    scc.lpszClassName = kHiClass;
+    RegisterClassExW(&scc);
 
     WNDCLASSEXW vc = {};
     vc.cbSize = sizeof(vc);
@@ -10492,6 +14823,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     RegisterClassExW(&dcl);
 
     OleInitialize(nullptr);  // the shell's context menus need COM on this thread
+    dockRegister(inst);
     g.menu = buildMenu();
     themeOwnerDrawMenu(g.menu);
     markEncodingRadios(g.menu);
@@ -10531,15 +14863,41 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     SetFocus(g.view);
 
     MSG msg;
+    HWND lastFocus = nullptr;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (HWND f = GetFocus(); f != lastFocus) {  // the focused panel's caption shows it
+            lastFocus = f;
+            for (auto& gr : D.groups) InvalidateRect(gr->wnd, nullptr, FALSE);
+        }
+        // In the source-control panels most keys belong to their lists and text
+        // boxes (Enter, Del, Ctrl+C, Ctrl+A, Ctrl+F ...). Of the editor's
+        // shortcuts only those that cannot mean anything there get through:
+        // the function keys, Ctrl+Shift+letter, Ctrl+Tab, Ctrl+` and Alt.
+        if (scOwns(msg.hwnd)) {
+            bool ours = msg.message == WM_SYSKEYDOWN;
+            if (msg.message == WM_KEYDOWN) {
+                const bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
+                ours = (msg.wParam >= VK_F1 && msg.wParam <= VK_F12) || (ctrl && shift && msg.wParam >= 'A' && msg.wParam <= 'Z') ||
+                       (ctrl && (msg.wParam == VK_TAB || msg.wParam == VK_OEM_3));
+            }
+            if (!(ours && TranslateAcceleratorW(g.frame, g.accel, &msg))) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            continue;
+        }
         // Text boxes (find bar, data search, a tree value being edited) get
         // their own keys: Ctrl+V, Ctrl+Z, Ctrl+A ... must not reach the editor.
         // Only find-related shortcuts still work from them.
         if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN || msg.message == WM_CHAR) {
             wchar_t cls[8] = L"";
             HWND f = GetFocus();
-            // The terminal takes every key (Ctrl+C, Ctrl+V, Tab ... belong to the shell).
+            // The terminal takes every key (Ctrl+C, Ctrl+V, Tab ... belong to the shell),
+            // except F5, which hides it again.
             if (f && f == g.term) {
+                if (msg.message == WM_KEYDOWN && msg.wParam == VK_F5 && GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_SHIFT) >= 0 &&
+                    GetKeyState(VK_MENU) >= 0 && TranslateAcceleratorW(g.frame, g.accel, &msg))
+                    continue;
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
                 continue;
