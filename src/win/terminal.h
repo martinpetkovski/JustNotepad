@@ -14,7 +14,7 @@
 // Posted to the parent window: wParam is one of these, lParam the new height
 // for TERM_RESIZE.
 const UINT WM_APP_TERM = WM_APP + 40;
-enum { TERM_CLOSE = 1, TERM_RESIZE = 2, TERM_TOGGLE = 3 };
+enum { TERM_CLOSE = 1, TERM_RESIZE = 2, TERM_TOGGLE = 3, TERM_BUSY = 4 };  // TERM_BUSY: lParam is the key
 
 // Registers the window class and creates the (hidden) panel.
 HWND termCreate(HWND parent, HINSTANCE inst);
@@ -29,5 +29,9 @@ void termSelect(UINT_PTR key, const std::wstring& folder);
 void termClose(UINT_PTR key);
 // Whether the terminal on show has a shell running.
 bool termRunning();
+// Whether a command is running in the terminal of `key`: from the Enter that
+// started it until its shell shows the prompt again. TERM_BUSY is posted
+// whenever this changes.
+bool termBusy(UINT_PTR key);
 // Stops every shell (when the app closes).
 void termShutdown();

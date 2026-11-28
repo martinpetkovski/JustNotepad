@@ -150,6 +150,10 @@ struct Term {
     std::vector<Suggestion> sug;   // file names for the word being typed
     int sugSel = 0;
     bool sugOff = false;           // dismissed with Esc, until the word changes
+
+    // A command is running: Enter was pressed at the prompt, and the prompt
+    // (which reports itself with OSC 9;9, see kShellInit) has not come back.
+    bool busy = false;
 };
 
 Panel W;
@@ -216,6 +220,12 @@ std::string utf8(const std::wstring& w) {
 const int kSugRows = 8;  // names shown at once
 
 void invalidate();
+
+void setBusy(Term* t, bool on) {
+    if (t->busy == on) return;
+    t->busy = on;
+    PostMessageW(W.parent, WM_APP_TERM, TERM_BUSY, (LPARAM)t->key);
+}
 
 void sugClear() {
     S->sug.clear();
@@ -744,6 +754,7 @@ void oscDone() {
             std::wstring w((size_t)n, L'\0');
             if (n) MultiByteToWideChar(CP_UTF8, 0, f.data(), (int)f.size(), &w[0], n);
             if (!w.empty()) S->cwd = w;
+            setBusy(S, false);  // the prompt is back: the command is done
         }
     }
     S->osc.clear();
@@ -1454,6 +1465,7 @@ void onChar(wchar_t ch, bool alt) {
         typedLost();
     } else if (ch == L'\r') {
         typedEntered();
+        setBusy(S, true);
     } else if (ch == 0x03 || ch == 0x1b) {  // Ctrl+C and Esc clear the line
         typedReset();
     } else if (ch == L'\b') {
@@ -1542,6 +1554,7 @@ LRESULT CALLBACK termProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Term* shown = S;
         S = t;
         stopShell();
+        setBusy(S, false);
         S->title.clear();
         S->typed.clear();
         S->sug.clear();
@@ -1803,6 +1816,12 @@ void termClose(UINT_PTR key) {
 }
 
 bool termRunning() { return S && S->running; }
+
+bool termBusy(UINT_PTR key) {
+    for (auto& p : g_terms)
+        if (p->key == key) return p->running && p->busy;
+    return false;
+}
 
 void termShutdown() {
     if (!S) return;

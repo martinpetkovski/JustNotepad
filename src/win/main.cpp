@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <optional>
 #include <condition_variable>
 #include <mutex>
 #include <functional>
@@ -60,6 +61,7 @@ using namespace jnp;
 
 // Defined below, outside this file's private namespace (next to wWinMain).
 void onOpenFromOtherCopy(const COPYDATASTRUCT* cd);
+void dispatchAppMessage(MSG& msg);
 
 namespace {
 
@@ -333,6 +335,22 @@ struct App {
 };
 
 App g;
+
+// Waiting for something slow (see awaitWork).
+DWORD g_uiThread = 0;
+
+struct Busy {
+    int depth = 0;
+    std::wstring label;
+    ULONGLONG since = 0;
+    int frame = 0;
+    bool closeWanted = false;  // the window was closed during a wait: close after it
+} g_busy;
+
+const UINT_PTR kTimerBusy = 10;
+
+bool busy() { return g_busy.depth > 0; }
+void paintBusy(HDC dc, RECT r);
 
 struct FolderView {
     HWND tree = nullptr, splitter = nullptr;
@@ -1750,6 +1768,9 @@ void paintStatus(HWND hwnd) {
     RECT t = {rc.left + pad, rc.top + 1, rc.right - pad, rc.bottom};
     DrawTextW(dc, g.statusRight.c_str(), (int)g.statusRight.size(), &t,
               DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    if (busy() && GetTickCount64() - g_busy.since >= 150) {  // after a moment: the throbber instead of the position
+        paintBusy(dc, t);
+    } else
     DrawTextW(dc, g.statusLeft.c_str(), (int)g.statusLeft.size(), &t,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     paintTitle(dc);
@@ -2934,11 +2955,120 @@ bool cmdSave();
 
 std::wstring quoted(const std::wstring& s) { return L"\"" + s + L"\""; }
 
+// ====================================================================== waiting without freezing
+//
+// Anything slow (git / p4, the server, searching the disk) runs on a worker
+// thread while this one keeps handling messages: the window repaints, scrolls,
+// takes typing and stays movable, and a throbber in the status bar says what
+// it is waiting for. While a wait is on, commands that would change which file
+// is open (or start another git / p4 command) are held off with a beep, so
+// the code that resumes after the wait finds things as it left them.
+
+
+void invalidateStatus() {
+    if (!g.frame) return;
+    RECT rc;
+    GetClientRect(g.frame, &rc);
+    rc.top = rc.bottom - g.statusH;
+    InvalidateRect(g.frame, &rc, FALSE);
+}
+
+// A refused action while waiting: a beep, and the status bar says why.
+bool refuseWhileBusy() {
+    if (!busy()) return false;
+    MessageBeep(MB_OK);
+    return true;
+}
+
+std::wstring waitLabel(const std::wstring& cmd) {
+    const std::wstring p4 = p4Cmd(), git = gitCmd();
+    if (!p4.empty() && cmd.compare(0, p4.size(), p4) == 0) return L"Waiting for Perforce";
+    if (!git.empty() && cmd.compare(0, git.size(), git) == 0) return L"Waiting for Git";
+    return L"Working";
+}
+
+template <class F>
+auto awaitWork(const std::wstring& label, F&& work) -> decltype(work()) {
+    using R = decltype(work());
+    if (GetCurrentThreadId() != g_uiThread || !g.frame) return work();  // already off the UI thread
+    std::optional<R> out;
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::thread worker([&]() {
+        out.emplace(work());
+        SetEvent(done);
+    });
+    if (g_busy.depth++ == 0) {
+        g_busy.since = GetTickCount64();
+        g_busy.frame = 0;
+        SetTimer(g.frame, kTimerBusy, 90, nullptr);
+    }
+    const std::wstring prevLabel = g_busy.label;
+    g_busy.label = label;
+    // A dialog that started it is disabled meanwhile, so its buttons cannot run twice.
+    HWND act = GetActiveWindow();
+    wchar_t cls[16] = L"";
+    const bool lockDialog = act && act != g.frame && GetClassNameW(act, cls, 16) && lstrcmpW(cls, L"#32770") == 0;
+    if (lockDialog) EnableWindow(act, FALSE);
+    bool quit = false;
+    int quitCode = 0;
+    for (;;) {
+        const DWORD w = quit ? WaitForSingleObject(done, INFINITE)
+                             : MsgWaitForMultipleObjectsEx(1, &done, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (w == WAIT_OBJECT_0) break;
+        MSG m;
+        while (!quit && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_QUIT) {
+                quit = true;
+                quitCode = (int)m.wParam;
+                break;
+            }
+            dispatchAppMessage(m);
+        }
+    }
+    worker.join();
+    CloseHandle(done);
+    if (lockDialog && IsWindow(act)) {
+        EnableWindow(act, TRUE);
+        SetActiveWindow(act);
+    }
+    g_busy.label = prevLabel;
+    if (--g_busy.depth == 0) {
+        KillTimer(g.frame, kTimerBusy);
+        invalidateStatus();
+        if (g_busy.closeWanted) {
+            g_busy.closeWanted = false;
+            PostMessageW(g.frame, WM_CLOSE, 0, 0);
+        }
+    }
+    if (quit) PostQuitMessage(quitCode);
+    return std::move(*out);
+}
+
+// runProcess, without freezing the window.
+RunResult runAwait(const std::wstring& cmd, const std::wstring& cwd, unsigned long timeoutMs, bool merge, size_t maxOut,
+                   const std::string& input = std::string()) {
+    return awaitWork(waitLabel(cmd), [&]() { return runProcess(cmd, cwd, timeoutMs, merge, maxOut, input); });
+}
+
+// The throbber: eight squares around a circle, one bright, going round.
+void paintBusy(HDC dc, RECT r) {
+    const int sz = std::max(2, MulDiv(3, g.dpi, 96)), rad = MulDiv(5, g.dpi, 96);
+    const int cx = r.left + rad + sz, cy = (r.top + r.bottom) / 2;
+    for (int i = 0; i < 8; i++) {
+        const double a = i * 3.14159265 / 4;
+        const int x = cx + (int)std::lround(std::cos(a) * rad) - sz / 2, y = cy + (int)std::lround(std::sin(a) * rad) - sz / 2;
+        const int age = (g_busy.frame - i + 8 * 1000) % 8;  // 0: the bright one
+        fillRect(dc, x, y, x + sz, y + sz, blend(g.pal.accent, g.pal.face, std::max(15, 100 - age * 14)));
+    }
+    RECT t = {cx + rad + sz + MulDiv(8, g.dpi, 96), r.top, r.right, r.bottom};
+    std::wstring label = g_busy.label + L"\x2026";
+    SetTextColor(dc, g.pal.faceText);
+    DrawTextW(dc, label.c_str(), (int)label.size(), &t, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+}
+
 // Runs a git / p4 command in the file's folder and reports failures.
 bool runVcs(const std::wstring& cmd) {
-    HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-    RunResult r = runProcess(cmd, dirOf(g.d->path), 30000, true, 1u << 20);
-    SetCursor(old);
+    RunResult r = runAwait(cmd, dirOf(g.d->path), 30000, true, 1u << 20);
     if (!r.started) {
         std::wstring msg = L"Could not run:\n\n" + cmd + L"\n\nMake sure the tool is installed and on PATH.";
         msgBox(g.frame, msg.c_str(), kAppName, MB_OK | MB_ICONERROR);
@@ -3038,7 +3168,7 @@ INT_PTR CALLBACK commitProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
 
 // Runs a command quietly and returns its output, or "" on failure.
 std::string vcsOutput(const std::wstring& cmd) {
-    RunResult r = runProcess(cmd, dirOf(g.d->path), 20000, false, 1u << 20);
+    RunResult r = runAwait(cmd, dirOf(g.d->path), 20000, false, 1u << 20);
     return r.started && !r.timedOut && r.exitCode == 0 ? r.out : std::string();
 }
 
@@ -3209,9 +3339,7 @@ bool vcsSubmit(HWND owner, const std::wstring& p4Change) {
         for (size_t i = 0; i < paths.size(); i++)
             if (d.checked[i]) cmd += L" " + quoted(paths[i]);
         std::wstring top = gitTop();
-        HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-        RunResult r = runProcess(cmd, top.empty() ? dirOf(g.d->path) : top, 30000, true, 1u << 20);
-        SetCursor(old);
+        RunResult r = runAwait(cmd, top.empty() ? dirOf(g.d->path) : top, 30000, true, 1u << 20);
         DeleteFileW(file);
         if (!r.started || r.timedOut || r.exitCode != 0) {
             msgBox(owner, (L"Commit failed.\n\n" + widenUtf8(r.out)).c_str(), kAppName, MB_OK | MB_ICONERROR);
@@ -3250,7 +3378,7 @@ bool vcsSubmit(HWND owner, const std::wstring& p4Change) {
 
     std::vector<std::string> keep, leave;
     for (size_t i = 0; i < lines.size(); i++) (d.checked[i] ? keep : leave).push_back(lines[i]);
-    HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    HCURSOR old = GetCursor();
     // Files left out of a numbered changelist go back to the default one, so
     // they stay checked out but are not submitted.
     if (numbered && !leave.empty()) {
@@ -3265,7 +3393,7 @@ bool vcsSubmit(HWND owner, const std::wstring& p4Change) {
     // Write the description (and, for the default changelist, the chosen
     // files) through `p4 change -i`; quotes and newlines survive that way.
     std::string newSpec = specWithDescription(numbered ? spec : specWithFiles(spec, keep), d.message);
-    RunResult r = runProcess(p4Cmd() + L" change -i", dirOf(g.d->path), 30000, true, 1u << 20, newSpec);
+    RunResult r = runAwait(p4Cmd() + L" change -i", dirOf(g.d->path), 30000, true, 1u << 20, newSpec);
     SetCursor(old);
     if (!r.started || r.timedOut || r.exitCode != 0) {
         msgBox(owner, (L"Could not save the changelist.\n\n" + widenUtf8(r.out)).c_str(), kAppName,
@@ -3353,7 +3481,7 @@ bool getRevision(HWND owner, const Revision& r) {
         msg += L"\n\nYour changes to it are lost.";
     if (msgBox(owner, msg.c_str(), L"Get Revision", MB_OKCANCEL | (localChanges ? MB_ICONWARNING : MB_ICONQUESTION)) != IDOK)
         return false;
-    HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    HCURSOR old = GetCursor();
     bool ok = true;
     if (p4) {
         if (g.d->vcs.opened) ok = runVcs(p4Cmd() + L" revert " + quoted(g.d->path));
@@ -3361,7 +3489,8 @@ bool getRevision(HWND owner, const Revision& r) {
     } else {
         std::vector<u8> bytes;
         std::wstring err;
-        ok = fetchRevision(g.d->path, VcsKind::Git, r.spec, 1u << 30, bytes, err);
+        const std::wstring path = g.d->path;
+        ok = awaitWork(L"Waiting for Git", [&]() { return fetchRevision(path, VcsKind::Git, r.spec, 1u << 30, bytes, err); });
         if (ok) {
             HANDLE h = CreateFileW((g.d->path + L".jn-tmp").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             DWORD put = 0;
@@ -3515,9 +3644,7 @@ std::vector<ZRec> ztagRecords(const std::string& out) {
 // Runs a git / p4 command for the window, showing what went wrong.
 bool clRun(HWND owner, const std::wstring& cmd, const std::wstring& cwd, const std::string& input = std::string(),
            std::string* out = nullptr) {
-    HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-    RunResult r = runProcess(cmd, cwd.empty() ? g_cl.cwd : cwd, 60000, true, 1u << 20, input);
-    SetCursor(old);
+    RunResult r = runAwait(cmd, cwd.empty() ? g_cl.cwd : cwd, 60000, true, 1u << 20, input);
     if (!r.started || r.timedOut || r.exitCode != 0) {
         std::wstring msg = cmd + L"\n\n";
         if (!r.started) msg += L"The program could not be started. Make sure it is installed and on PATH.";
@@ -3565,7 +3692,7 @@ std::wstring clNewChangelist(HWND owner, const std::wstring& desc) {
 
 // A git / p4 query for the Changelists panel: its output, or "" on failure.
 std::string clOut(const std::wstring& cmd) {
-    const RunResult r = runProcess(cmd, g_cl.git ? g_cl.top : g_cl.cwd, 30000, false, 8u << 20);
+    const RunResult r = runAwait(cmd, g_cl.git ? g_cl.top : g_cl.cwd, 30000, false, 8u << 20);
     return r.started && !r.timedOut && r.exitCode == 0 ? r.out : std::string();
 }
 
@@ -3660,9 +3787,9 @@ ClData clRead(bool git, const std::wstring& top, const std::wstring& cwd) {
 // Reads the lists afresh, waiting for them.
 void clLoad() {
     ClState& c = g_cl;
-    HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-    ClData d = clRead(c.git, c.top, c.cwd);
-    SetCursor(old);
+    const bool git = c.git;
+    const std::wstring top = c.top, cwd = c.cwd;
+    ClData d = awaitWork(git ? L"Waiting for Git" : L"Waiting for Perforce", [&]() { return clRead(git, top, cwd); });
     c.where = d.where;
     c.lists = std::move(d.lists);
 }
@@ -4107,13 +4234,14 @@ void rebuildRevisionMenu() {
         AppendMenuW(m, MF_STRING | MF_GRAYED, IDM_REV0 + kRevMenuMax, L"This file has no history");
     } else {
         if (g_rev.path != g.d->path || GetTickCount64() - g_rev.at > 30000) {  // read again after half a minute
-            HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
             std::wstring err;
-            g_rev.all.clear();
-            fileHistory(g.d->path, g.d->vcs.kind, g_rev.all, err, 300);
-            g_rev.path = g.d->path;
+            const std::wstring path = g.d->path;
+            const VcsKind kind = g.d->vcs.kind;
+            std::vector<Revision> all;
+            awaitWork(L"Reading the file's history", [&]() { return fileHistory(path, kind, all, err, 300); });
+            g_rev.all = std::move(all);
+            g_rev.path = path;
             g_rev.at = GetTickCount64();
-            SetCursor(old);
         }
         const bool p4 = g.d->vcs.kind == VcsKind::Perforce;
         const std::wstring needle = lowerText(g_rev.filter);
@@ -4291,15 +4419,15 @@ void testConnection(HWND dlg) {
     setVcsConnection(c);
     std::wstring dir = g.d->path.empty() ? L"" : dirOf(g.d->path);
     std::wstring report;
-    HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    HCURSOR old = GetCursor();
     if (c.only != VcsKind::Perforce) {
-        RunResult r = runProcess(gitCmd() + L" --version", dir, 5000, true, 1u << 16);
+        RunResult r = runAwait(gitCmd() + L" --version", dir, 5000, true, 1u << 16);
         std::wstring exe = c.gitExe.empty() ? findGit() : c.gitExe;
         report += L"Git: " + (exe.empty() ? std::wstring(L"git.exe not found") : exe) + L"\n" +
                   (r.started && r.exitCode == 0 ? widenUtf8(r.out) : std::wstring(L"not available\n"));
     }
     if (c.only != VcsKind::Git) {
-        RunResult r = runProcess(p4Cmd() + L" info", dir, 10000, true, 1u << 16);
+        RunResult r = runAwait(p4Cmd() + L" info", dir, 10000, true, 1u << 16);
         std::wstring exe = c.p4Exe.empty() ? findP4() : c.p4Exe;
         report += L"\nPerforce: " + (exe.empty() ? std::wstring(L"p4.exe not found") : exe) + L"\n";
         if (!r.started) report += L"p4.exe not available";
@@ -5421,7 +5549,7 @@ std::vector<std::wstring> clLocalPaths(const std::vector<std::pair<int, int>>& p
     std::vector<ClFile*> files;
     for (const auto& f : picked) files.push_back(&c.lists[(size_t)f.first].files[(size_t)f.second]);
     if (!c.git) {
-        HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+        HCURSOR old = GetCursor();
         for (size_t i = 0; i < files.size(); i += 40) {
             std::wstring cmd = p4Cmd() + L" -ztag where";
             size_t n = 0;
@@ -6595,9 +6723,9 @@ void hiFill(HWND w) {
 bool hiLoad(HWND owner) {
     std::vector<Revision> revs;
     std::wstring err;
-    HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-    const bool ok = fileHistory(g_hi.path, g_hi.kind, revs, err);
-    SetCursor(old);
+    const std::wstring path = g_hi.path;
+    const VcsKind kind = g_hi.kind;
+    const bool ok = awaitWork(L"Reading the file's history", [&]() { return fileHistory(path, kind, revs, err); });
     if (!ok) {
         msgBox(owner, (L"No history for " + fileNameOf(g_hi.path) + L".\n\n" + err).c_str(), kAppName, MB_OK | MB_ICONINFORMATION);
         return false;
@@ -8206,7 +8334,7 @@ void noteDiskState() {
 // checked; the others are when they come to the front.
 void checkDisk(bool mayAsk) {
     static bool busy = false;
-    if (busy || !g.d || g.d->path.empty() || !g.d->diskKnown) return;
+    if (busy || ::busy() || !g.d || g.d->path.empty() || !g.d->diskKnown) return;
     FILETIME t;
     u64 size;
     if (!statPath(g.d->path, t, size)) return;  // gone or locked for now
@@ -12135,6 +12263,7 @@ std::wstring tabTitle(const DocState* d) {
 // Shows tab `i`: the view state lives in each tab, so this is just a pointer swap.
 void activateTab(int i) {
     if (i < 0 || i >= (int)g.tabs.size()) return;
+    if (g.tabs[(size_t)i].get() != g.d && refuseWhileBusy()) return;  // the wait belongs to this tab
     if (g.tabs[(size_t)i].get() == g.d) return;
     if (g.findDlg) g.d->doc.breakCoalesce();
     g.d = g.tabs[(size_t)i].get();
@@ -12168,6 +12297,7 @@ bool isPristine(const DocState* d) { return d->path.empty() && !d->doc.modified(
 // Opens `path` in a tab: switches to it if it is already open, reuses an
 // empty Untitled tab, otherwise adds one.
 bool openInTab(const std::wstring& path) {
+    if (refuseWhileBusy()) return false;
     for (size_t i = 0; i < g.tabs.size(); i++)
         if (_wcsicmp(g.tabs[i]->path.c_str(), path.c_str()) == 0) {
             activateTab((int)i);
@@ -12279,7 +12409,8 @@ void paintTabs(HDC dc) {
         std::wstring title = tabTitle(g.tabs[(size_t)i].get());
         SIZE sz = {};
         GetTextExtentPoint32W(dc, title.c_str(), (int)title.size(), &sz);
-        w[(size_t)i] = std::clamp((int)sz.cx + 2 * pad + xw, minW, maxW);
+        const int busyW = g.term && termBusy((UINT_PTR)g.tabs[(size_t)i].get()) ? MulDiv(16, g.dpi, 96) : 0;
+        w[(size_t)i] = std::clamp((int)sz.cx + 2 * pad + xw + busyW, minW, maxW);
         total += w[(size_t)i] + gap;
     }
     const int listW = H;
@@ -12325,8 +12456,29 @@ void paintTabs(HDC dc) {
         else if (hot) fillRect(dc, r.left, r.top, r.right, r.bottom - edgeW(), g.pal.hot);
         if (active) fillRect(dc, r.left, r.top, r.right, r.top + MulDiv(2, g.dpi, 96), g.pal.accent);  // the open one
         RECT tr = {r.left + pad, T0, r.right - xpad - xw, T0 + H};
+        // A command running in this file's terminal: a small prompt sign after the name.
+        const bool termCmd = g.term && termBusy((UINT_PTR)t);
+        const int iw = MulDiv(12, g.dpi, 96), igap = MulDiv(5, g.dpi, 96);
+        if (termCmd) tr.right -= iw + igap;
         SetTextColor(dc, active ? g.pal.fg : g.pal.faceDim);
         DrawTextW(dc, title.c_str(), (int)title.size(), &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        if (termCmd) {
+            RECT m = tr;
+            DrawTextW(dc, title.c_str(), (int)title.size(), &m, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | DT_CALCRECT);
+            const int ix = std::min<int>(m.right, tr.right) + igap, iy = T0 + (H - iw) / 2, one = std::max(1, MulDiv(1, g.dpi, 96));
+            // A square terminal window with ">_" in it, in the accent colour.
+            const COLORREF ac = g.pal.accent;
+            fillRect(dc, ix, iy, ix + iw, iy + one, ac);
+            fillRect(dc, ix, iy + iw - one, ix + iw, iy + iw, ac);
+            fillRect(dc, ix, iy, ix + one, iy + iw, ac);
+            fillRect(dc, ix + iw - one, iy, ix + iw, iy + iw, ac);
+            const int k = std::max(1, iw / 6);
+            for (int d = 0; d < k + 1; d++) {  // ">"
+                fillRect(dc, ix + 2 * one + d, iy + 2 * one + d, ix + 3 * one + d, iy + 3 * one + d, ac);
+                fillRect(dc, ix + 2 * one + d, iy + iw - 4 * one - d, ix + 3 * one + d, iy + iw - 3 * one - d, ac);
+            }
+            fillRect(dc, ix + iw / 2, iy + iw - 4 * one, ix + iw - 2 * one, iy + iw - 3 * one, ac);  // "_"
+        }
         // Close button: shown on the open tab and the one under the mouse.
         RECT xr = {r.right - xpad - xw, T0 + (H - xw) / 2, r.right - xpad, T0 + (H - xw) / 2 + xw};
         if (active || hot) {
@@ -13314,7 +13466,7 @@ bool hasExtIn(const std::wstring& ext, const wchar_t* const* list, size_t n) {
 // The file's counterpart: the same name with the other kind of extension,
 // next to it, in an open tab, or in a usual layout (src / include,
 // Private / Public, Source / Include), or anywhere in the folders around it.
-std::wstring counterpartOf(const std::wstring& path) {
+std::wstring counterpartOf(const std::wstring& path, const std::vector<std::wstring>& openPaths) {
     const size_t slash = path.find_last_of(L"\\/"), dot = path.find_last_of(L'.');
     if (dot == std::wstring::npos || (slash != std::wstring::npos && dot < slash)) return L"";
     const std::wstring ext = path.substr(dot), dir = slash == std::wstring::npos ? L"" : path.substr(0, slash),
@@ -13337,8 +13489,7 @@ std::wstring counterpartOf(const std::wstring& path) {
     // 1. Next to it.
     if (std::wstring c = tryDir(dir); !c.empty()) return c;
     // 2. Already open.
-    for (auto& t : g.tabs) {
-        const std::wstring& p = t->path;
+    for (const std::wstring& p : openPaths) {
         const size_t s2 = p.find_last_of(L"\\/"), d2 = p.find_last_of(L'.');
         if (p.empty() || d2 == std::wstring::npos || (s2 != std::wstring::npos && d2 < s2)) continue;
         const std::wstring b2 = p.substr(s2 == std::wstring::npos ? 0 : s2 + 1, d2 - (s2 == std::wstring::npos ? 0 : s2 + 1));
@@ -13419,9 +13570,10 @@ void switchHeaderSource() {
         MessageBeep(MB_OK);
         return;
     }
-    HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-    const std::wstring c = counterpartOf(g.d->path);
-    SetCursor(old);
+    std::vector<std::wstring> open;
+    for (auto& t : g.tabs) open.push_back(t->path);
+    const std::wstring path = g.d->path;
+    const std::wstring c = awaitWork(L"Looking for the matching file", [&]() { return counterpartOf(path, open); });
     if (c.empty()) {
         MessageBeep(MB_OK);
         g.hint = L"No matching header or source file found";
@@ -13432,7 +13584,16 @@ void switchHeaderSource() {
     openInTab(c);
 }
 
+// What can still be done during a wait: editing, finding, the view.
+bool allowedWhileBusy(int id) {
+    return (id >= IDM_UNDO && id < IDM_SWITCHHEADER) || (id >= IDM_WRAP && id < 1300) || id == IDM_ABOUT;
+}
+
 void onCommand(int id) {
+    if (busy() && !allowedWhileBusy(id)) {
+        refuseWhileBusy();
+        return;
+    }
     // Commands that work with several carets keep them; the rest go back to one.
     switch (id) {
     case IDM_COPY:
@@ -14723,6 +14884,10 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_FOLDER: fvActivate((size_t)wp, lp != 0); return 0;
     case WM_APP_FVINDEX: fvIndexReady((FileIndex*)lp); return 0;
     case WM_APP_TERM:
+        if (wp == TERM_BUSY) {  // a command started or finished in some file's terminal: its tab shows it
+            invalidateTabs();
+            return 0;
+        }
         if (wp == TERM_CLOSE || wp == TERM_TOGGLE) {
             if (g.termOn) {
                 g.termOn = false;
@@ -14769,6 +14934,11 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             autosaveSession();
             return 0;
         }
+        if (wp == kTimerBusy) {
+            g_busy.frame++;
+            invalidateStatus();
+            return 0;
+        }
         if (wp == kTimerFvProgress) {
             if (g_fv.searching && !indexCovers(g_fvIndex.get(), g_fv.root)) fvFilter();  // the count so far
             return 0;
@@ -14801,6 +14971,10 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_CLOSE:
+        if (busy()) {  // after the wait (it may be writing the file)
+            g_busy.closeWanted = true;
+            return 0;
+        }
         // Nothing to ask: unsaved work is kept in the session (see saveSession).
         saveSession();
         saveSettings();
@@ -14881,6 +15055,63 @@ void onOpenFromOtherCopy(const COPYDATASTRUCT* cd) {
     SetFocus(g.view);
 }
 
+// One message of the app's loop: shortcuts, the keys each kind of window
+// keeps for itself, then the window. Waits (see awaitWork) run it too.
+void dispatchAppMessage(MSG& msg) {
+    static HWND lastFocus = nullptr;
+    if (HWND f = GetFocus(); f != lastFocus) {  // the focused panel's caption shows it
+        lastFocus = f;
+        for (auto& gr : D.groups) InvalidateRect(gr->wnd, nullptr, FALSE);
+    }
+    // In the source-control panels most keys belong to their lists and text
+    // boxes (Enter, Del, Ctrl+C, Ctrl+A, Ctrl+F ...). Of the editor's
+    // shortcuts only those that cannot mean anything there get through:
+    // the function keys, Ctrl+Shift+letter, Ctrl+Tab, Ctrl+` and Alt.
+    if (scOwns(msg.hwnd)) {
+        bool ours = msg.message == WM_SYSKEYDOWN;
+        if (msg.message == WM_KEYDOWN) {
+            const bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
+            ours = (msg.wParam >= VK_F1 && msg.wParam <= VK_F12) || (ctrl && shift && msg.wParam >= 'A' && msg.wParam <= 'Z') ||
+                   (ctrl && (msg.wParam == VK_TAB || msg.wParam == VK_OEM_3));
+        }
+        if (!(ours && TranslateAcceleratorW(g.frame, g.accel, &msg))) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        return;
+    }
+    // Text boxes (find bar, data search, a tree value being edited) get
+    // their own keys: Ctrl+V, Ctrl+Z, Ctrl+A ... must not reach the editor.
+    // Only find-related shortcuts still work from them.
+    if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN || msg.message == WM_CHAR) {
+        wchar_t cls[8] = L"";
+        HWND f = GetFocus();
+        // The terminal takes every key (Ctrl+C, Ctrl+V, Tab ... belong to the shell),
+        // except F5, which hides it again.
+        if (f && f == g.term) {
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_F5 && GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_SHIFT) >= 0 &&
+                GetKeyState(VK_MENU) >= 0 && TranslateAcceleratorW(g.frame, g.accel, &msg))
+                return;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            return;
+        }
+        if (f && GetClassNameW(f, cls, 8) && lstrcmpiW(cls, L"Edit") == 0) {
+            const bool ctrl = GetKeyState(VK_CONTROL) < 0;
+            const bool findKey = msg.message == WM_KEYDOWN &&
+                                 (msg.wParam == VK_F3 || (ctrl && (msg.wParam == 'F' || msg.wParam == 'H')));
+            if (!(findKey && TranslateAcceleratorW(g.frame, g.accel, &msg))) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            return;
+        }
+    }
+    if (TranslateAcceleratorW(g.frame, g.accel, &msg)) return;
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g.inst = inst;
     if (handToRunningCopy()) return 0;
@@ -14957,6 +15188,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     dcl.style = CS_DBLCLKS;
     RegisterClassExW(&dcl);
 
+    g_uiThread = GetCurrentThreadId();
     OleInitialize(nullptr);  // the shell's context menus need COM on this thread
     dockRegister(inst);
     g.menu = buildMenu();
@@ -14998,60 +15230,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     SetFocus(g.view);
 
     MSG msg;
-    HWND lastFocus = nullptr;
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (HWND f = GetFocus(); f != lastFocus) {  // the focused panel's caption shows it
-            lastFocus = f;
-            for (auto& gr : D.groups) InvalidateRect(gr->wnd, nullptr, FALSE);
-        }
-        // In the source-control panels most keys belong to their lists and text
-        // boxes (Enter, Del, Ctrl+C, Ctrl+A, Ctrl+F ...). Of the editor's
-        // shortcuts only those that cannot mean anything there get through:
-        // the function keys, Ctrl+Shift+letter, Ctrl+Tab, Ctrl+` and Alt.
-        if (scOwns(msg.hwnd)) {
-            bool ours = msg.message == WM_SYSKEYDOWN;
-            if (msg.message == WM_KEYDOWN) {
-                const bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
-                ours = (msg.wParam >= VK_F1 && msg.wParam <= VK_F12) || (ctrl && shift && msg.wParam >= 'A' && msg.wParam <= 'Z') ||
-                       (ctrl && (msg.wParam == VK_TAB || msg.wParam == VK_OEM_3));
-            }
-            if (!(ours && TranslateAcceleratorW(g.frame, g.accel, &msg))) {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            continue;
-        }
-        // Text boxes (find bar, data search, a tree value being edited) get
-        // their own keys: Ctrl+V, Ctrl+Z, Ctrl+A ... must not reach the editor.
-        // Only find-related shortcuts still work from them.
-        if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN || msg.message == WM_CHAR) {
-            wchar_t cls[8] = L"";
-            HWND f = GetFocus();
-            // The terminal takes every key (Ctrl+C, Ctrl+V, Tab ... belong to the shell),
-            // except F5, which hides it again.
-            if (f && f == g.term) {
-                if (msg.message == WM_KEYDOWN && msg.wParam == VK_F5 && GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_SHIFT) >= 0 &&
-                    GetKeyState(VK_MENU) >= 0 && TranslateAcceleratorW(g.frame, g.accel, &msg))
-                    continue;
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-                continue;
-            }
-            if (f && GetClassNameW(f, cls, 8) && lstrcmpiW(cls, L"Edit") == 0) {
-                const bool ctrl = GetKeyState(VK_CONTROL) < 0;
-                const bool findKey = msg.message == WM_KEYDOWN &&
-                                     (msg.wParam == VK_F3 || (ctrl && (msg.wParam == 'F' || msg.wParam == 'H')));
-                if (!(findKey && TranslateAcceleratorW(g.frame, g.accel, &msg))) {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-                continue;
-            }
-        }
-        if (TranslateAcceleratorW(g.frame, g.accel, &msg)) continue;
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) dispatchAppMessage(msg);
     gdiplusStop();
     return (int)msg.wParam;
 }
