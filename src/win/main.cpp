@@ -10734,6 +10734,7 @@ HMENU buildMenu() {
     AppendMenuW(adv, MF_STRING, IDM_UPPER, L"Make &Uppercase\tCtrl+Shift+U");
     AppendMenuW(adv, MF_STRING, IDM_LOWER, L"Make &Lowercase\tCtrl+U");
     AppendMenuW(adv, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(adv, MF_STRING, IDM_SWITCHHEADER, L"Switch &Header / Source\tAlt+O");
     AppendMenuW(adv, MF_STRING, IDM_BRACKET, L"Go To Matching &Bracket\tCtrl+]");
     AppendMenuW(adv, MF_STRING, IDM_BRACKET_SEL, L"&Select to Matching Bracket\tCtrl+Shift+]");
     AppendMenuW(adv, MF_SEPARATOR, 0, nullptr);
@@ -10852,6 +10853,7 @@ HACCEL buildAccelerators() {
         {FVIRTKEY | FCONTROL, 'R', IDM_REVERTCHANGE},
         {FVIRTKEY, VK_F5, IDM_TERMINAL_SHOW},
         {FVIRTKEY, VK_F6, IDM_FOLDERVIEW},
+        {FVIRTKEY | FALT, 'O', IDM_SWITCHHEADER},
         {FVIRTKEY | FCONTROL, 'P', IDM_PRINT},
         {FVIRTKEY | FCONTROL, VK_OEM_3, IDM_TERMINAL},
         {FVIRTKEY | FALT | FSHIFT, VK_OEM_PERIOD, IDM_ADDNEXT},
@@ -13298,6 +13300,138 @@ void showHideTerminal() {
     refresh(false);
 }
 
+// ---- Alt+O: between a source file and its header (C, C++, Objective-C, CUDA)
+
+const wchar_t* const kSourceExts[] = {L".c", L".cpp", L".cc", L".cxx", L".c++", L".m", L".mm", L".cu"};
+const wchar_t* const kHeaderExts[] = {L".h", L".hpp", L".hh", L".hxx", L".h++", L".inl", L".ipp", L".tpp", L".cuh"};
+
+bool hasExtIn(const std::wstring& ext, const wchar_t* const* list, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (_wcsicmp(ext.c_str(), list[i]) == 0) return true;
+    return false;
+}
+
+// The file's counterpart: the same name with the other kind of extension,
+// next to it, in an open tab, or in a usual layout (src / include,
+// Private / Public, Source / Include), or anywhere in the folders around it.
+std::wstring counterpartOf(const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/"), dot = path.find_last_of(L'.');
+    if (dot == std::wstring::npos || (slash != std::wstring::npos && dot < slash)) return L"";
+    const std::wstring ext = path.substr(dot), dir = slash == std::wstring::npos ? L"" : path.substr(0, slash),
+                       base = path.substr(slash == std::wstring::npos ? 0 : slash + 1, dot - (slash == std::wstring::npos ? 0 : slash + 1));
+    const bool isSrc = hasExtIn(ext, kSourceExts, std::size(kSourceExts)), isHdr = hasExtIn(ext, kHeaderExts, std::size(kHeaderExts));
+    if (!isSrc && !isHdr) return L"";
+    const wchar_t* const* want = isSrc ? kHeaderExts : kSourceExts;
+    const size_t nWant = isSrc ? std::size(kHeaderExts) : std::size(kSourceExts);
+    auto exists = [](const std::wstring& p) {
+        const DWORD a = GetFileAttributesW(p.c_str());
+        return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+    };
+    auto tryDir = [&](const std::wstring& d) -> std::wstring {
+        for (size_t i = 0; i < nWant; i++) {
+            std::wstring c = joinPath(d, base + want[i]);
+            if (exists(c)) return c;
+        }
+        return L"";
+    };
+    // 1. Next to it.
+    if (std::wstring c = tryDir(dir); !c.empty()) return c;
+    // 2. Already open.
+    for (auto& t : g.tabs) {
+        const std::wstring& p = t->path;
+        const size_t s2 = p.find_last_of(L"\\/"), d2 = p.find_last_of(L'.');
+        if (p.empty() || d2 == std::wstring::npos || (s2 != std::wstring::npos && d2 < s2)) continue;
+        const std::wstring b2 = p.substr(s2 == std::wstring::npos ? 0 : s2 + 1, d2 - (s2 == std::wstring::npos ? 0 : s2 + 1));
+        if (_wcsicmp(b2.c_str(), base.c_str()) == 0 && hasExtIn(p.substr(d2), want, nWant)) return p;
+    }
+    // 3. The same place in a sibling tree: ...\src\x\a.cpp <-> ...\include\x\a.h, Private <-> Public.
+    static const wchar_t* const pairs[][2] = {{L"src", L"include"},     {L"source", L"include"}, {L"private", L"public"},
+                                              {L"src", L"inc"},         {L"source", L"inc"},     {L"lib", L"include"},
+                                              {L"implementation", L"interface"}};
+    std::vector<std::wstring> parts;
+    {
+        size_t at = 0;
+        while (at <= dir.size()) {
+            size_t k = dir.find_first_of(L"\\/", at);
+            if (k == std::wstring::npos) k = dir.size();
+            parts.push_back(dir.substr(at, k - at));
+            at = k + 1;
+        }
+    }
+    for (size_t i = parts.size(); i-- > 0;) {
+        for (const auto& pr : pairs)
+            for (int side = 0; side < 2; side++) {
+                if (_wcsicmp(parts[i].c_str(), pr[side]) != 0) continue;
+                std::vector<std::wstring> q = parts;
+                // Keep the folder's capitals: Private -> Public, src -> include.
+                std::wstring other = pr[1 - side];
+                if (!parts[i].empty() && iswupper(parts[i][0])) other[0] = towupper(other[0]);
+                q[i] = other;
+                std::wstring d;
+                for (size_t k = 0; k < q.size(); k++) d += (k ? L"\\" : L"") + q[k];
+                if (std::wstring c = tryDir(d); !c.empty()) return c;
+                // Headers are often flat under include\ (or one folder deeper).
+                std::wstring top;
+                for (size_t k = 0; k <= i; k++) top += (k ? L"\\" : L"") + q[k];
+                if (std::wstring c = tryDir(top); !c.empty()) return c;
+            }
+    }
+    // 4. Anywhere below the parent and grandparent folders (bounded).
+    for (int up = 1; up <= 2; up++) {
+        std::wstring root = dir;
+        for (int k = 0; k < up; k++) root = parentFolder(root);
+        if (root.empty()) break;
+        std::vector<std::wstring> stack{root};
+        size_t seen = 0;
+        while (!stack.empty() && seen < 20000) {
+            const std::wstring d = stack.back();
+            stack.pop_back();
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileExW(joinPath(d, L"*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
+                                        FIND_FIRST_EX_LARGE_FETCH);
+            if (h == INVALID_HANDLE_VALUE) continue;
+            do {
+                const wchar_t* n = fd.cFileName;
+                if (n[0] == L'.' || (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_REPARSE_POINT)))
+                    continue;
+                seen++;
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                    if (_wcsicmp(n, L"node_modules") && _wcsicmp(n, L"Intermediate") && _wcsicmp(n, L"Binaries"))
+                        stack.push_back(joinPath(d, n));
+                    continue;
+                }
+                const std::wstring f = n;
+                const size_t fd2 = f.find_last_of(L'.');
+                if (fd2 != std::wstring::npos && _wcsicmp(f.substr(0, fd2).c_str(), base.c_str()) == 0 &&
+                    hasExtIn(f.substr(fd2), want, nWant)) {
+                    FindClose(h);
+                    return joinPath(d, f);
+                }
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+    return L"";
+}
+
+void switchHeaderSource() {
+    if (g.d->path.empty()) {
+        MessageBeep(MB_OK);
+        return;
+    }
+    HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    const std::wstring c = counterpartOf(g.d->path);
+    SetCursor(old);
+    if (c.empty()) {
+        MessageBeep(MB_OK);
+        g.hint = L"No matching header or source file found";
+        updateStatus();
+        g.hint.clear();
+        return;
+    }
+    openInTab(c);
+}
+
 void onCommand(int id) {
     // Commands that work with several carets keep them; the rest go back to one.
     switch (id) {
@@ -13493,6 +13627,7 @@ void onCommand(int id) {
     case IDM_TERMINAL: toggleTerminal(); break;
     case IDM_TERMINAL_SHOW: showHideTerminal(); break;
     case IDM_FOLDERVIEW: toggleFolderView(); break;
+    case IDM_SWITCHHEADER: switchHeaderSource(); break;
     case IDM_TERMINAL_FOCUS:  // a tab's "Open Terminal Here": open the terminal, or go to it; never hides it
         if (g.termOn && g.term) {
             termFollowFile();
