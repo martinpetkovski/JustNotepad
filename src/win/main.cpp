@@ -134,6 +134,8 @@ struct Backing {
     }
 };
 
+struct DockPanel;
+
 // Everything that belongs to one open file (one tab).
 struct DocState {
     Doc doc;
@@ -145,6 +147,11 @@ struct DocState {
     std::wstring path;
     FileEnc enc = FE_UTF8;
     bool crlf = true;
+
+    // On screen: its own window of the editor's class, and its tab in a dock
+    // group (see "files as panels" in the docking).
+    HWND view = nullptr;
+    DockPanel* panel = nullptr;
 
     // where the view was
     u64 top = 0, caret = 0, anchor = 0;
@@ -472,6 +479,16 @@ void loadDockSettings(const wchar_t* f);
 void paintDockSplits(HDC dc);
 void dockTheme();
 void dockFront(int id);
+void dockInvalidate();
+void docCurrent(DocState* was);
+void docFocus();
+void docAttach(DocState* d);
+void docDetach(DocState* d);
+DocState* docNeighbor(const DocState* d);
+struct DockPanel;
+void dockMoveTab(DockPanel* p, int dir);
+void paintPassive(DocState* d);
+void passiveWheel(DocState* d, int delta);
 void boxRebuild();
 bool boxPoint(int x, int y, u64& line, int& col);
 void showEncodingMenu(POINT screen);
@@ -947,8 +964,23 @@ int msgBox(HWND owner, const wchar_t* text, const wchar_t* title, UINT flags);
 void invalidateTabs();
 DocState* tabByVcsGen(unsigned gen);
 
+// What every file is drawn with: when any of it changes, the files shown
+// beside the one being edited are drawn again too.
+u64 viewSettingsSig() {
+    u64 s = (u64)g.fontPt * 131 + (u64)g.dpi;
+    s = s * 131 + (u64)g.cw;
+    s = s * 131 + (u64)g.ch;
+    for (bool b : {g.wrap, g.lineNumbers, g.showWs, g.minimap, g.mmChars, g.highlight, g.pal.dark}) s = s * 2 + (b ? 1 : 0);
+    return s;
+}
+
 void refresh(bool followCaret) {
     if (!g.view) return;
+    static u64 lastSig = 0;
+    if (const u64 sig = viewSettingsSig(); sig != lastSig) {
+        lastSig = sig;
+        dockInvalidate();
+    }
     if (g.sideTree) {
         const bool want = sideVisible();
         if (want != g.sideShown) {
@@ -2245,7 +2277,7 @@ RECT glyphBox(const RECT& r) {
     return {x, y, x + s, y + s};
 }
 int headerH() { return g.diffOn ? stripH() : 0; }
-int tabBarH() { return stripH(); }
+int tabBarH() { return 0; }  // the tabs are in the dock groups now: the editor's window has no tab row of its own
 int stripW() { return MulDiv(112, g.dpi, 96); }
 int splitW() { return MulDiv(8, g.dpi, 96); }
 
@@ -3574,12 +3606,14 @@ LRESULT CALLBACK stripProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE: {
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         if (g.dragSplit == 1) {  // moving the middle: where the strip's left edge goes
+            // On the screen: the two sides sit in the group of the file being edited, wherever that is.
             POINT f = pt;
-            MapWindowPoints(hwnd, g.frame, &f, 1);
-            RECT rc;
-            GetClientRect(g.frame, &rc);
-            const int avail = (IsRectEmpty(&g.sideSplitRect) ? (int)rc.right : (int)g.sideSplitRect.left) - stripW();
-            if (avail > 0) g.diffSplit = std::clamp((double)(f.x - g.dragOffset) / avail, 0.05, 0.95);
+            ClientToScreen(hwnd, &f);
+            RECT dr, vr;
+            GetWindowRect(g.diffPane, &dr);
+            GetWindowRect(g.view, &vr);
+            const int avail = (int)(vr.right - dr.left) - stripW();
+            if (avail > 0) g.diffSplit = std::clamp((double)(f.x - dr.left - g.dragOffset) / avail, 0.05, 0.95);
             layoutFrame();
             UpdateWindow(g.frame);
             return 0;
@@ -11790,91 +11824,122 @@ HACCEL buildAccelerators() {
 
 // ====================================================================== docking
 //
-// The folder view, the side view (data / Markdown / hex / table) and the
-// terminal are panels. Each sits in a group; a group is docked on one side of
-// the editor (left, right, top or bottom; several groups on one side share it)
-// or floats in a window of its own. A group with several panels shows tabs at
-// its bottom. Drag a group by its caption, or a tab out of a group, and dock
-// guides show where it can go: the four edges of the window, or another
-// group (as a tab, or next to it). The editor, with the diff glued to it,
-// stays in the middle.
-
+// Everything that shows something is a panel: every open file, the folder
+// view, the side view (data / Markdown / hex / table), the terminal,
+// Changelists, Workspace Files and File History. Panels sit in groups; a
+// group shows its panels as tabs along its top, one of them in front.
+//
+// The groups of a window form a tree: a node either is a group or splits its
+// space between its children, side by side or one above the other, with a
+// divider between them that can be dragged. The editor's window has one such
+// tree and so has every floating window.
+//
+// Drag a tab (or the empty part of a group's tab row for the whole group, or
+// a floating window by its title bar) and guides show where it can go: onto
+// a group as one more tab, to the left, right, top or bottom of any group,
+// or along an edge of the whole window. Dropped anywhere else it floats in a
+// window of its own.
 
 struct DockGroup;
+struct DockNode;
+struct DockRoot;
 
 struct DockPanel {
-    int id = 0;
+    int id = -1;                                 // DP_* for the built-in panels, -1 for a file
+    DocState* doc = nullptr;                     // the file, when it is one
     std::function<std::wstring()> title;
     std::function<std::vector<HWND>()> windows;  // what it is made of (those that exist)
     std::function<void(const RECT&)> place;      // lays them out in the group and shows them
     std::function<bool()> wanted;                // open right now
-    std::function<void()> close;                 // the × in its caption
+    std::function<void()> close;                 // the × on its tab
     DockGroup* group = nullptr;
 };
 
 struct DockGroup {
-    HWND wnd = nullptr;       // the group (caption, content, tabs)
-    HWND floatWnd = nullptr;  // its own window, while floating
+    HWND wnd = nullptr;        // the group: the tab row, and below it the panel in front
+    DockNode* node = nullptr;  // its place in the tree
     std::vector<DockPanel*> panels;
     int active = 0;
-    int side = DS_LEFT;
-    double weight = 1;        // share of its side
-    RECT floatRect = {};      // where it floats (screen)
-    int lastSide = DS_LEFT;   // where it was docked before floating
-    // as last painted
-    RECT closeRc = {};
-    std::vector<RECT> tabRc;
+    int first = 0;             // the first tab shown, when they do not all fit
+    // the tab row as last painted
+    std::vector<RECT> tabRc, tabCloseRc;
     std::vector<DockPanel*> tabPanels;
-    int hot = 0;  // 1 the ×, 2.. a tab (2 + index)
+    RECT listRc = {};          // the ▾ listing every tab (empty when all fit)
+    DockPanel* hot = nullptr;  // the tab under the mouse
+    bool hotClose = false, listHot = false;
+    DockPanel* pressClose = nullptr;  // the tab whose × is held down
 };
 
+struct DockNode {
+    DockNode* parent = nullptr;
+    std::unique_ptr<DockGroup> group;             // a leaf has a group ...
+    std::vector<std::unique_ptr<DockNode>> kids;  // ... anything else splits its space between these
+    bool horizontal = true;                       // side by side (else one above the other)
+    double weight = 1;                            // its share among its siblings
+    RECT rc = {};                                 // as last laid out, in its window
+};
+
+// A window that holds a tree of groups: the editor's window, or a floating one.
+struct DockRoot {
+    HWND host = nullptr;
+    std::unique_ptr<DockNode> node;  // null when there is nothing in it
+    RECT area = {};                  // where the tree is laid out, in the window
+    RECT floatRect = {};             // a floating window: where it is (screen)
+    std::vector<HWND> bars;          // the dividers, as many as were ever needed
+    struct BarInfo { DockNode *a, *b; bool horizontal; };
+    std::vector<BarInfo> barInfo;    // what each divider in use is between
+};
+
+// (The editor's window used to draw the dividers itself; what it still asks is answered with "none".)
 struct DockSplit {
     RECT rc;
-    bool vertical;   // a vertical bar (drags left / right)
-    int side;
-    int index;       // -1: the side's thickness; otherwise between group index and index + 1
-    int from, to;    // the range the drag maps onto (outer edge .. inner limit, or the two groups' span)
-    int total;       // the dimension the side's size is a share of
+    bool vertical;
 };
 
 struct Dock {
-    std::vector<std::unique_ptr<DockGroup>> groups;
-    std::vector<DockGroup*> sides[4];
-    double size[4] = {0.2, 0.42, 0.25, 0.32};  // share of the window for each side
-    DockPanel panels[DP_COUNT];
-    RECT area = {};  // where docking happens (frame client)
+    DockRoot main;                                 // the editor's window
+    std::vector<std::unique_ptr<DockRoot>> floats; // the floating windows
+    DockPanel panels[DP_COUNT];                    // the built-in panels (files have their own, see DocState)
+    DockGroup* lastDocs = nullptr;                 // where files open: the group a file was last used in
+    std::wstring savedTree;                        // from settings, applied once the panels exist
+    std::vector<std::wstring> savedFloats;
+    HWND back = nullptr;                           // fills the editor's window when nothing is docked in it
+    bool ready = false;
     std::vector<DockSplit> splits;
     int dragSplit = -1;
-    std::wstring saved[DP_COUNT];  // from settings, applied once the panels exist
-    bool ready = false;
 };
 Dock D;
 
 const wchar_t* const kDockGroupClass = L"JustNotepadDockGroup";
 const wchar_t* const kDockFloatClass = L"JustNotepadDockFloat";
 const wchar_t* const kDockOverlayClass = L"JustNotepadDockGuides";
-// A floating group is an ordinary window: title bar, minimise, maximise, close,
+const wchar_t* const kDockBarClass = L"JustNotepadDockDivider";
+const wchar_t* const kDockBackClass = L"JustNotepadDockEmpty";
+// A floating window is an ordinary window: title bar, minimise, maximise, close,
 // its own button on the taskbar.
 const DWORD kFloatStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, kFloatEx = 0;
 
+void layoutFrame();
+void saveDock();
+std::wstring tabTitle(const DocState* d);
+void showTabMenu(int tab, POINT screen);
+bool closeTab(int i);
+
 // A dialog stops its owner. With several windows of ours open it has to stop
 // all of them, or the editor could be used (tabs closed, files saved) in the
-// middle of a question a floating panel asked, and the other way round. So
+// middle of a question a floating window asked, and the other way round. So
 // when one of our windows is disabled or enabled again, the others follow.
 bool g_enabling = false;
 void enableOurWindows(HWND from, bool enable) {
     if (g_enabling) return;
     g_enabling = true;
     if (g.frame && g.frame != from) EnableWindow(g.frame, enable);
-    for (auto& gr : D.groups)
-        if (gr->floatWnd && gr->floatWnd != from) EnableWindow(gr->floatWnd, enable);
+    for (auto& r : D.floats)
+        if (r->host && r->host != from) EnableWindow(r->host, enable);
     g_enabling = false;
 }
 
-int dockCapH() { return g.statusH; }
-// A docked group has a caption of ours; a floating one has the window's title bar instead.
-int groupCapH(const DockGroup* gr) { return gr->side == DS_FLOAT ? 0 : dockCapH(); }
-int dockTabH() { return g.statusH; }
+int dockPx(int n) { return MulDiv(n, g.dpi, 96); }
 
 bool panelWanted(const DockPanel* p) { return p->wanted && p->wanted(); }
 
@@ -11908,49 +11973,311 @@ void hideWindows(DockPanel* p) {
     for (HWND w : p->windows()) ShowWindow(w, SW_HIDE);
 }
 
-// Lays out the caption, the front panel and the tabs inside a group.
+// The tab row: as high as the old tab row where the group holds files, as a
+// panel's caption where it holds only panels.
+int groupTabH(const DockGroup* gr) {
+    for (DockPanel* p : gr->panels)
+        if (p->doc) return stripH();
+    return g.statusH;
+}
+
+// Lays out the panel in front below the tab row; the others are hidden.
 void groupLayout(DockGroup* gr) {
     RECT rc;
     GetClientRect(gr->wnd, &rc);
-    auto vis = wantedPanels(gr);
     DockPanel* front = activePanel(gr);
-    RECT content = {0, groupCapH(gr), rc.right, rc.bottom - (vis.size() > 1 ? dockTabH() : 0)};
+    RECT content = {0, groupTabH(gr), rc.right, rc.bottom};
     if (content.bottom < content.top) content.bottom = content.top;
-    if (gr->floatWnd && front) {  // the floating window is named after the panel in front
-        const std::wstring t = front->title();
-        wchar_t cur[200] = L"";
-        GetWindowTextW(gr->floatWnd, cur, 200);
-        if (t != cur) SetWindowTextW(gr->floatWnd, t.c_str());
-    }
-    for (DockPanel* p : gr->panels) {
-        for (HWND w : p->windows())
+    for (DockPanel* p : gr->panels)
+        if (p != front) hideWindows(p);
+    if (front) {
+        for (HWND w : front->windows())
             if (GetParent(w) != gr->wnd) SetParent(w, gr->wnd);
-        if (p == front) p->place(content);
-        else hideWindows(p);
+        front->place(content);
     }
     InvalidateRect(gr->wnd, nullptr, FALSE);
 }
 
-// ---- the model
+// ---- the tree
 
-DockGroup* newGroup(int side) {
-    auto gr = std::make_unique<DockGroup>();
-    gr->side = side;
-    gr->lastSide = side == DS_FLOAT ? DS_RIGHT : side;
-    gr->wnd = CreateWindowExW(0, kDockGroupClass, L"", WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 0, 0, g.frame,
-                              nullptr, g.inst, nullptr);
-    SetWindowLongPtrW(gr->wnd, GWLP_USERDATA, (LONG_PTR)gr.get());
-    DockGroup* raw = gr.get();
-    D.groups.push_back(std::move(gr));
+bool nodeVisible(const DockNode* n) {
+    if (n->group) return !wantedPanels(n->group.get()).empty();
+    for (const auto& k : n->kids)
+        if (nodeVisible(k.get())) return true;
+    return false;
+}
+
+template <class F>
+void eachGroup(DockNode* n, F&& f) {
+    if (!n) return;
+    if (n->group) {
+        f(n->group.get());
+        return;
+    }
+    for (auto& k : n->kids) eachGroup(k.get(), f);
+}
+
+std::vector<DockGroup*> allGroups() {
+    std::vector<DockGroup*> v;
+    const auto add = [&](DockGroup* gr) { v.push_back(gr); };
+    eachGroup(D.main.node.get(), add);
+    for (auto& r : D.floats) eachGroup(r->node.get(), add);
+    return v;
+}
+
+DockRoot* rootOf(DockNode* n) {
+    if (!n) return nullptr;
+    while (n->parent) n = n->parent;
+    if (D.main.node.get() == n) return &D.main;
+    for (auto& r : D.floats)
+        if (r->node.get() == n) return r.get();
+    return nullptr;
+}
+
+DockRoot* rootOfHost(HWND host) {
+    if (!host) return nullptr;
+    if (host == D.main.host) return &D.main;
+    for (auto& r : D.floats)
+        if (r->host == host) return r.get();
+    return nullptr;
+}
+
+DockGroup* firstVisibleGroup(DockRoot* root) {
+    DockGroup* found = nullptr;
+    eachGroup(root->node.get(), [&](DockGroup* gr) {
+        if (!found && !wantedPanels(gr).empty()) found = gr;
+    });
+    return found;
+}
+
+// A new, empty group in the window `host`.
+std::unique_ptr<DockNode> newLeaf(HWND host) {
+    auto n = std::make_unique<DockNode>();
+    n->group = std::make_unique<DockGroup>();
+    n->group->node = n.get();
+    n->group->wnd = CreateWindowExW(0, kDockGroupClass, L"", WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 0, 0, host, nullptr, g.inst,
+                                    nullptr);
+    SetWindowLongPtrW(n->group->wnd, GWLP_USERDATA, (LONG_PTR)n->group.get());
+    return n;
+}
+
+// The groups of a subtree become children of the window they are in now.
+void adoptNode(DockRoot* root, DockNode* n) {
+    eachGroup(n, [&](DockGroup* gr) {
+        if (GetParent(gr->wnd) != root->host) SetParent(gr->wnd, root->host);
+    });
+}
+
+// Destroys a subtree that holds no panels any more.
+void freeNode(std::unique_ptr<DockNode> n) {
+    eachGroup(n.get(), [](DockGroup* gr) {
+        for (DockPanel* p : gr->panels) p->group = nullptr;
+        gr->panels.clear();
+        if (D.lastDocs == gr) D.lastDocs = nullptr;
+        // Nothing of a panel may go down with the group's window (the diff's
+        // panes, for one, move between groups): what is still in it is taken out.
+        while (HWND c = GetWindow(gr->wnd, GW_CHILD)) {
+            ShowWindow(c, SW_HIDE);
+            if (!SetParent(c, g.frame)) break;
+        }
+        SetWindowLongPtrW(gr->wnd, GWLP_USERDATA, 0);
+        DestroyWindow(gr->wnd);
+        gr->wnd = nullptr;
+    });
+    n.reset();
+}
+
+// Keeps the tree in its simplest form: a split inside a split of the same
+// direction is taken up into it, a split with one child gives way to the child.
+void flattenNode(DockNode* n) {
+    if (n->group) return;
+    for (size_t i = 0; i < n->kids.size();) {
+        DockNode* k = n->kids[i].get();
+        flattenNode(k);
+        if (k->group) {
+            i++;
+        } else if (k->kids.empty()) {
+            n->kids.erase(n->kids.begin() + (std::ptrdiff_t)i);
+        } else if (k->kids.size() == 1) {
+            std::unique_ptr<DockNode> dead = std::move(n->kids[i]);
+            std::unique_ptr<DockNode> only = std::move(dead->kids[0]);
+            only->weight = dead->weight;
+            only->parent = n;
+            n->kids[i] = std::move(only);  // looked at again: it may be a split like this one
+        } else if (k->horizontal == n->horizontal) {
+            std::unique_ptr<DockNode> dead = std::move(n->kids[i]);
+            n->kids.erase(n->kids.begin() + (std::ptrdiff_t)i);
+            double sum = 0;
+            for (auto& x : dead->kids) sum += x->weight;
+            size_t at = i;
+            for (auto& x : dead->kids) {
+                x->weight = sum > 0 ? dead->weight * x->weight / sum : dead->weight;
+                x->parent = n;
+                n->kids.insert(n->kids.begin() + (std::ptrdiff_t)at, std::move(x));
+                at++;
+            }
+            i = at;
+        } else {
+            i++;
+        }
+    }
+}
+
+void tidyRoot(DockRoot* root) {
+    for (;;) {
+        if (!root->node) return;
+        flattenNode(root->node.get());
+        DockNode* top = root->node.get();
+        if (top->group || top->kids.size() > 1) break;
+        if (top->kids.empty()) {
+            root->node.reset();
+            return;
+        }
+        std::unique_ptr<DockNode> only = std::move(top->kids[0]);
+        only->parent = nullptr;
+        only->weight = 1;
+        root->node = std::move(only);
+    }
+    root->node->parent = nullptr;
+}
+
+// Takes a node (with everything below it) out of its tree.
+std::unique_ptr<DockNode> takeNode(DockNode* n) {
+    std::unique_ptr<DockNode> out;
+    DockRoot* root = rootOf(n);
+    if (!root) return out;
+    if (!n->parent) {
+        out = std::move(root->node);
+    } else {
+        auto& ks = n->parent->kids;
+        for (size_t i = 0; i < ks.size(); i++)
+            if (ks[i].get() == n) {
+                out = std::move(ks[i]);
+                ks.erase(ks.begin() + (std::ptrdiff_t)i);
+                break;
+            }
+    }
+    if (out) out->parent = nullptr;
+    tidyRoot(root);
+    return out;
+}
+
+// Puts `n` on one side (DS_LEFT ...) of `target`: the two share what the target had.
+void insertBeside(DockNode* target, int side, std::unique_ptr<DockNode> n) {
+    DockRoot* root = rootOf(target);
+    if (!root || !n) return;
+    const bool hz = side == DS_LEFT || side == DS_RIGHT, before = side == DS_LEFT || side == DS_TOP;
+    DockNode* added = n.get();
+    DockNode* par = target->parent;
+    size_t idx = 0;
+    if (par)
+        for (size_t i = 0; i < par->kids.size(); i++)
+            if (par->kids[i].get() == target) idx = i;
+    if (par && par->horizontal == hz) {
+        target->weight /= 2;
+        n->weight = target->weight;
+        n->parent = par;
+        par->kids.insert(par->kids.begin() + (std::ptrdiff_t)(idx + (before ? 0 : 1)), std::move(n));
+    } else {
+        // A new split takes the target's place and holds the two.
+        auto split = std::make_unique<DockNode>();
+        split->horizontal = hz;
+        split->weight = target->weight;
+        split->parent = par;
+        std::unique_ptr<DockNode>& slot = par ? par->kids[idx] : root->node;
+        std::unique_ptr<DockNode> old = std::move(slot);
+        old->weight = 1;
+        n->weight = 1;
+        old->parent = split.get();
+        n->parent = split.get();
+        if (before) {
+            split->kids.push_back(std::move(n));
+            split->kids.push_back(std::move(old));
+        } else {
+            split->kids.push_back(std::move(old));
+            split->kids.push_back(std::move(n));
+        }
+        slot = std::move(split);
+    }
+    adoptNode(root, added);
+    tidyRoot(root);
+}
+
+// Puts `n` along one edge of a whole window; it gets `share` of the space.
+void insertAtEdge(DockRoot* root, int side, std::unique_ptr<DockNode> n, double share = 0.25) {
+    if (!root || !n) return;
+    const bool hz = side == DS_LEFT || side == DS_RIGHT, before = side == DS_LEFT || side == DS_TOP;
+    DockNode* added = n.get();
+    if (!root->node) {
+        n->parent = nullptr;
+        n->weight = 1;
+        root->node = std::move(n);
+    } else if (!root->node->group && root->node->horizontal == hz) {
+        DockNode* top = root->node.get();
+        double sum = 0;
+        for (auto& k : top->kids)
+            if (nodeVisible(k.get())) sum += k->weight;
+        if (sum <= 0) sum = 1;
+        n->weight = sum * share / (1 - share);
+        n->parent = top;
+        if (before) top->kids.insert(top->kids.begin(), std::move(n));
+        else top->kids.push_back(std::move(n));
+    } else {
+        auto split = std::make_unique<DockNode>();
+        split->horizontal = hz;
+        std::unique_ptr<DockNode> old = std::move(root->node);
+        old->weight = 1 - share;
+        n->weight = share;
+        old->parent = split.get();
+        n->parent = split.get();
+        if (before) {
+            split->kids.push_back(std::move(n));
+            split->kids.push_back(std::move(old));
+        } else {
+            split->kids.push_back(std::move(old));
+            split->kids.push_back(std::move(n));
+        }
+        root->node = std::move(split);
+    }
+    adoptNode(root, added);
+    tidyRoot(root);
+}
+
+// ---- floating windows
+
+DockRoot* newFloat(RECT screen) {
+    auto r = std::make_unique<DockRoot>();
+    r->floatRect = screen;
+    r->host = CreateWindowExW(kFloatEx, kDockFloatClass, L"", kFloatStyle, screen.left, screen.top, screen.right - screen.left,
+                              screen.bottom - screen.top, nullptr, nullptr, g.inst, nullptr);
+    SetWindowLongPtrW(r->host, GWLP_USERDATA, (LONG_PTR)r.get());
+    themeWindow(r->host, g.pal.dark);
+    DockRoot* raw = r.get();
+    D.floats.push_back(std::move(r));
     return raw;
 }
 
-void removeFromSide(DockGroup* gr) {
-    if (gr->side >= 0 && gr->side < 4) {
-        auto& v = D.sides[gr->side];
-        v.erase(std::remove(v.begin(), v.end(), gr), v.end());
-    }
+// Closes a floating window. What is still in its tree goes with it: move or
+// take out first whatever should stay.
+void destroyRoot(DockRoot* root) {
+    if (!root || root == &D.main) return;
+    if (root->node) freeNode(std::move(root->node));
+    HWND h = root->host;
+    root->host = nullptr;
+    if (h) SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+    for (size_t i = 0; i < D.floats.size(); i++)
+        if (D.floats[i].get() == root) {
+            D.floats.erase(D.floats.begin() + (std::ptrdiff_t)i);
+            break;
+        }
+    if (h) DestroyWindow(h);
 }
+
+void dropRootIfEmpty(DockRoot* root) {
+    if (root && root != &D.main && !root->node) destroyRoot(root);
+}
+
+// ---- panels in groups
 
 void attachPanel(DockPanel* p, DockGroup* gr, int at = -1) {
     p->group = gr;
@@ -11959,22 +12286,8 @@ void attachPanel(DockPanel* p, DockGroup* gr, int at = -1) {
     for (HWND w : p->windows()) SetParent(w, gr->wnd);
 }
 
-void destroyGroup(DockGroup* gr) {
-    removeFromSide(gr);
-    if (gr->floatWnd) {
-        SetParent(gr->wnd, g.frame);
-        DestroyWindow(gr->floatWnd);
-        gr->floatWnd = nullptr;
-    }
-    DestroyWindow(gr->wnd);
-    for (size_t i = 0; i < D.groups.size(); i++)
-        if (D.groups[i].get() == gr) {
-            D.groups.erase(D.groups.begin() + (std::ptrdiff_t)i);
-            break;
-        }
-}
-
-// Takes a panel out of its group (the group goes when it empties).
+// Takes a panel out of its group. The group goes when nothing is left in it,
+// and a floating window when nothing is left in that.
 void detachPanel(DockPanel* p) {
     DockGroup* gr = p->group;
     if (!gr) return;
@@ -11982,223 +12295,489 @@ void detachPanel(DockPanel* p) {
         ShowWindow(w, SW_HIDE);
         SetParent(w, g.frame);
     }
+    DockPanel* front = gr->panels.empty() ? nullptr : gr->panels[(size_t)std::clamp(gr->active, 0, (int)gr->panels.size() - 1)];
+    size_t was = 0;
+    for (size_t i = 0; i < gr->panels.size(); i++)
+        if (gr->panels[i] == p) was = i;
     gr->panels.erase(std::remove(gr->panels.begin(), gr->panels.end(), p), gr->panels.end());
     p->group = nullptr;
-    if (gr->panels.empty()) destroyGroup(gr);
+    if (gr->hot == p) gr->hot = nullptr;
+    if (gr->pressClose == p) gr->pressClose = nullptr;
+    if (gr->panels.empty()) {
+        DockRoot* root = rootOf(gr->node);
+        freeNode(takeNode(gr->node));
+        dropRootIfEmpty(root);
+        return;
+    }
+    // The tab in front stays in front; when it was this one, its neighbour is.
+    gr->active = (int)std::min(was, gr->panels.size() - 1);
+    for (size_t i = 0; i < gr->panels.size(); i++)
+        if (front != p && gr->panels[i] == front) gr->active = (int)i;
 }
 
-void floatGroup(DockGroup* gr, RECT screen) {
-    if (gr->side != DS_FLOAT) {
-        gr->lastSide = gr->side;
-        removeFromSide(gr);
-    }
-    gr->side = DS_FLOAT;
-    gr->floatRect = screen;
-    if (!gr->floatWnd) {
-        gr->floatWnd = CreateWindowExW(kFloatEx, kDockFloatClass, L"", kFloatStyle, screen.left, screen.top,
-                                       screen.right - screen.left, screen.bottom - screen.top, nullptr, nullptr, g.inst, nullptr);
-        SetWindowLongPtrW(gr->floatWnd, GWLP_USERDATA, (LONG_PTR)gr);
-        themeWindow(gr->floatWnd, g.pal.dark);
-    } else {
-        SetWindowPos(gr->floatWnd, nullptr, screen.left, screen.top, screen.right - screen.left, screen.bottom - screen.top,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-    }
-    SetParent(gr->wnd, gr->floatWnd);
-    RECT c;
-    GetClientRect(gr->floatWnd, &c);
-    MoveWindow(gr->wnd, 0, 0, c.right, c.bottom, TRUE);
-    ShowWindow(gr->wnd, SW_SHOWNA);
-    ShowWindow(gr->floatWnd, SW_SHOWNA);
-    groupLayout(gr);
+// ---- layout
+
+void hideNode(DockNode* n) {
+    eachGroup(n, [](DockGroup* gr) { ShowWindow(gr->wnd, SW_HIDE); });
 }
 
-void dockGroupTo(DockGroup* gr, int side, int index) {
-    if (gr->side == DS_FLOAT) {
-        if (gr->floatWnd) GetWindowRect(gr->floatWnd, &gr->floatRect);
-        SetParent(gr->wnd, g.frame);
-        if (gr->floatWnd) DestroyWindow(gr->floatWnd);
-        gr->floatWnd = nullptr;
-    } else {
-        removeFromSide(gr);
-    }
-    gr->side = side;
-    gr->lastSide = side;
-    auto& v = D.sides[side];
-    if (index < 0 || index > (int)v.size()) index = (int)v.size();
-    v.insert(v.begin() + index, gr);
+HWND rootBar(DockRoot* root, size_t i) {
+    while (root->bars.size() <= i)
+        root->bars.push_back(CreateWindowExW(0, kDockBarClass, L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 0, 0, root->host, nullptr, g.inst, nullptr));
+    return root->bars[i];
 }
 
-void mergeGroup(DockGroup* src, DockGroup* dst) {
-    std::vector<DockPanel*> moving = src->panels;
-    DockPanel* front = activePanel(src);
-    for (DockPanel* p : moving) {
-        src->panels.erase(std::remove(src->panels.begin(), src->panels.end(), p), src->panels.end());
-        attachPanel(p, dst);
+void layoutNode(DockRoot* root, DockNode* n, RECT r) {
+    n->rc = r;
+    if (n->group) {
+        MoveWindow(n->group->wnd, r.left, r.top, std::max(0, (int)(r.right - r.left)), std::max(0, (int)(r.bottom - r.top)), TRUE);
+        ShowWindow(n->group->wnd, SW_SHOWNA);
+        groupLayout(n->group.get());
+        return;
     }
-    for (size_t i = 0; i < dst->panels.size(); i++)
-        if (dst->panels[i] == front) dst->active = (int)i;
-    destroyGroup(src);
-}
-
-// ---- layout of the whole area
-
-void placeStrip(int side, RECT r, const std::vector<DockGroup*>& vis) {
-    const bool vertical = side == DS_LEFT || side == DS_RIGHT;  // groups stacked top to bottom
+    std::vector<DockNode*> vis;
+    for (auto& k : n->kids) {
+        if (nodeVisible(k.get())) vis.push_back(k.get());
+        else hideNode(k.get());
+    }
+    if (vis.empty()) return;
+    const bool hz = n->horizontal;
     const int gap = splitW();
+    const int len = std::max(0, (int)(hz ? r.right - r.left : r.bottom - r.top) - gap * ((int)vis.size() - 1));
     double sum = 0;
-    for (DockGroup* gr : vis) sum += std::max(0.05, gr->weight);
-    const int len = (vertical ? r.bottom - r.top : r.right - r.left) - gap * ((int)vis.size() - 1);
-    int at = vertical ? r.top : r.left;
+    for (DockNode* k : vis) sum += std::max(0.02, k->weight);
+    int at = hz ? r.left : r.top;
+    const int end = hz ? r.right : r.bottom;
     for (size_t i = 0; i < vis.size(); i++) {
-        DockGroup* gr = vis[i];
-        int n = i + 1 == vis.size() ? (vertical ? r.bottom : r.right) - at : (int)(len * std::max(0.05, gr->weight) / sum);
-        RECT gr2 = vertical ? RECT{r.left, at, r.right, at + n} : RECT{at, r.top, at + n, r.bottom};
-        MoveWindow(gr->wnd, gr2.left, gr2.top, gr2.right - gr2.left, gr2.bottom - gr2.top, TRUE);
-        ShowWindow(gr->wnd, SW_SHOWNA);
-        groupLayout(gr);
-        at += n;
+        int size = i + 1 == vis.size() ? end - at : (int)(len * std::max(0.02, vis[i]->weight) / sum);
+        size = std::max(0, std::min(size, end - at));
+        const RECT kr = hz ? RECT{at, r.top, at + size, r.bottom} : RECT{r.left, at, r.right, at + size};
+        layoutNode(root, vis[i], kr);
+        at += size;
         if (i + 1 < vis.size()) {
-            DockSplit s;
-            s.rc = vertical ? RECT{r.left, at, r.right, at + gap} : RECT{at, r.top, at + gap, r.bottom};
-            s.vertical = !vertical;
-            s.side = side;
-            s.index = (int)i;
-            s.from = vertical ? gr2.top : gr2.left;
-            // the next group's far end is filled in below
-            s.to = 0;
-            s.total = 0;
-            D.splits.push_back(s);
-            at += gap;
+            const int bw = std::max(0, std::min(gap, end - at));
+            const RECT br = hz ? RECT{at, r.top, at + bw, r.bottom} : RECT{r.left, at, r.right, at + bw};
+            const size_t bi = root->barInfo.size();
+            root->barInfo.push_back({vis[i], vis[i + 1], hz});
+            HWND b = rootBar(root, bi);
+            SetWindowLongPtrW(b, GWLP_USERDATA, (LONG_PTR)bi);
+            MoveWindow(b, br.left, br.top, br.right - br.left, br.bottom - br.top, TRUE);
+            ShowWindow(b, SW_SHOWNA);
+            InvalidateRect(b, nullptr, FALSE);
+            at += bw;
         }
     }
-    // Ranges for the dividers between groups: from the first's start to the second's end.
-    for (DockSplit& s : D.splits)
-        if (s.side == side && s.index >= 0 && s.to == 0) {
-            RECT nr;
-            GetWindowRect(vis[(size_t)s.index + 1]->wnd, &nr);
-            MapWindowPoints(nullptr, g.frame, (POINT*)&nr, 2);
-            s.to = vertical ? nr.bottom : nr.right;
-        }
 }
 
-// Places every group around `area` and returns what is left for the editor.
-RECT dockLayout(RECT area) {
-    D.area = area;
-    D.splits.clear();
-    std::vector<DockGroup*> vis[4];
-    for (int s = 0; s < 4; s++)
-        for (DockGroup* gr : D.sides[s])
-            if (!wantedPanels(gr).empty()) vis[s].push_back(gr);
-            else ShowWindow(gr->wnd, SW_HIDE);
-    for (auto& gr : D.groups)
-        if (gr->side == DS_FLOAT && gr->floatWnd) {
-            const bool on = !wantedPanels(gr.get()).empty();
-            ShowWindow(gr->floatWnd, on ? SW_SHOWNA : SW_HIDE);
-            if (on) groupLayout(gr.get());
-        }
-    const int gap = splitW(), minIn = MulDiv(80, g.dpi, 96), minOut = MulDiv(120, g.dpi, 96);
-    RECT a = area;
-    auto thick = [&](int s, int total) {
-        int t = (int)(total * D.size[s]);
-        return std::clamp(t, std::min(minIn, total / 3), std::max(minIn, total - minOut - gap));
-    };
-    // Top and bottom span the width; left and right sit between them.
-    for (int s : {DS_TOP, DS_BOTTOM}) {
-        if (vis[s].empty()) continue;
-        const int total = area.bottom - area.top, t = thick(s, total);
-        RECT r = s == DS_TOP ? RECT{a.left, a.top, a.right, a.top + t} : RECT{a.left, a.bottom - t, a.right, a.bottom};
-        placeStrip(s, r, vis[s]);
-        DockSplit sp;
-        sp.rc = s == DS_TOP ? RECT{a.left, r.bottom, a.right, r.bottom + gap} : RECT{a.left, r.top - gap, a.right, r.top};
-        sp.vertical = false;
-        sp.side = s;
-        sp.index = -1;
-        sp.from = s == DS_TOP ? a.top : a.bottom;
-        sp.to = 0;
-        sp.total = total;
-        D.splits.push_back(sp);
-        if (s == DS_TOP) a.top = r.bottom + gap;
-        else a.bottom = r.top - gap;
-    }
-    for (int s : {DS_LEFT, DS_RIGHT}) {
-        if (vis[s].empty()) continue;
-        const int total = area.right - area.left, t = thick(s, total);
-        RECT r = s == DS_LEFT ? RECT{a.left, a.top, a.left + t, a.bottom} : RECT{a.right - t, a.top, a.right, a.bottom};
-        placeStrip(s, r, vis[s]);
-        DockSplit sp;
-        sp.rc = s == DS_LEFT ? RECT{r.right, a.top, r.right + gap, a.bottom} : RECT{r.left - gap, a.top, r.left, a.bottom};
-        sp.vertical = true;
-        sp.side = s;
-        sp.index = -1;
-        sp.from = s == DS_LEFT ? a.left : a.right;
-        sp.to = 0;
-        sp.total = total;
-        D.splits.push_back(sp);
-        if (s == DS_LEFT) a.left = r.right + gap;
-        else a.right = r.left - gap;
-    }
-    return a;
+// A floating window is named after the panel in front of its first group.
+void floatTitle(DockRoot* root) {
+    if (!root->host || root == &D.main) return;
+    std::wstring t = kAppName;
+    if (DockGroup* gr = firstVisibleGroup(root))
+        if (DockPanel* p = activePanel(gr)) t = p->title();
+    wchar_t cur[300] = L"";
+    GetWindowTextW(root->host, cur, 300);
+    if (t != cur) SetWindowTextW(root->host, t.c_str());
 }
 
-void paintDockSplits(HDC dc) {
-    for (const DockSplit& s : D.splits) {
-        const RECT& r = s.rc;
-        fillRect(dc, r.left, r.top, r.right, r.bottom, g.pal.face);
-        const int k = std::max(2, MulDiv(2, g.dpi, 96));
-        const int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+void layoutRoot(DockRoot* root) {
+    if (!root->host) return;
+    root->barInfo.clear();
+    const bool on = root->node && nodeVisible(root->node.get());
+    if (root != &D.main) {
+        if (!on) {
+            ShowWindow(root->host, SW_HIDE);  // only closed panels in it: it comes back with them
+            return;
+        }
+        GetClientRect(root->host, &root->area);
+    }
+    if (on) layoutNode(root, root->node.get(), root->area);
+    else hideNode(root->node.get());
+    for (size_t i = root->barInfo.size(); i < root->bars.size(); i++) ShowWindow(root->bars[i], SW_HIDE);
+    if (root == &D.main) {
+        // Everything floats: the window is not left unpainted.
+        if (!D.back) D.back = CreateWindowExW(0, kDockBackClass, L"", WS_CHILD, 0, 0, 0, 0, g.frame, nullptr, g.inst, nullptr);
+        if (!on) MoveWindow(D.back, root->area.left, root->area.top, std::max(0, (int)(root->area.right - root->area.left)),
+                            std::max(0, (int)(root->area.bottom - root->area.top)), TRUE);
+        ShowWindow(D.back, on ? SW_HIDE : SW_SHOWNA);
+    } else {
+        floatTitle(root);
+        if (!IsWindowVisible(root->host)) ShowWindow(root->host, SW_SHOWNA);
+    }
+}
+
+void layoutAllRoots() {
+    layoutRoot(&D.main);
+    // (By index: laying out does not add or remove windows, but stay safe.)
+    for (size_t i = 0; i < D.floats.size(); i++) layoutRoot(D.floats[i].get());
+}
+
+// A divider between two parts of a split: drag it to share their space anew.
+LRESULT CALLBACK dockBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    DockRoot* root = rootOfHost(GetParent(hwnd));
+    const size_t i = (size_t)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    const bool ok = root && i < root->barInfo.size();
+    switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT r;
+        GetClientRect(hwnd, &r);
+        fillRect(dc, 0, 0, r.right, r.bottom, g.pal.face);
+        const bool vertical = r.bottom > r.right;  // a bar between two side-by-side parts stands upright
+        const int k = std::max(2, dockPx(2)), cx = r.right / 2, cy = r.bottom / 2;
         for (int n = -1; n <= 1; n++) {  // grip: three small squares
-            const int x = s.vertical ? cx - k / 2 : cx + n * 3 * k, y = s.vertical ? cy + n * 3 * k : cy - k / 2;
+            const int x = vertical ? cx - k / 2 : cx + n * 3 * k, y = vertical ? cy + n * 3 * k : cy - k / 2;
             fillRect(dc, x, y, x + k, y + k, g.pal.faceFaint);
         }
+        EndPaint(hwnd, &ps);
+        return 0;
     }
+    case WM_SETCURSOR: {
+        RECT r;
+        GetClientRect(hwnd, &r);
+        SetCursor(LoadCursorW(nullptr, r.bottom > r.right ? IDC_SIZEWE : IDC_SIZENS));
+        return TRUE;
+    }
+    case WM_LBUTTONDOWN:
+        SetCapture(hwnd);
+        return 0;
+    case WM_MOUSEMOVE:
+        if (GetCapture() == hwnd && ok) {
+            const DockRoot::BarInfo bi = root->barInfo[i];
+            POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            MapWindowPoints(hwnd, root->host, &pt, 1);
+            const int from = bi.horizontal ? bi.a->rc.left : bi.a->rc.top, to = bi.horizontal ? bi.b->rc.right : bi.b->rc.bottom;
+            const int v = bi.horizontal ? pt.x : pt.y;
+            if (to > from) {
+                const double w = bi.a->weight + bi.b->weight, f = std::clamp((double)(v - from) / (to - from), 0.06, 0.94);
+                bi.a->weight = w * f;
+                bi.b->weight = w * (1 - f);
+                layoutRoot(root);
+                UpdateWindow(root->host);
+            }
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        if (GetCapture() == hwnd) {
+            ReleaseCapture();
+            saveDock();
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-int dockSplitAt(POINT pt) {
-    for (size_t i = 0; i < D.splits.size(); i++)
-        if (PtInRect(&D.splits[i].rc, pt)) return (int)i;
-    return -1;
+LRESULT CALLBACK dockBackProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT r;
+        GetClientRect(hwnd, &r);
+        fillRect(dc, 0, 0, r.right, r.bottom, g.pal.face);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-void dockSplitDrag(POINT pt) {
-    if (D.dragSplit < 0 || D.dragSplit >= (int)D.splits.size()) return;
-    const DockSplit s = D.splits[(size_t)D.dragSplit];
-    const int v = s.vertical ? pt.x : pt.y;
-    if (s.index < 0) {
-        const int t = s.side == DS_LEFT || s.side == DS_TOP ? v - s.from : s.from - v;
-        if (s.total > 0) D.size[s.side] = std::clamp((double)t / s.total, 0.05, 0.9);
-    } else {
-        // Between two groups of a side: share their two weights by where the divider is.
-        std::vector<DockGroup*> vis;
-        for (DockGroup* gr : D.sides[s.side])
-            if (!wantedPanels(gr).empty()) vis.push_back(gr);
-        if (s.index + 1 >= (int)vis.size() || s.to <= s.from) return;
-        DockGroup *a = vis[(size_t)s.index], *b = vis[(size_t)s.index + 1];
-        const double w = a->weight + b->weight, f = std::clamp((double)(v - s.from) / (s.to - s.from), 0.1, 0.9);
-        a->weight = w * f;
-        b->weight = w * (1 - f);
+// The editor's window no longer has dividers of its own (see DockSplit).
+void paintDockSplits(HDC) {}
+int dockSplitAt(POINT) { return -1; }
+void dockSplitDrag(POINT) {}
+
+// ---- showing and focusing panels
+
+void docCurrent(DocState* was);
+void docFocus();
+
+// Gives the keyboard to the panel in front of a group.
+void groupFocus(DockGroup* gr) {
+    DockPanel* p = activePanel(gr);
+    if (!p) return;
+    if (p->doc && p->doc == g.d && g.view) {
+        SetFocus(g.view);
+        return;
     }
+    HWND to = nullptr;
+    for (HWND w : p->windows())
+        if (IsWindowVisible(w)) to = w;  // the last one: the content, below any search bar
+    if (to) SetFocus(to);
+}
+
+// Brings a panel's tab to the front of its group and goes to it. A file
+// becomes the file being edited.
+void dockShowPanel(DockPanel* p) {
+    DockGroup* gr = p->group;
+    if (!gr) return;
+    for (size_t i = 0; i < gr->panels.size(); i++)
+        if (gr->panels[i] == p) gr->active = (int)i;
+    if (p->doc && p->doc != g.d) {
+        activateTab(tabIndex(p->doc));  // lays out and takes the keyboard there
+        if (p->doc != g.d) groupLayout(gr);  // refused (a wait is under way): shown at least
+        return;
+    }
+    if (p->doc) docCurrent(nullptr);  // the file in front already; its group may be another now
     layoutFrame();
-    UpdateWindow(g.frame);
+    if (p->doc) docFocus();
+    else groupFocus(gr);
 }
 
-// ---- dragging groups and tabs, with the dock guides
+// Moves a tab one place left (-1) or right (+1) among the tabs of its group.
+void dockMoveTab(DockPanel* p, int dir) {
+    DockGroup* gr = p ? p->group : nullptr;
+    if (!gr) return;
+    int at = -1;
+    for (size_t i = 0; i < gr->panels.size(); i++)
+        if (gr->panels[i] == p) at = (int)i;
+    int to = at + dir;
+    while (to >= 0 && to < (int)gr->panels.size() && !panelWanted(gr->panels[(size_t)to])) to += dir;  // over closed panels
+    if (at < 0 || to < 0 || to >= (int)gr->panels.size()) return;
+    DockPanel* front = activePanel(gr);
+    std::swap(gr->panels[(size_t)at], gr->panels[(size_t)to]);
+    for (size_t i = 0; i < gr->panels.size(); i++)
+        if (gr->panels[i] == front) gr->active = (int)i;
+    InvalidateRect(gr->wnd, nullptr, FALSE);
+    saveDock();
+}
+
+// The tab rows (names, the dot of unsaved changes) and the files that are on
+// screen without being the one edited are drawn again.
+void dockInvalidate() {
+    if (!D.ready) return;
+    for (DockGroup* gr : allGroups()) {
+        RECT r;
+        GetClientRect(gr->wnd, &r);
+        r.bottom = groupTabH(gr);
+        InvalidateRect(gr->wnd, &r, FALSE);
+        DockPanel* p = activePanel(gr);
+        if (p && p->doc && p->doc != g.d && p->doc->view) InvalidateRect(p->doc->view, nullptr, FALSE);
+    }
+    for (auto& r : D.floats) floatTitle(r.get());
+}
+
+// ---- the group window: a row of tabs, the panel in front below it
+
+void paintGroup(DockGroup* gr) {
+    PAINTSTRUCT ps;
+    HDC wdc = BeginPaint(gr->wnd, &ps);
+    RECT rc;
+    GetClientRect(gr->wnd, &rc);
+    const int H = groupTabH(gr);
+    HDC dc = CreateCompatibleDC(wdc);
+    HBITMAP bmp = CreateCompatibleBitmap(wdc, std::max(1, (int)rc.right), std::max(1, H));
+    HGDIOBJ ob = SelectObject(dc, bmp);
+    HGDIOBJ of = SelectObject(dc, g.uiFont);
+    SetBkMode(dc, TRANSPARENT);
+    const int pad = dockPx(12), gap = dockPx(1), xpad = dockPx(4), xw = std::min(dockPx(20), H - dockPx(4));
+    HWND f = GetFocus();
+    const bool focused = f && (f == gr->wnd || IsChild(gr->wnd, f));
+    // The row is part of the chrome; a line closes it at the bottom, and the tab in front breaks that line.
+    fillRect(dc, 0, 0, rc.right, H, g.pal.face);
+    fillRect(dc, 0, H - edgeW(), rc.right, H, g.pal.border);
+    const std::vector<DockPanel*> vis = wantedPanels(gr);
+    DockPanel* front = activePanel(gr);
+    gr->tabRc.clear();
+    gr->tabCloseRc.clear();
+    gr->tabPanels.clear();
+    SetRectEmpty(&gr->listRc);
+    const int n = (int)vis.size();
+    const int maxW = dockPx(240), minW = dockPx(H >= stripH() ? 90 : 64);
+    // Each tab's width for its name; when they do not all fit they shrink
+    // (down to minW), and past that the row scrolls to keep the tab in front
+    // in view, with a list of every tab at the right end.
+    std::vector<std::wstring> titles((size_t)n);
+    std::vector<int> w((size_t)n);
+    std::vector<char> busyTab((size_t)n, 0);
+    int total = 0, act = -1;
+    for (int i = 0; i < n; i++) {
+        DockPanel* p = vis[(size_t)i];
+        if (p == front) act = i;
+        titles[(size_t)i] = p->title();
+        SIZE sz = {};
+        GetTextExtentPoint32W(dc, titles[(size_t)i].c_str(), (int)titles[(size_t)i].size(), &sz);
+        busyTab[(size_t)i] = p->doc && g.term && termBusy((UINT_PTR)p->doc) ? 1 : 0;
+        w[(size_t)i] = std::clamp((int)sz.cx + 2 * pad + xw + (busyTab[(size_t)i] ? dockPx(16) : 0), minW, maxW);
+        total += w[(size_t)i] + gap;
+    }
+    int avail = rc.right;
+    if (total > avail) {
+        const int listW = H;
+        avail = std::max(minW, (int)rc.right - listW - gap);
+        gr->listRc = {(int)rc.right - listW, 0, (int)rc.right, H};
+        // Shrink the wide ones first: cap every tab at the same width until it fits.
+        int lo = minW, hi = maxW;
+        while (lo < hi) {
+            const int mid = (lo + hi + 1) / 2;
+            int t = 0;
+            for (int x : w) t += std::min(x, mid) + gap;
+            if (t <= avail) lo = mid;
+            else hi = mid - 1;
+        }
+        for (int& x : w) x = std::min(x, lo);
+        // Still too many: scroll so the tab in front shows.
+        gr->first = std::clamp(gr->first, 0, std::max(0, n - 1));
+        if (act >= 0 && act < gr->first) gr->first = act;
+        const auto endOf = [&](int last) {
+            int e = 0;
+            for (int i = gr->first; i <= last; i++) e += w[(size_t)i] + gap;
+            return e;
+        };
+        while (act >= 0 && gr->first < act && endOf(act) > avail) gr->first++;
+        // No empty space at the end when tabs were closed.
+        while (gr->first > 0 && endOf(n - 1) + w[(size_t)(gr->first - 1)] + gap <= avail) gr->first--;
+    } else {
+        gr->first = 0;
+    }
+    int x = 0;
+    for (int i = 0; i < n; i++) {
+        if (i < gr->first || x >= avail) continue;  // scrolled out of the row
+        DockPanel* p = vis[(size_t)i];
+        const bool active = p == front, hot = p == gr->hot;
+        const int tw = std::min(w[(size_t)i], avail - x);
+        const RECT r = {x, 0, x + tw, H};
+        if (active) fillRect(dc, r.left, r.top, r.right, r.bottom, g.pal.bg);
+        else if (hot) fillRect(dc, r.left, r.top, r.right, r.bottom - edgeW(), g.pal.hot);
+        // The line on the tab in front: in the accent where the keyboard is, quiet elsewhere.
+        if (active) fillRect(dc, r.left, r.top, r.right, r.top + dockPx(2), focused ? g.pal.accent : g.pal.ctlBorder);
+        RECT tr = {r.left + pad, 0, r.right - xpad - xw, H};
+        const int iw = dockPx(12), igap = dockPx(5);
+        if (busyTab[(size_t)i]) tr.right -= iw + igap;
+        const std::wstring& title = titles[(size_t)i];
+        SetTextColor(dc, active ? g.pal.fg : g.pal.faceDim);
+        DrawTextW(dc, title.c_str(), (int)title.size(), &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        if (busyTab[(size_t)i]) {
+            // A command running in this file's terminal: a small terminal window with ">_" after the name.
+            RECT m = tr;
+            DrawTextW(dc, title.c_str(), (int)title.size(), &m, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | DT_CALCRECT);
+            const int ix = std::min<int>(m.right, tr.right) + igap, iy = (H - iw) / 2, one = std::max(1, dockPx(1));
+            const COLORREF ac = g.pal.accent;
+            fillRect(dc, ix, iy, ix + iw, iy + one, ac);
+            fillRect(dc, ix, iy + iw - one, ix + iw, iy + iw, ac);
+            fillRect(dc, ix, iy, ix + one, iy + iw, ac);
+            fillRect(dc, ix + iw - one, iy, ix + iw, iy + iw, ac);
+            const int k = std::max(1, iw / 6);
+            for (int d = 0; d < k + 1; d++) {  // ">"
+                fillRect(dc, ix + 2 * one + d, iy + 2 * one + d, ix + 3 * one + d, iy + 3 * one + d, ac);
+                fillRect(dc, ix + 2 * one + d, iy + iw - 4 * one - d, ix + 3 * one + d, iy + iw - 3 * one - d, ac);
+            }
+            fillRect(dc, ix + iw / 2, iy + iw - 4 * one, ix + iw - 2 * one, iy + iw - 3 * one, ac);  // "_"
+        }
+        // Close button: shown on the tab in front and the one under the mouse.
+        const RECT xr = {r.right - xpad - xw, (H - xw) / 2, r.right - xpad, (H - xw) / 2 + xw};
+        if (active || hot) {
+            const bool xhot = hot && gr->hotClose, xheld = gr->pressClose == p && xhot;
+            drawGhostButton(dc, xr, xheld ? BTN_PRESSED : xhot ? BTN_HOT : BTN_NORMAL, g.pal);
+            drawGlyph(dc, glyphBox(xr), GLYPH_CLOSE, xhot ? g.pal.faceText : g.pal.faceDim, 0, false);
+        }
+        gr->tabRc.push_back(r);
+        gr->tabCloseRc.push_back(xr);
+        gr->tabPanels.push_back(p);
+        x += tw + gap;
+    }
+    // The list of all tabs, when they do not fit.
+    if (!IsRectEmpty(&gr->listRc)) {
+        RECT lr = gr->listRc;
+        InflateRect(&lr, -dockPx(4), -dockPx(4));
+        drawGhostButton(dc, lr, gr->listHot ? BTN_HOT : BTN_NORMAL, g.pal);
+        drawGlyph(dc, glyphBox(lr), GLYPH_DOWN, gr->listHot ? g.pal.faceText : g.pal.faceDim, 0, false);
+    }
+    SelectObject(dc, of);
+    BitBlt(wdc, 0, 0, rc.right, H, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, ob);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    // Below the row: whatever the panel's windows leave uncovered.
+    fillRect(wdc, 0, H, rc.right, rc.bottom, g.pal.bg);
+    EndPaint(gr->wnd, &ps);
+}
+
+// The tab at a point of the row (as last painted); null on its empty part.
+DockPanel* groupTabAt(DockGroup* gr, POINT pt, bool* onClose) {
+    for (size_t i = 0; i < gr->tabRc.size(); i++)
+        if (PtInRect(&gr->tabRc[i], pt)) {
+            if (onClose) *onClose = PtInRect(&gr->tabCloseRc[i], pt) != 0;
+            return gr->tabPanels[i];
+        }
+    if (onClose) *onClose = false;
+    return nullptr;
+}
+
+// The ▾ at the end of a full tab row: every tab of the group, the one in front ticked.
+void groupList(DockGroup* gr) {
+    const std::vector<DockPanel*> vis = wantedPanels(gr);
+    DockPanel* front = activePanel(gr);
+    HMENU m = CreatePopupMenu();
+    for (size_t i = 0; i < vis.size(); i++) {
+        std::wstring label = vis[i]->title();
+        if (vis[i]->doc && !vis[i]->doc->path.empty()) label += L"\t" + parentFolder(vis[i]->doc->path);
+        std::wstring safe;
+        for (wchar_t c : label) {
+            if (c == L'&') safe += L'&';
+            safe += c;
+        }
+        AppendMenuW(m, MF_STRING | (vis[i] == front ? MF_CHECKED : 0), (UINT)(i + 1), safe.c_str());
+    }
+    themeOwnerDrawPopup(m);
+    themePopupColors(m, g.pal);
+    POINT pt = {gr->listRc.right, gr->listRc.bottom};
+    ClientToScreen(gr->wnd, &pt);
+    const UINT cmd = (UINT)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_NONOTIFY, pt.x, pt.y, g.frame, nullptr);
+    themeReleasePopup(m);
+    DestroyMenu(m);
+    if (cmd >= 1 && cmd <= vis.size()) dockShowPanel(vis[cmd - 1]);
+}
+
+void floatGroupNow(DockGroup* gr);
+
+// Right-click on the tab of a built-in panel.
+void panelTabMenu(DockGroup* gr, DockPanel* p, POINT screen) {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, 1, L"&Close");
+    AppendMenuW(m, MF_STRING, 2, L"&Float");
+    themeOwnerDrawPopup(m);
+    themePopupColors(m, g.pal);
+    const UINT cmd = (UINT)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, screen.x, screen.y, g.frame, nullptr);
+    themeReleasePopup(m);
+    DestroyMenu(m);
+    if (cmd == 1) {
+        if (p->close) p->close();
+    } else if (cmd == 2) {
+        if (p->group == gr) {
+            dockShowPanel(p);
+            floatGroupNow(gr);
+        }
+    }
+}
+
+// ---- dragging tabs, groups and floating windows, with the dock guides
 
 struct DockDrag {
-    DockGroup* gr = nullptr;   // what is being moved
-    DockPanel* tab = nullptr;  // a tab pressed (it leaves its group when dragged)
+    DockGroup* src = nullptr;   // the group whose tab row was pressed
+    DockPanel* tab = nullptr;   // the tab pressed (null: the empty part of the row, which is the whole group)
+    DockRoot* root = nullptr;   // the floating window being moved (once the drag is on, or pressed on its title bar)
     HWND capture = nullptr;
-    POINT start = {};          // screen
-    POINT grab = {};           // where in the caption it is held
+    POINT start = {};           // screen
+    POINT grab = {};            // where it is held: in the group at first, in the floating window once it moves
     bool active = false;
-    int kind = 0;              // target: 0 none, 1 an edge, 2 a group's tabs, 3 before / 4 after a group
+    int kind = 0;               // target: 0 none, 1 an edge of a window, 2 a group's tabs, 3 a side of a group, 5 an empty window
     int side = 0;
+    DockRoot* targetRoot = nullptr;
     DockGroup* target = nullptr;
-    RECT preview = {};         // screen
+    RECT preview = {};          // screen
     int hotGuide = -1;
     HWND overlay = nullptr;
 };
 DockDrag g_dd;
 bool g_ddReparenting = false;  // capture moves while a group changes windows
+
+void dragReset() {
+    const HWND ov = g_dd.overlay;
+    g_dd = DockDrag();
+    g_dd.overlay = ov;
+}
 
 struct Guide {
     RECT rc;  // screen
@@ -12207,66 +12786,80 @@ struct Guide {
     int icon;  // 0..3 a side, 4 tabs
 };
 
-std::vector<Guide> dockGuides(POINT pt) {
+// The window of ours under a point, the one being dragged aside; front to back.
+DockRoot* rootUnder(POINT pt, const DockRoot* except) {
+    for (HWND w = GetTopWindow(nullptr); w; w = GetWindow(w, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(w) || IsIconic(w)) continue;
+        DockRoot* r = rootOfHost(w);
+        if (!r || r == except) continue;
+        RECT wr;
+        GetWindowRect(w, &wr);
+        if (PtInRect(&wr, pt)) return r;
+    }
+    return nullptr;
+}
+
+std::vector<Guide> dockGuides(DockRoot* over, POINT pt) {
     std::vector<Guide> v;
-    RECT a = D.area;
-    MapWindowPoints(g.frame, nullptr, (POINT*)&a, 2);
-    const int G = MulDiv(30, g.dpi, 96), m = MulDiv(12, g.dpi, 96);
+    RECT a = over->area;
+    MapWindowPoints(over->host, nullptr, (POINT*)&a, 2);
+    const int G = dockPx(30), m = dockPx(12);
     const int cx = (a.left + a.right) / 2, cy = (a.top + a.bottom) / 2;
+    if (!over->node || !nodeVisible(over->node.get())) {  // nothing in it yet: it takes all of it
+        v.push_back({{cx - G / 2, cy - G / 2, cx + G / 2, cy + G / 2}, 5, 0, nullptr, 4});
+        return v;
+    }
+    // The edges of the whole window.
     v.push_back({{a.left + m, cy - G / 2, a.left + m + G, cy + G / 2}, 1, DS_LEFT, nullptr, DS_LEFT});
     v.push_back({{a.right - m - G, cy - G / 2, a.right - m, cy + G / 2}, 1, DS_RIGHT, nullptr, DS_RIGHT});
     v.push_back({{cx - G / 2, a.top + m, cx + G / 2, a.top + m + G}, 1, DS_TOP, nullptr, DS_TOP});
     v.push_back({{cx - G / 2, a.bottom - m - G, cx + G / 2, a.bottom - m}, 1, DS_BOTTOM, nullptr, DS_BOTTOM});
-    // Over a docked group: into it as a tab, or before / after it on its side.
-    for (int s = 0; s < 4; s++)
-        for (DockGroup* gr : D.sides[s]) {
-            if (gr == g_dd.gr || !IsWindowVisible(gr->wnd)) continue;
-            RECT r;
-            GetWindowRect(gr->wnd, &r);
-            if (!PtInRect(&r, pt)) continue;
-            const int gx = (r.left + r.right) / 2, gy = (r.top + r.bottom) / 2, d = G + MulDiv(4, g.dpi, 96);
-            v.push_back({{gx - G / 2, gy - G / 2, gx + G / 2, gy + G / 2}, 2, s, gr, 4});
-            const bool stacked = s == DS_LEFT || s == DS_RIGHT;
-            if (stacked) {
-                v.push_back({{gx - G / 2, gy - d - G / 2, gx + G / 2, gy - d + G / 2}, 3, s, gr, DS_TOP});
-                v.push_back({{gx - G / 2, gy + d - G / 2, gx + G / 2, gy + d + G / 2}, 4, s, gr, DS_BOTTOM});
-            } else {
-                v.push_back({{gx - d - G / 2, gy - G / 2, gx - d + G / 2, gy + G / 2}, 3, s, gr, DS_LEFT});
-                v.push_back({{gx + d - G / 2, gy - G / 2, gx + d + G / 2, gy + G / 2}, 4, s, gr, DS_RIGHT});
-            }
-        }
+    // The group under the mouse: as one more tab of it, or on one of its four sides.
+    DockGroup* under = nullptr;
+    eachGroup(over->node.get(), [&](DockGroup* gr) {
+        RECT r;
+        if (IsWindowVisible(gr->wnd) && GetWindowRect(gr->wnd, &r) && PtInRect(&r, pt)) under = gr;
+    });
+    if (under) {
+        RECT r;
+        GetWindowRect(under->wnd, &r);
+        const int gx = (r.left + r.right) / 2, gy = (r.top + r.bottom) / 2, d = G + dockPx(4);
+        v.push_back({{gx - G / 2, gy - G / 2, gx + G / 2, gy + G / 2}, 2, 0, under, 4});
+        v.push_back({{gx - d - G / 2, gy - G / 2, gx - d + G / 2, gy + G / 2}, 3, DS_LEFT, under, DS_LEFT});
+        v.push_back({{gx + d - G / 2, gy - G / 2, gx + d + G / 2, gy + G / 2}, 3, DS_RIGHT, under, DS_RIGHT});
+        v.push_back({{gx - G / 2, gy - d - G / 2, gx + G / 2, gy - d + G / 2}, 3, DS_TOP, under, DS_TOP});
+        v.push_back({{gx - G / 2, gy + d - G / 2, gx + G / 2, gy + d + G / 2}, 3, DS_BOTTOM, under, DS_BOTTOM});
+    }
     return v;
 }
 
-RECT previewFor(const Guide& gd) {
-    RECT a = D.area;
-    MapWindowPoints(g.frame, nullptr, (POINT*)&a, 2);
-    const int w = a.right - a.left, h = a.bottom - a.top;
-    if (gd.kind == 1) {
-        const double f = std::clamp(D.size[gd.side], 0.1, 0.5);
-        switch (gd.side) {
-        case DS_LEFT: return {a.left, a.top, a.left + (int)(w * f), a.bottom};
-        case DS_RIGHT: return {a.right - (int)(w * f), a.top, a.right, a.bottom};
-        case DS_TOP: return {a.left, a.top, a.right, a.top + (int)(h * f)};
-        default: return {a.left, a.bottom - (int)(h * f), a.right, a.bottom};
-        }
-    }
-    RECT r;
-    GetWindowRect(gd.gr->wnd, &r);
+// Where what is dragged would land.
+RECT previewFor(DockRoot* over, const Guide& gd) {
+    RECT a = over->area;
+    MapWindowPoints(over->host, nullptr, (POINT*)&a, 2);
+    if (gd.kind == 5) return a;
+    RECT r = a;
+    if (gd.kind != 1 && gd.gr) GetWindowRect(gd.gr->wnd, &r);
     if (gd.kind == 2) return r;
-    const bool stacked = gd.side == DS_LEFT || gd.side == DS_RIGHT;
-    if (stacked) {
-        const int my = (r.top + r.bottom) / 2;
-        return gd.kind == 3 ? RECT{r.left, r.top, r.right, my} : RECT{r.left, my, r.right, r.bottom};
+    const int w = r.right - r.left, h = r.bottom - r.top;
+    const double f = gd.kind == 1 ? 0.25 : 0.5;
+    switch (gd.side) {
+    case DS_LEFT: return {r.left, r.top, r.left + (int)(w * f), r.bottom};
+    case DS_RIGHT: return {r.right - (int)(w * f), r.top, r.right, r.bottom};
+    case DS_TOP: return {r.left, r.top, r.right, r.top + (int)(h * f)};
+    default: return {r.left, r.bottom - (int)(h * f), r.right, r.bottom};
     }
-    const int mx = (r.left + r.right) / 2;
-    return gd.kind == 3 ? RECT{r.left, r.top, mx, r.bottom} : RECT{mx, r.top, r.right, r.bottom};
 }
 
-// The guides and the preview, drawn into a see-through window over the frame.
-void paintOverlay(const std::vector<Guide>& guides) {
+// The guides and the preview, drawn into a see-through window over the window they belong to.
+void paintOverlay(DockRoot* over, const std::vector<Guide>& guides) {
+    if (!g_dd.overlay) return;
+    if (!over || !over->host) {
+        ShowWindow(g_dd.overlay, SW_HIDE);
+        return;
+    }
     RECT fr;
-    GetWindowRect(g.frame, &fr);
+    GetWindowRect(over->host, &fr);
     const int W = fr.right - fr.left, H = fr.bottom - fr.top;
     if (W <= 0 || H <= 0) return;
     BITMAPINFO bi = {};
@@ -12300,13 +12893,13 @@ void paintOverlay(const std::vector<Guide>& guides) {
     if (g_dd.kind) {
         fill(g_dd.preview, g.pal.accent, 70);
         RECT p = g_dd.preview;
-        const int b = MulDiv(2, g.dpi, 96);
+        const int b = dockPx(2);
         fill({p.left, p.top, p.right, p.top + b}, g.pal.accent, 220);
         fill({p.left, p.bottom - b, p.right, p.bottom}, g.pal.accent, 220);
         fill({p.left, p.top, p.left + b, p.bottom}, g.pal.accent, 220);
         fill({p.right - b, p.top, p.right, p.bottom}, g.pal.accent, 220);
     }
-    const int one = std::max(1, MulDiv(1, g.dpi, 96));
+    const int one = std::max(1, dockPx(1));
     for (size_t i = 0; i < guides.size(); i++) {
         const Guide& gd = guides[i];
         const bool hot = (int)i == g_dd.hotGuide;
@@ -12316,7 +12909,7 @@ void paintOverlay(const std::vector<Guide>& guides) {
         fill(r, hot ? g.pal.hot : g.pal.face, 245);
         // A small window with the part it docks to filled in.
         RECT w = r;
-        InflateRect(&w, -MulDiv(6, g.dpi, 96), -MulDiv(6, g.dpi, 96));
+        InflateRect(&w, -dockPx(6), -dockPx(6));
         fill(w, g.pal.faceText, 255);
         RECT in = w;
         InflateRect(&in, -one, -one);
@@ -12328,7 +12921,7 @@ void paintOverlay(const std::vector<Guide>& guides) {
         case DS_RIGHT: part.left = part.right - q; break;
         case DS_TOP: part.bottom = part.top + q; break;
         case DS_BOTTOM: part.top = part.bottom - q; break;
-        default: InflateRect(&part, -MulDiv(3, g.dpi, 96), -MulDiv(3, g.dpi, 96)); break;
+        default: InflateRect(&part, -dockPx(3), -dockPx(3)); break;
         }
         fill(part, g.pal.accent, 255);
     }
@@ -12337,6 +12930,8 @@ void paintOverlay(const std::vector<Guide>& guides) {
     SIZE sz = {W, H};
     BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
     UpdateLayeredWindow(g_dd.overlay, sdc, &dst, &sz, mdc, &src, 0, &bf, ULW_ALPHA);
+    if (!IsWindowVisible(g_dd.overlay)) ShowWindow(g_dd.overlay, SW_SHOWNA);
+    SetWindowPos(g_dd.overlay, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     SelectObject(mdc, ob);
     DeleteObject(bmp);
     DeleteDC(mdc);
@@ -12344,192 +12939,166 @@ void paintOverlay(const std::vector<Guide>& guides) {
 }
 
 void dragMove(POINT scr) {
-    DockGroup* gr = g_dd.gr;
-    if (!gr || !gr->floatWnd) return;
+    DockRoot* r = g_dd.root;
+    if (!r || !r->host) return;
     RECT wr;
-    GetWindowRect(gr->floatWnd, &wr);
+    GetWindowRect(r->host, &wr);
     // Keep the point that was grabbed under the mouse. It is measured from the
     // top left of the content, which sits this far inside the window.
     POINT org = {0, 0};
-    ClientToScreen(gr->floatWnd, &org);
-    SetWindowPos(gr->floatWnd, nullptr, scr.x - g_dd.grab.x + (wr.left - org.x), scr.y - g_dd.grab.y + (wr.top - org.y), 0, 0,
+    ClientToScreen(r->host, &org);
+    SetWindowPos(r->host, nullptr, scr.x - g_dd.grab.x + (wr.left - org.x), scr.y - g_dd.grab.y + (wr.top - org.y), 0, 0,
                  SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    auto guides = dockGuides(scr);
+    DockRoot* over = rootUnder(scr, r);
+    std::vector<Guide> guides;
+    if (over) guides = dockGuides(over, scr);
     int hot = -1;
     for (size_t i = 0; i < guides.size(); i++)
         if (PtInRect(&guides[i].rc, scr)) hot = (int)i;
     g_dd.hotGuide = hot;
     g_dd.kind = hot >= 0 ? guides[(size_t)hot].kind : 0;
+    g_dd.targetRoot = over;
+    g_dd.target = nullptr;
     if (hot >= 0) {
         g_dd.side = guides[(size_t)hot].side;
         g_dd.target = guides[(size_t)hot].gr;
-        g_dd.preview = previewFor(guides[(size_t)hot]);
+        g_dd.preview = previewFor(over, guides[(size_t)hot]);
     }
-    paintOverlay(guides);
+    paintOverlay(over, guides);
 }
 
-// The drag passed the threshold: what is dragged floats, the guides appear.
+// The drag passed the threshold: what is dragged floats in a window that
+// follows the mouse, and the guides appear.
 void dragBegin(POINT scr) {
-    DockGroup* gr = g_dd.gr;
-    const bool tear = g_dd.tab && wantedPanels(gr).size() > 1;
-    // A window that floats already (held by its title bar) only starts to move.
-    if (tear || gr->side != DS_FLOAT || !gr->floatWnd) {
-        RECT cur;
-        GetWindowRect(gr->wnd, &cur);
-        const int w = std::min<int>(cur.right - cur.left, MulDiv(900, g.dpi, 96)),
-                  h = std::min<int>(cur.bottom - cur.top, MulDiv(600, g.dpi, 96));
-        if (tear) {
-            // A tab torn out of its group: a group of its own.
-            DockPanel* p = g_dd.tab;
-            detachPanel(p);
-            DockGroup* ng = newGroup(DS_FLOAT);
-            attachPanel(p, ng);
-            gr = g_dd.gr = ng;
-            g_dd.grab.x = std::min<LONG>(g_dd.grab.x, w / 2);
+    if (!g_dd.root) {
+        DockGroup* gr = g_dd.src;
+        if (!gr || !gr->node) return;
+        DockRoot* from = rootOf(gr->node);
+        const bool tear = g_dd.tab && wantedPanels(gr).size() > 1;
+        if (!tear && from && from != &D.main && from->node.get() == gr->node) {
+            // All there is in its floating window: the window only starts to move.
+            MapWindowPoints(gr->wnd, from->host, &g_dd.grab, 1);
+            g_dd.root = from;
+        } else {
+            RECT cur;
+            GetWindowRect(gr->wnd, &cur);
+            const int w = std::clamp((int)(cur.right - cur.left), dockPx(260), dockPx(900)),
+                      h = std::clamp((int)(cur.bottom - cur.top), dockPx(180), dockPx(600));
+            g_dd.grab.x = std::min<LONG>(g_dd.grab.x, tear ? w / 2 : w - dockPx(40));
+            RECT bar = {0, 0, 0, 0};  // how far the frame and the title bar reach beyond the content
+            AdjustWindowRectEx(&bar, kFloatStyle, FALSE, kFloatEx);
+            g_dd.grab.y = bar.top / 2;  // the new window is held by its title bar
+            RECT adj = {0, 0, w, h};
+            AdjustWindowRectEx(&adj, kFloatStyle, FALSE, kFloatEx);
+            RECT fr = {scr.x - g_dd.grab.x + adj.left, scr.y - g_dd.grab.y + adj.top, 0, 0};
+            fr.right = fr.left + (adj.right - adj.left);
+            fr.bottom = fr.top + (adj.bottom - adj.top);
+            g_ddReparenting = true;
+            DockRoot* nr = newFloat(fr);
+            if (tear) {
+                // A tab torn out of its group: a group of its own.
+                DockPanel* p = g_dd.tab;
+                std::unique_ptr<DockNode> leaf = newLeaf(nr->host);
+                DockGroup* ng = leaf->group.get();
+                detachPanel(p);
+                attachPanel(p, ng);
+                nr->node = std::move(leaf);
+                if (p->doc && p->doc == g.d) docCurrent(nullptr);
+            } else {
+                std::unique_ptr<DockNode> leaf = takeNode(gr->node);
+                if (leaf) {
+                    adoptNode(nr, leaf.get());
+                    nr->node = std::move(leaf);
+                }
+                dropRootIfEmpty(from);
+            }
+            g_dd.root = nr;
+            layoutFrame();
+            g_ddReparenting = false;
         }
-        g_dd.grab.x = std::min<LONG>(g_dd.grab.x, w - MulDiv(40, g.dpi, 96));
-        RECT bar = {0, 0, 0, 0};  // how far the frame and the title bar reach beyond the content
-        AdjustWindowRectEx(&bar, kFloatStyle, FALSE, kFloatEx);
-        g_dd.grab.y = bar.top / 2;  // the new window is held by its title bar
-        RECT adj = {0, 0, w, h};
-        AdjustWindowRectEx(&adj, kFloatStyle, FALSE, kFloatEx);
-        RECT fr = {scr.x - g_dd.grab.x + adj.left, scr.y - g_dd.grab.y + adj.top, 0, 0};
-        fr.right = fr.left + (adj.right - adj.left);
-        fr.bottom = fr.top + (adj.bottom - adj.top);
-        g_ddReparenting = true;
-        floatGroup(gr, fr);
-        layoutFrame();
-        g_ddReparenting = false;
     }
     g_dd.active = true;
     if (!g_dd.overlay)
         g_dd.overlay = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, kDockOverlayClass, L"",
                                        WS_POPUP, 0, 0, 0, 0, g.frame, nullptr, g.inst, nullptr);
-    ShowWindow(g_dd.overlay, SW_SHOWNA);
-    SetWindowPos(g_dd.overlay, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    SetCapture(g_dd.capture);
+    if (g_dd.capture) SetCapture(g_dd.capture);
     dragMove(scr);
 }
 
-void saveDock();
+// Everything of a subtree becomes tabs of `dst`; `front`, if it is among them, ends up in front.
+void mergeInto(DockGroup* dst, std::unique_ptr<DockNode> n, DockPanel* front) {
+    std::vector<DockPanel*> moving;
+    eachGroup(n.get(), [&](DockGroup* gr) {
+        for (DockPanel* p : gr->panels) moving.push_back(p);
+        gr->panels.clear();
+    });
+    for (DockPanel* p : moving) {
+        p->group = nullptr;
+        attachPanel(p, dst);
+    }
+    for (size_t i = 0; i < dst->panels.size(); i++)
+        if (dst->panels[i] == front) dst->active = (int)i;
+    freeNode(std::move(n));
+}
 
 void dragEnd(bool drop) {
     if (g_dd.overlay) ShowWindow(g_dd.overlay, SW_HIDE);
-    DockGroup* gr = g_dd.gr;
-    if (g_dd.active && drop && gr && g_dd.kind) {
-        if (g_dd.kind == 1) {
-            dockGroupTo(gr, g_dd.side, -1);
-        } else if (g_dd.kind == 2 && g_dd.target) {
-            mergeGroup(gr, g_dd.target);
-        } else if (g_dd.target) {
-            auto& v = D.sides[g_dd.target->side];
-            int at = (int)(std::find(v.begin(), v.end(), g_dd.target) - v.begin());
-            if (g_dd.kind == 4) at++;
-            gr->weight = g_dd.target->weight;
-            dockGroupTo(gr, g_dd.target->side, at);
-        }
-    } else if (g_dd.active && gr && gr->floatWnd) {
-        GetWindowRect(gr->floatWnd, &gr->floatRect);
-    }
-    const bool was = g_dd.active;
-    g_dd.gr = nullptr;
-    g_dd.tab = nullptr;
-    g_dd.active = false;
-    g_dd.kind = 0;
-    if (was) {
+    const DockDrag dd = g_dd;
+    dragReset();
+    if (!dd.active) return;
+    DockRoot* src = dd.root;
+    // (The windows are the ones the last move saw: nothing was closed in between.)
+    if (drop && dd.kind && src && src->node && dd.targetRoot && dd.targetRoot != src) {
+        DockPanel* front = nullptr;  // what the user had hold of stays in front
+        eachGroup(src->node.get(), [&](DockGroup* gr) {
+            if (!front) front = activePanel(gr);
+        });
+        std::unique_ptr<DockNode> n = std::move(src->node);
+        n->parent = nullptr;
+        if (dd.kind == 2 && dd.target) mergeInto(dd.target, std::move(n), front);
+        else if (dd.kind == 3 && dd.target) insertBeside(dd.target->node, dd.side, std::move(n));
+        else if (dd.kind == 1) insertAtEdge(dd.targetRoot, dd.side, std::move(n));
+        else insertAtEdge(dd.targetRoot, DS_LEFT, std::move(n), 0.5);
+        destroyRoot(src);
         layoutFrame();
-        saveDock();
-    }
-}
-
-// Double click on a caption: float it, or dock it back where it was.
-void toggleFloat(DockGroup* gr) {
-    if (gr->side == DS_FLOAT) {
-        if (gr->floatWnd) GetWindowRect(gr->floatWnd, &gr->floatRect);
-        dockGroupTo(gr, gr->lastSide, -1);
-    } else {
-        RECT r;
-        GetWindowRect(gr->wnd, &r);
-        if (!IsRectEmpty(&gr->floatRect)) r = gr->floatRect;
-        else OffsetRect(&r, MulDiv(40, g.dpi, 96), MulDiv(40, g.dpi, 96));
-        floatGroup(gr, r);
+        if (front && front->group) dockShowPanel(front);
+    } else if (src && src->host) {
+        GetWindowRect(src->host, &src->floatRect);
+        if (DockGroup* gr = firstVisibleGroup(src)) {  // dropped where it floats: it is used there
+            SetForegroundWindow(src->host);
+            if (DockPanel* p = activePanel(gr)) dockShowPanel(p);
+        }
     }
     layoutFrame();
     saveDock();
 }
 
-// ---- the group window: caption with the panel's name and ×, tabs below
-
-void paintGroup(DockGroup* gr) {
-    PAINTSTRUCT ps;
-    HDC wdc = BeginPaint(gr->wnd, &ps);
-    RECT rc;
-    GetClientRect(gr->wnd, &rc);
-    HDC dc = CreateCompatibleDC(wdc);
-    HBITMAP bmp = CreateCompatibleBitmap(wdc, std::max(1, (int)rc.right), std::max(1, (int)rc.bottom));
-    HGDIOBJ ob = SelectObject(dc, bmp);
-    fillRect(dc, 0, 0, rc.right, rc.bottom, g.pal.bg);
-    HGDIOBJ of = SelectObject(dc, g.uiFont);
-    SetBkMode(dc, TRANSPARENT);
-    const int ch = dockCapH(), pad = MulDiv(8, g.dpi, 96);
-    HWND f = GetFocus();
-    const bool focused = f && (f == gr->wnd || IsChild(gr->wnd, f));
+// Floats a docked group where it is (double click on the empty part of its tab row).
+void floatGroupNow(DockGroup* gr) {
+    DockRoot* from = rootOf(gr->node);
+    if (!from || (from != &D.main && from->node.get() == gr->node)) return;  // floats alone already
+    RECT r;
+    GetWindowRect(gr->wnd, &r);
+    OffsetRect(&r, dockPx(40), dockPx(40));
+    AdjustWindowRectEx(&r, kFloatStyle, FALSE, kFloatEx);
     DockPanel* front = activePanel(gr);
-    gr->closeRc = {};
-    if (gr->side != DS_FLOAT) {  // (a floating group has the window's title bar instead)
-        // Caption: the accent line marks the group with the keyboard focus.
-        fillRect(dc, 0, 0, rc.right, ch, g.pal.face);
-        fillRect(dc, 0, ch - 1, rc.right, ch, g.pal.border);
-        if (focused) fillRect(dc, 0, 0, rc.right, MulDiv(2, g.dpi, 96), g.pal.accent);
-        const int xs = ch - MulDiv(4, g.dpi, 96);  // the close button: the same box as on a tab
-        gr->closeRc = {rc.right - pad / 2 - xs, (ch - xs) / 2, rc.right - pad / 2, (ch - xs) / 2 + xs};
-        if (front) {
-            std::wstring t = front->title();
-            RECT tr = {pad, 0, gr->closeRc.left - pad / 2, ch};
-            SetTextColor(dc, g.pal.faceText);
-            DrawTextW(dc, t.c_str(), (int)t.size(), &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-        }
-        drawGhostButton(dc, gr->closeRc, gr->hot == 1 ? BTN_HOT : BTN_NORMAL, g.pal);
-        drawGlyph(dc, glyphBox(gr->closeRc), GLYPH_CLOSE, gr->hot == 1 ? g.pal.faceText : g.pal.faceDim, 0, false);
+    DockRoot* nr = newFloat(r);
+    std::unique_ptr<DockNode> leaf = takeNode(gr->node);
+    if (leaf) {
+        adoptNode(nr, leaf.get());
+        nr->node = std::move(leaf);
     }
-    // Tabs, when it holds more than one panel.
-    auto vis = wantedPanels(gr);
-    gr->tabRc.clear();
-    gr->tabPanels.clear();
-    if (vis.size() > 1) {
-        const int th = dockTabH(), y0 = rc.bottom - th;
-        fillRect(dc, 0, y0, rc.right, rc.bottom, g.pal.face);
-        fillRect(dc, 0, y0, rc.right, y0 + 1, g.pal.border);
-        int x = 0;
-        for (size_t i = 0; i < vis.size(); i++) {
-            std::wstring t = vis[i]->title();
-            SIZE sz = {};
-            GetTextExtentPoint32W(dc, t.c_str(), (int)t.size(), &sz);
-            const int w = std::min<int>(sz.cx + 2 * pad, std::max(MulDiv(60, g.dpi, 96), (int)rc.right / (int)vis.size()));
-            RECT r = {x, y0, x + w, rc.bottom};
-            const bool on = vis[i] == front, hot = gr->hot == 2 + (int)i;
-            fillRect(dc, r.left, r.top + (on ? 0 : 1), r.right, r.bottom, on ? g.pal.bg : hot ? g.pal.hot : g.pal.face);
-            if (on) fillRect(dc, r.left, r.bottom - MulDiv(2, g.dpi, 96), r.right, r.bottom, g.pal.accent);
-            SetTextColor(dc, on ? g.pal.fg : g.pal.faceDim);
-            RECT tr = {r.left + pad, r.top, r.right - pad / 2, r.bottom};
-            DrawTextW(dc, t.c_str(), (int)t.size(), &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-            gr->tabRc.push_back(r);
-            gr->tabPanels.push_back(vis[i]);
-            x += w + MulDiv(1, g.dpi, 96);
-        }
-    }
-    SelectObject(dc, of);
-    BitBlt(wdc, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, ob);
-    DeleteObject(bmp);
-    DeleteDC(dc);
-    EndPaint(gr->wnd, &ps);
+    dropRootIfEmpty(from);
+    layoutFrame();
+    SetForegroundWindow(nr->host);
+    if (front && front->group) dockShowPanel(front);
+    saveDock();
 }
 
 LRESULT CALLBACK dockGroupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     DockGroup* gr = (DockGroup*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     switch (msg) {
-    // What the panels' controls tell their parent goes to the frame, as before.
+    // What the panels' controls tell their parent goes to the editor's window, as before.
     case WM_NOTIFY:
     case WM_COMMAND:
     case WM_CTLCOLOREDIT:
@@ -12547,7 +13116,7 @@ LRESULT CALLBACK dockGroupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE: {
         if (!gr) return 0;
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (g_dd.capture && (wp & MK_LBUTTON) && (g_dd.gr || g_dd.tab)) {
+        if (g_dd.capture == hwnd && (wp & MK_LBUTTON)) {
             POINT scr = pt;
             ClientToScreen(hwnd, &scr);
             if (!g_dd.active) {
@@ -12559,11 +13128,13 @@ LRESULT CALLBACK dockGroupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        int hot = PtInRect(&gr->closeRc, pt) ? 1 : 0;
-        for (size_t i = 0; i < gr->tabRc.size(); i++)
-            if (PtInRect(&gr->tabRc[i], pt)) hot = 2 + (int)i;
-        if (hot != gr->hot) {
+        bool onX = false;
+        DockPanel* hot = groupTabAt(gr, pt, &onX);
+        const bool list = PtInRect(&gr->listRc, pt) != 0;
+        if (hot != gr->hot || onX != gr->hotClose || list != gr->listHot) {
             gr->hot = hot;
+            gr->hotClose = onX;
+            gr->listHot = list;
             InvalidateRect(hwnd, nullptr, FALSE);
             TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
             TrackMouseEvent(&tme);
@@ -12571,62 +13142,94 @@ LRESULT CALLBACK dockGroupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_MOUSELEAVE:
-        if (gr && gr->hot) {
-            gr->hot = 0;
+        if (gr && (gr->hot || gr->listHot)) {
+            gr->hot = nullptr;
+            gr->hotClose = gr->listHot = false;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
     case WM_LBUTTONDOWN: {
         if (!gr) return 0;
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (PtInRect(&gr->closeRc, pt)) {
-            if (DockPanel* p = activePanel(gr)) p->close();
+        if (pt.y >= groupTabH(gr)) return 0;
+        if (PtInRect(&gr->listRc, pt)) {
+            groupList(gr);
             return 0;
         }
-        DockPanel* tab = nullptr;
-        for (size_t i = 0; i < gr->tabRc.size(); i++)
-            if (PtInRect(&gr->tabRc[i], pt)) tab = gr->tabPanels[i];
-        if (tab) {  // a tab: to the front, and it can be dragged out
-            for (size_t i = 0; i < gr->panels.size(); i++)
-                if (gr->panels[i] == tab) gr->active = (int)i;
-            groupLayout(gr);
-        } else if (pt.y >= groupCapH(gr)) {
+        bool onX = false;
+        DockPanel* tab = groupTabAt(gr, pt, &onX);
+        if (tab && onX) {  // the ×: closes when the button comes up on it
+            gr->pressClose = tab;
+            SetCapture(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        // The caption (or a tab): maybe the start of a drag.
-        g_dd = DockDrag{nullptr, nullptr, nullptr, {}, {}, false, 0, 0, nullptr, {}, -1, g_dd.overlay};
-        g_dd.gr = gr;
+        // A tab comes to the front; the empty part of the row stands for the group.
+        if (tab) dockShowPanel(tab);
+        else groupFocus(gr);
+        if (!IsWindow(hwnd) || (DockGroup*)GetWindowLongPtrW(hwnd, GWLP_USERDATA) != gr) return 0;
+        // And either may be the start of a drag.
+        dragReset();
+        g_dd.src = gr;
         g_dd.tab = tab;
         g_dd.capture = hwnd;
         GetCursorPos(&g_dd.start);
-        g_dd.grab = tab ? POINT{pt.x - gr->tabRc.front().left, dockCapH() / 2} : pt;
+        g_dd.grab = pt;
         SetCapture(hwnd);
-        if (DockPanel* p = activePanel(gr)) {  // the click also puts the keyboard there
-            auto w = p->windows();
-            for (HWND x : w)
-                if (IsWindowVisible(x)) {
-                    SetFocus(x);
-                    break;
-                }
-        }
         return 0;
     }
-    case WM_LBUTTONUP:
+    case WM_LBUTTONUP: {
+        if (gr && gr->pressClose) {
+            DockPanel* p = gr->pressClose;
+            gr->pressClose = nullptr;
+            POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            bool onX = false;
+            const bool same = groupTabAt(gr, pt, &onX) == p && onX;
+            ReleaseCapture();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            if (same && p->close) p->close();  // (the group may be gone after this)
+            return 0;
+        }
         if (g_dd.capture == hwnd) {
             g_dd.capture = nullptr;
             ReleaseCapture();
             dragEnd(true);
         }
         return 0;
+    }
     case WM_CAPTURECHANGED:
+        if (gr && gr->pressClose && (HWND)lp != hwnd) {
+            gr->pressClose = nullptr;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         if (g_dd.capture == hwnd && (HWND)lp != hwnd && !g_ddReparenting) {
             g_dd.capture = nullptr;
             dragEnd(true);
         }
         return 0;
-    case WM_LBUTTONDBLCLK: {
+    case WM_MBUTTONUP: {  // middle click on a tab closes it
+        if (!gr) return 0;
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (gr && pt.y < groupCapH(gr) && !PtInRect(&gr->closeRc, pt)) toggleFloat(gr);
+        if (DockPanel* p = groupTabAt(gr, pt, nullptr))
+            if (p->close) p->close();
+        return 0;
+    }
+    case WM_RBUTTONUP: {
+        if (!gr) return 0;
+        POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (pt.y >= groupTabH(gr)) return 0;
+        POINT sp = pt;
+        ClientToScreen(hwnd, &sp);
+        DockPanel* p = groupTabAt(gr, pt, nullptr);
+        if (p && p->doc) showTabMenu(tabIndex(p->doc), sp);
+        else if (p) panelTabMenu(gr, p, sp);
+        else if (groupTabH(gr) >= stripH()) showTabMenu(-1, sp);  // the empty part of a row of files
+        return 0;
+    }
+    case WM_LBUTTONDBLCLK: {
+        if (!gr) return 0;
+        POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (pt.y < groupTabH(gr) && !groupTabAt(gr, pt, nullptr) && !PtInRect(&gr->listRc, pt)) floatGroupNow(gr);
         return 0;
     }
     case WM_KEYDOWN:
@@ -12639,32 +13242,44 @@ LRESULT CALLBACK dockGroupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-// A floating group's window: an ordinary window around the group. We move it
+// A floating window: an ordinary window around a tree of groups. We move it
 // ourselves when it is dragged by its title bar, so that it can be dropped on
 // a dock guide.
 LRESULT CALLBACK dockFloatProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    DockGroup* gr = (DockGroup*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    DockRoot* root = (DockRoot*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     switch (msg) {
     case WM_NOTIFY:
     case WM_COMMAND: return SendMessageW(g.frame, msg, wp, lp);
     case WM_ERASEBKGND: return 1;
-    case WM_GETMINMAXINFO: {
-        MINMAXINFO* mm = (MINMAXINFO*)lp;
-        mm->ptMinTrackSize.x = MulDiv(260, g.dpi, 96);
-        mm->ptMinTrackSize.y = MulDiv(160, g.dpi, 96);
+    case WM_PAINT: {  // (the groups and dividers cover it; this is for the moments between)
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        fillRect(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right, ps.rcPaint.bottom, g.pal.face);
+        EndPaint(hwnd, &ps);
         return 0;
     }
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO* mm = (MINMAXINFO*)lp;
+        mm->ptMinTrackSize.x = dockPx(260);
+        mm->ptMinTrackSize.y = dockPx(160);
+        return 0;
+    }
+    case WM_SIZE:
+        if (root && root->host == hwnd && wp != SIZE_MINIMIZED) layoutRoot(root);
+        return 0;
     case WM_NCLBUTTONDOWN:
-        if (wp == HTCAPTION && gr && gr->wnd && !IsZoomed(hwnd) && !IsIconic(hwnd)) {
+        if (wp == HTCAPTION && root && root->node && !IsZoomed(hwnd) && !IsIconic(hwnd)) {
+            DockGroup* any = firstVisibleGroup(root);
+            if (!any) break;
             POINT scr = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             POINT grab = scr;
             ScreenToClient(hwnd, &grab);  // above the content: y is negative
-            g_dd = DockDrag{nullptr, nullptr, nullptr, {}, {}, false, 0, 0, nullptr, {}, -1, g_dd.overlay};
-            g_dd.gr = gr;
-            g_dd.capture = gr->wnd;
+            dragReset();
+            g_dd.root = root;
+            g_dd.capture = any->wnd;
             g_dd.start = scr;
             g_dd.grab = grab;
-            SetCapture(gr->wnd);
+            SetCapture(any->wnd);
             return 0;
         }
         break;
@@ -12680,31 +13295,60 @@ LRESULT CALLBACK dockFloatProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetFocus(f);
             return 0;
         }
-        HWND to = nullptr;
-        if (gr)
-            if (DockPanel* p = activePanel(gr))
-                for (HWND x : p->windows())
-                    if (IsWindowVisible(x)) to = x;  // the last one: the content, below any search bar
-        if (to) SetFocus(to);
+        if (root)
+            if (DockGroup* gr = firstVisibleGroup(root)) {
+                DockPanel* p = activePanel(gr);
+                if (p && p->doc && p->doc != g.d) dockShowPanel(p);
+                else groupFocus(gr);
+            }
         return 0;
     }
     case WM_ENABLE: enableOurWindows(hwnd, wp != 0); break;
-    case WM_NCDESTROY: RemovePropW(hwnd, kScFocusProp); break;
-    case WM_SIZE:
-        if (wp != SIZE_MINIMIZED && gr && gr->wnd && GetParent(gr->wnd) == hwnd) MoveWindow(gr->wnd, 0, 0, LOWORD(lp), HIWORD(lp), TRUE);
-        return 0;
     case WM_EXITSIZEMOVE:
-        if (gr) {
-            GetWindowRect(hwnd, &gr->floatRect);
+        if (root) {
+            GetWindowRect(hwnd, &root->floatRect);
             saveDock();
         }
         return 0;
-    case WM_CLOSE:  // Alt+F4 on it: close its panels
-        if (gr) {
-            std::vector<DockPanel*> v = wantedPanels(gr);
-            for (DockPanel* p : v) p->close();
+    case WM_CLOSE: {  // its × (or Alt+F4): what is in it is closed; a file that cannot be goes back to the editor's window
+        if (!root) return 0;
+        std::vector<int> ids;
+        std::vector<DocState*> docs;
+        eachGroup(root->node.get(), [&](DockGroup* gr) {
+            for (DockPanel* p : wantedPanels(gr)) {
+                if (p->doc) docs.push_back(p->doc);
+                else ids.push_back(p->id);
+            }
+        });
+        for (int id : ids)
+            if (id >= 0 && id < DP_COUNT && D.panels[id].close) D.panels[id].close();
+        for (DocState* d : docs) {
+            const int i = tabIndex(d);
+            if (i < 0) continue;
+            if (g.tabs.size() == 1) break;  // the last file is never closed (it would only be replaced by an empty one here)
+            if (!closeTab(i)) return 0;     // cancelled: the window stays
         }
+        // Still there (closing does not destroy the window by itself unless it emptied)?
+        DockRoot* still = rootOfHost(hwnd);
+        if (still && still->node && nodeVisible(still->node.get())) {
+            std::unique_ptr<DockNode> n = std::move(still->node);
+            n->parent = nullptr;
+            DockPanel* front = nullptr;
+            eachGroup(n.get(), [&](DockGroup* gr) {
+                if (!front) front = activePanel(gr);
+            });
+            if (D.lastDocs && rootOf(D.lastDocs->node) == &D.main) mergeInto(D.lastDocs, std::move(n), front);
+            else insertAtEdge(&D.main, DS_RIGHT, std::move(n), 0.5);
+            destroyRoot(still);
+            layoutFrame();
+            if (front && front->group) dockShowPanel(front);
+        } else {
+            layoutFrame();
+        }
+        saveDock();
         return 0;
+    }
+    case WM_NCDESTROY: RemovePropW(hwnd, kScFocusProp); break;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -12723,19 +13367,219 @@ void dockRegister(HINSTANCE inst) {
     c.lpszClassName = kDockGroupClass;
     RegisterClassExW(&c);
     c.style = 0;
+    c.lpfnWndProc = dockBarProc;
+    c.lpszClassName = kDockBarClass;
+    RegisterClassExW(&c);
+    c.lpfnWndProc = dockBackProc;
+    c.lpszClassName = kDockBackClass;
+    RegisterClassExW(&c);
+    c.lpfnWndProc = dockOverlayProc;
+    c.lpszClassName = kDockOverlayClass;
+    RegisterClassExW(&c);
     c.lpfnWndProc = dockFloatProc;
     c.lpszClassName = kDockFloatClass;
     c.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(IDI_APP));
     c.hIconSm = c.hIcon;
     RegisterClassExW(&c);
-    c.hIcon = nullptr;
-    c.hIconSm = nullptr;
-    c.lpfnWndProc = dockOverlayProc;
-    c.lpszClassName = kDockOverlayClass;
-    RegisterClassExW(&c);
 }
 
-// ---- the three panels
+// ---- files as panels
+//
+// Every open file has a view (a window of the editor's class) and a panel
+// for it. One file at a time is the one being edited: g.d, shown in g.view,
+// with the caret, the diff, the find bar, the side view. The other files
+// that are on screen (the tab in front of another group) are drawn from
+// their own place in the text, and become the one being edited when clicked.
+
+bool isDocView(HWND w) {
+    if (!w) return false;
+    for (auto& t : g.tabs)
+        if (t->view == w) return true;
+    return false;
+}
+
+// The group a new file opens in: where a file was last used; else any group
+// with a file; else a new one in the editor's window.
+DockGroup* docGroupFor() {
+    if (D.lastDocs) return D.lastDocs;
+    for (auto& t : g.tabs)
+        if (t->panel && t->panel->group) return D.lastDocs = t->panel->group;
+    std::unique_ptr<DockNode> leaf = newLeaf(g.frame);
+    DockGroup* gr = leaf->group.get();
+    insertAtEdge(&D.main, DS_RIGHT, std::move(leaf), 0.6);
+    return D.lastDocs = gr;
+}
+
+// g.d is another file now (for good, not for the length of a function): its
+// view is the editor, its tab is in front of its group, and the keyboard
+// follows if it was in a file's view. `was`, if given, is drawn again.
+void docCurrent(DocState* was) {
+    if (!g.d) return;
+    g.view = g.d->view;
+    if (g.d->panel && g.d->panel->group) {
+        DockGroup* gr = g.d->panel->group;
+        for (size_t i = 0; i < gr->panels.size(); i++)
+            if (gr->panels[i] == g.d->panel) gr->active = (int)i;
+        D.lastDocs = gr;
+    }
+    if (!g.view) return;
+    // The horizontal scroll bar follows Word Wrap (touched only when it differs: showing or hiding it resizes the view).
+    const bool hasBar = (GetWindowLongW(g.view, GWL_STYLE) & WS_HSCROLL) != 0;
+    if (hasBar == g.wrap) ShowScrollBar(g.view, SB_HORZ, g.wrap ? FALSE : TRUE);
+    HWND f = GetFocus();
+    if (f && f != g.view && isDocView(f)) SetFocus(g.view);
+    if (was && was != g.d && was->view) InvalidateRect(was->view, nullptr, FALSE);
+}
+
+// The keyboard goes to the file being edited, in whichever window it is.
+void docFocus() {
+    if (!g.d || !g.view) return;
+    DockRoot* root = g.d->panel && g.d->panel->group ? rootOf(g.d->panel->group->node) : nullptr;
+    HWND top = root && root != &D.main ? root->host : g.frame;
+    if (top && IsWindowVisible(top)) {
+        if (IsIconic(top)) ShowWindow(top, SW_RESTORE);
+        if (GetActiveWindow() != top) SetActiveWindow(top);
+    }
+    SetFocus(g.view);
+}
+
+// A file was opened: it gets its view and its panel, as a tab of the group
+// files open in.
+void docAttach(DocState* d) {
+    if (!d->view) {
+        d->view = CreateWindowExW(0, kViewClass, L"", WS_CHILD | WS_VSCROLL | WS_HSCROLL, 0, 0, 0, 0, g.frame, nullptr, g.inst, nullptr);
+        SetWindowLongPtrW(d->view, GWLP_USERDATA, (LONG_PTR)d);
+        SetWindowTheme(d->view, g.pal.dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+    }
+    if (!d->panel) {
+        DockPanel* p = new DockPanel();
+        p->doc = d;
+        p->title = [d]() { return tabTitle(d); };
+        // The diff's two panes belong to the file being edited, whichever that is.
+        p->windows = [d]() {
+            std::vector<HWND> v;
+            if (d == g.d && g.diffPane && g.strip) {
+                v.push_back(g.diffPane);
+                v.push_back(g.strip);
+            }
+            if (d->view) v.push_back(d->view);
+            return v;
+        };
+        p->place = [d](const RECT& r) {
+            int left = r.left;
+            const int h = std::max(0, (int)(r.bottom - r.top));
+            if (d == g.d && g.diffPane && g.strip) {
+                if (g.diffOn) {
+                    // The strip in the middle can be dragged: the left side gets diffSplit of the rest.
+                    const int sw = stripW(), avail = std::max(0, (int)(r.right - r.left) - sw), min = dockPx(120);
+                    left = r.left + std::clamp((int)(avail * g.diffSplit), std::min(min, avail / 2), std::max(0, avail - min));
+                    MoveWindow(g.diffPane, r.left, r.top, left - r.left, h, TRUE);
+                    MoveWindow(g.strip, left, r.top, sw, h, TRUE);
+                    ShowWindow(g.diffPane, SW_SHOWNA);
+                    ShowWindow(g.strip, SW_SHOWNA);
+                    left += sw;
+                } else {
+                    ShowWindow(g.diffPane, SW_HIDE);
+                    ShowWindow(g.strip, SW_HIDE);
+                }
+            }
+            if (!d->view) return;
+            MoveWindow(d->view, left, r.top, std::max(0, (int)r.right - left), h, TRUE);
+            ShowWindow(d->view, SW_SHOWNA);
+        };
+        p->wanted = []() { return true; };
+        p->close = [d]() { closeTab(tabIndex(d)); };
+        d->panel = p;
+    }
+    if (D.ready && !d->panel->group) attachPanel(d->panel, docGroupFor());
+    if (d == g.d) docCurrent(nullptr);
+}
+
+// A file is being closed: its tab and its view go.
+void docDetach(DocState* d) {
+    if (d->panel) {
+        detachPanel(d->panel);
+        delete d->panel;
+        d->panel = nullptr;
+    }
+    if (d->view) {
+        HWND v = d->view;
+        d->view = nullptr;
+        SetWindowLongPtrW(v, GWLP_USERDATA, 0);
+        if (g.view == v) g.view = nullptr;
+        DestroyWindow(v);
+    }
+}
+
+// The file whose tab is next to this one in its group (the one after it, else
+// the one before): what comes to the front when this one is closed.
+DocState* docNeighbor(const DocState* d) {
+    DockGroup* gr = d->panel ? d->panel->group : nullptr;
+    if (!gr) return nullptr;
+    int at = -1;
+    for (size_t i = 0; i < gr->panels.size(); i++)
+        if (gr->panels[i] == d->panel) at = (int)i;
+    for (int i = at + 1; i < (int)gr->panels.size(); i++)
+        if (gr->panels[(size_t)i]->doc) return gr->panels[(size_t)i]->doc;
+    for (int i = at - 1; i >= 0; i--)
+        if (gr->panels[(size_t)i]->doc) return gr->panels[(size_t)i]->doc;
+    return nullptr;
+}
+
+// Paints a file that is on screen but is not the one being edited. What the
+// editor keeps for the file in front (its rows, its sizes) is worked out for
+// this one for the length of the paint, and put back after.
+void paintPassive(DocState* d) {
+    if (!d || !d->view) return;
+    DocState* d0 = g.d;
+    const HWND v0 = g.view;
+    const bool diff0 = g.diffOn, focus0 = g.focused;
+    const int fill0 = d->topFill;
+    g.d = d;
+    g.view = d->view;
+    g.diffOn = false;  // the comparison is shown for the file being edited only
+    g.focused = false; // no caret here
+    relayout();
+    updateScrollbars();
+    paintView(d->view);
+    d->topFill = fill0;
+    g.d = d0;
+    g.view = v0;
+    g.diffOn = diff0;
+    g.focused = focus0;
+    if (g.d && g.view) relayout();
+}
+
+// The wheel over a file that is shown but is not the one being edited: it
+// scrolls, and everything else stays as it is.
+void passiveWheel(DocState* d, int delta) {
+    if (!d || !d->view) return;
+    static int acc = 0;
+    acc += delta;
+    UINT lines = 3;
+    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+    if (lines == WHEEL_PAGESCROLL || lines > 100) lines = 20;
+    const int rows = acc * (int)lines / WHEEL_DELTA;
+    if (!rows) return;
+    acc -= rows * WHEEL_DELTA / (int)lines;
+    DocState* d0 = g.d;
+    const HWND v0 = g.view;
+    const bool diff0 = g.diffOn;
+    const int fill0 = d->topFill;
+    g.d = d;
+    g.view = d->view;
+    g.diffOn = false;
+    relayout();
+    scrollRows(-rows);
+    d->topFill = fill0;
+    g.d = d0;
+    g.view = v0;
+    g.diffOn = diff0;
+    if (g.d && g.view) relayout();
+    InvalidateRect(d->view, nullptr, FALSE);
+}
+
+// ---- the built-in panels
 
 void placeSide(const RECT& r) {
     const int kind = sideKind();
@@ -12862,8 +13706,8 @@ void dockInitPanels() {
     hi.close = []() { scClose(g_hiWnd); };
 }
 
-// Shows a panel that is open: in front of the others in its group, and its
-// window on top when it floats.
+// Shows a built-in panel that is open: in front of the others in its group,
+// and its window on top when it floats.
 void dockFront(int id) {
     if (!D.ready) return;
     DockPanel* p = &D.panels[id];
@@ -12872,125 +13716,245 @@ void dockFront(int id) {
         for (size_t i = 0; i < gr->panels.size(); i++)
             if (gr->panels[i] == p) gr->active = (int)i;
     layoutFrame();
-    if (gr && gr->side == DS_FLOAT && gr->floatWnd) {
-        if (IsIconic(gr->floatWnd)) ShowWindow(gr->floatWnd, SW_RESTORE);
-        SetForegroundWindow(gr->floatWnd);
+    DockRoot* root = gr ? rootOf(gr->node) : nullptr;
+    if (root && root != &D.main && root->host) {
+        if (IsIconic(root->host)) ShowWindow(root->host, SW_RESTORE);
+        SetForegroundWindow(root->host);
     } else if (GetActiveWindow() != g.frame) {
-        SetActiveWindow(g.frame);  // asked for from a floating panel: the docked one is in the editor's window
+        SetActiveWindow(g.frame);  // asked for from a floating window: the docked panel is in the editor's window
     }
 }
 
-// Settings: one line per panel ("side group tab weight floatX floatY floatW floatH"),
-// and the size of each side.
+// ---- the layout, kept in the settings
+//
+// A tree is written as text: G(...) is a group with its panels (their
+// numbers; "d" stands for the files, which all open in the first group that
+// has it; "*" marks the tab in front), H[...] and V[...] are splits, side by
+// side or one above the other, each part with its share in front:
+//   H[190:G(0*),590:V[680:G(d),320:G(2*,4,5)],220:G(1*,3)]
+// "tree" is the editor's window; "float0" ... are the floating windows, each
+// with where it is in front ("x y w h|tree").
+
+const wchar_t* const kDefaultTree = L"H[190:G(0*),590:V[680:G(d),320:G(2*,4,5)],220:G(1*,3)]";
+
+void dockWrite(DockNode* n, std::wstring& out) {
+    if (n->group) {
+        DockGroup* gr = n->group.get();
+        DockPanel* front = gr->panels.empty() ? nullptr : gr->panels[(size_t)std::clamp(gr->active, 0, (int)gr->panels.size() - 1)];
+        out += L"G(";
+        bool first = true, files = false;
+        for (DockPanel* p : gr->panels) {
+            if (p->doc && files) continue;  // the files are written once
+            if (!first) out += L',';
+            first = false;
+            if (p->doc) {
+                files = true;
+                out += L'd';
+            } else {
+                out += std::to_wstring(p->id);
+                if (p == front) out += L'*';
+            }
+        }
+        out += L')';
+        return;
+    }
+    double sum = 0;
+    for (auto& k : n->kids) sum += std::max(0.0, k->weight);
+    out += n->horizontal ? L"H[" : L"V[";
+    for (size_t i = 0; i < n->kids.size(); i++) {
+        if (i) out += L',';
+        out += std::to_wstring(std::max(1, (int)(sum > 0 ? n->kids[i]->weight * 1000 / sum : 1000)));
+        out += L':';
+        dockWrite(n->kids[i].get(), out);
+    }
+    out += L']';
+}
+
+// Reads a tree; `s` moves past what was read. Null when the text is not one.
+std::unique_ptr<DockNode> dockRead(const wchar_t*& s, HWND host, int depth = 0) {
+    if (depth > 24) return nullptr;
+    if (*s == L'G') {
+        if (s[1] != L'(') return nullptr;
+        s += 2;
+        std::unique_ptr<DockNode> n = newLeaf(host);
+        DockGroup* gr = n->group.get();
+        while (*s && *s != L')') {
+            if (*s == L'd') {
+                if (!D.lastDocs) D.lastDocs = gr;
+                s++;
+            } else if (*s >= L'0' && *s <= L'9') {
+                int id = 0;
+                while (*s >= L'0' && *s <= L'9') id = id * 10 + (*s++ - L'0');
+                if (id < DP_COUNT && !D.panels[id].group) {
+                    attachPanel(&D.panels[id], gr);
+                    if (*s == L'*') gr->active = (int)gr->panels.size() - 1;
+                }
+                if (*s == L'*') s++;
+            } else if (*s == L',') {
+                s++;
+            } else {
+                break;
+            }
+        }
+        if (*s != L')') {
+            freeNode(std::move(n));
+            return nullptr;
+        }
+        s++;
+        return n;
+    }
+    if ((*s == L'H' || *s == L'V') && s[1] == L'[') {
+        auto n = std::make_unique<DockNode>();
+        n->horizontal = *s == L'H';
+        s += 2;
+        bool ok = true;
+        while (ok && *s && *s != L']') {
+            int w = 0;
+            while (*s >= L'0' && *s <= L'9') w = w * 10 + (*s++ - L'0');
+            if (*s != L':') {
+                ok = false;
+                break;
+            }
+            s++;
+            std::unique_ptr<DockNode> k = dockRead(s, host, depth + 1);
+            if (!k) {
+                ok = false;
+                break;
+            }
+            k->weight = std::max(1, w);
+            k->parent = n.get();
+            n->kids.push_back(std::move(k));
+            if (*s == L',') s++;
+        }
+        if (!ok || *s != L']' || n->kids.empty()) {
+            freeNode(std::move(n));
+            return nullptr;
+        }
+        s++;
+        return n;
+    }
+    return nullptr;
+}
+
+// Groups that came out of the text with nothing in them go (but not the one files open in).
+void dockPrune(DockRoot* root) {
+    for (;;) {
+        DockGroup* empty = nullptr;
+        eachGroup(root->node.get(), [&](DockGroup* gr) {
+            if (!empty && gr->panels.empty() && gr != D.lastDocs) empty = gr;
+        });
+        if (!empty) break;
+        freeNode(takeNode(empty->node));
+    }
+}
+
 void saveDock() {
     if (!D.ready) return;
     std::wstring p = settingsPath(true);
     if (p.empty()) return;
     const wchar_t* f = p.c_str();
-    std::vector<DockGroup*> floats;
-    for (auto& gr : D.groups)
-        if (gr->side == DS_FLOAT) floats.push_back(gr.get());
-    for (int i = 0; i < DP_COUNT; i++) {
-        DockPanel& pn = D.panels[i];
-        DockGroup* gr = pn.group;
-        if (!gr) continue;
-        int gi = 0;
-        if (gr->side == DS_FLOAT) gi = (int)(std::find(floats.begin(), floats.end(), gr) - floats.begin());
-        else gi = (int)(std::find(D.sides[gr->side].begin(), D.sides[gr->side].end(), gr) - D.sides[gr->side].begin());
-        const int ti = (int)(std::find(gr->panels.begin(), gr->panels.end(), &pn) - gr->panels.begin());
-        RECT fr = gr->floatRect;
-        if (gr->floatWnd) {  // where it is when it is neither minimised nor maximised
-            WINDOWPLACEMENT wpl = {};
-            wpl.length = sizeof(wpl);
-            if (GetWindowPlacement(gr->floatWnd, &wpl)) fr = wpl.rcNormalPosition;
-        }
-        wchar_t b[160];
-        swprintf(b, 160, L"%d %d %d %d %d %d %d %d %d %d", gr->side, gi, ti, (int)(gr->weight * 1000), (int)fr.left, (int)fr.top,
-                 (int)(fr.right - fr.left), (int)(fr.bottom - fr.top), gr->lastSide, gr->panels[(size_t)gr->active] == &pn ? 1 : 0);
+    std::wstring tree;
+    if (D.main.node) dockWrite(D.main.node.get(), tree);
+    WritePrivateProfileStringW(L"dock", L"tree", tree.c_str(), f);
+    int n = 0;
+    for (auto& r : D.floats) {
+        if (!r->node || !r->host) continue;
+        RECT fr = r->floatRect;
+        WINDOWPLACEMENT wpl = {};  // where it is when it is neither minimised nor maximised
+        wpl.length = sizeof(wpl);
+        if (GetWindowPlacement(r->host, &wpl)) fr = wpl.rcNormalPosition;
+        wchar_t b[96];
+        swprintf(b, 96, L"%d %d %d %d|", (int)fr.left, (int)fr.top, (int)(fr.right - fr.left), (int)(fr.bottom - fr.top));
+        std::wstring v = b;
+        dockWrite(r->node.get(), v);
         wchar_t key[16];
-        swprintf(key, 16, L"panel%d", i);
-        WritePrivateProfileStringW(L"dock", key, b, f);
+        swprintf(key, 16, L"float%d", n++);
+        WritePrivateProfileStringW(L"dock", key, v.c_str(), f);
     }
-    for (int s = 0; s < 4; s++) {
-        wchar_t key[16];
-        swprintf(key, 16, L"size%d", s);
-        putInt(L"dock", key, (int)(D.size[s] * 1000 + 0.5), f);
-    }
+    putInt(L"dock", L"floats", n, f);
 }
 
 void loadDockSettings(const wchar_t* f) {
-    for (int i = 0; i < DP_COUNT; i++) {
-        wchar_t key[16], val[160];
-        swprintf(key, 16, L"panel%d", i);
-        GetPrivateProfileStringW(L"dock", key, L"", val, 160, f);
-        D.saved[i] = val;
-    }
-    for (int s = 0; s < 4; s++) {
+    std::vector<wchar_t> buf(4096);
+    GetPrivateProfileStringW(L"dock", L"tree", L"", buf.data(), (DWORD)buf.size(), f);
+    D.savedTree = buf.data();
+    D.savedFloats.clear();
+    const int n = std::clamp((int)GetPrivateProfileIntW(L"dock", L"floats", 0, f), 0, 32);
+    for (int i = 0; i < n; i++) {
         wchar_t key[16];
-        swprintf(key, 16, L"size%d", s);
-        const int v = (int)GetPrivateProfileIntW(L"dock", key, 0, f);
-        if (v >= 50 && v <= 900) D.size[s] = v / 1000.0;
+        swprintf(key, 16, L"float%d", i);
+        GetPrivateProfileStringW(L"dock", key, L"", buf.data(), (DWORD)buf.size(), f);
+        if (buf[0]) D.savedFloats.push_back(buf.data());
     }
 }
 
-// Builds the groups: the saved layout, or folder view left, side view right,
-// terminal at the bottom.
+// Builds the trees: the saved layout, or the folder view on the left, the
+// side view and Changelists on the right, the terminal with Workspace Files
+// and File History at the bottom, the files in the middle.
 void dockInit() {
     dockInitPanels();
-    struct Want { int side, group, tab, weight, x, y, w, h, last, front, panel; };
-    std::vector<Want> v;
-    // Changelists share the right side with the side view (as tabs), Workspace
-    // Files and File History the bottom with the terminal, until they are moved.
+    D.main.host = g.frame;
+    const wchar_t* s = D.savedTree.c_str();
+    if (*s) D.main.node = dockRead(s, g.frame);
+    if (!D.main.node) {
+        // No layout yet, or one from an older version, or one that makes no sense: the default.
+        for (DockPanel& p : D.panels) p.group = nullptr;
+        D.lastDocs = nullptr;
+        s = kDefaultTree;
+        D.main.node = dockRead(s, g.frame);
+        D.savedFloats.clear();
+    }
+    if (D.main.node) D.main.node->parent = nullptr;
+    // The files open in the editor's window when the program starts.
+    if (!D.lastDocs) {
+        std::unique_ptr<DockNode> leaf = newLeaf(g.frame);
+        D.lastDocs = leaf->group.get();
+        insertAtEdge(&D.main, DS_TOP, std::move(leaf), 0.6);
+    }
+    for (const std::wstring& fl : D.savedFloats) {
+        int x = 0, y = 0, w = 0, h = 0;
+        const size_t bar = fl.find(L'|');
+        if (bar == std::wstring::npos || swscanf(fl.c_str(), L"%d %d %d %d", &x, &y, &w, &h) != 4) continue;
+        RECT r = {x, y, x + std::max(260, w), y + std::max(160, h)};
+        // Back on screen if the monitor it was on is gone.
+        if (!MonitorFromRect(&r, MONITOR_DEFAULTTONULL)) OffsetRect(&r, 100 - x, 100 - y);
+        DockRoot* root = newFloat(r);
+        const wchar_t* t = fl.c_str() + bar + 1;
+        root->node = dockRead(t, root->host);
+        if (root->node) root->node->parent = nullptr;
+        dockPrune(root);
+        tidyRoot(root);
+        dropRootIfEmpty(root);
+    }
+    dockPrune(&D.main);
+    tidyRoot(&D.main);
+    // Every built-in panel has a place, also one the saved layout did not know.
     const int defSide[DP_COUNT] = {DS_LEFT, DS_RIGHT, DS_BOTTOM, DS_RIGHT, DS_BOTTOM, DS_BOTTOM};
     for (int i = 0; i < DP_COUNT; i++) {
-        Want x = {defSide[i], 0, i, 1000, 0, 0, 0, 0, defSide[i], i < DP_CHANGES ? 1 : 0, i};
-        if (!D.saved[i].empty())
-            swscanf(D.saved[i].c_str(), L"%d %d %d %d %d %d %d %d %d %d", &x.side, &x.group, &x.tab, &x.weight, &x.x, &x.y, &x.w,
-                    &x.h, &x.last, &x.front);
-        if (x.side < 0 || x.side > DS_FLOAT) x.side = defSide[i];
-        if (x.last < 0 || x.last > 3) x.last = defSide[i];
-        v.push_back(x);
+        if (D.panels[i].group) continue;
+        std::unique_ptr<DockNode> leaf = newLeaf(g.frame);
+        attachPanel(&D.panels[i], leaf->group.get());
+        insertAtEdge(&D.main, defSide[i], std::move(leaf), 0.25);
     }
-    std::sort(v.begin(), v.end(), [](const Want& a, const Want& b) {
-        if (a.side != b.side) return a.side < b.side;
-        if (a.group != b.group) return a.group < b.group;
-        return a.tab < b.tab;
-    });
-    DockGroup* cur = nullptr;
-    int curSide = -1, curGroup = -1;
-    for (const Want& x : v) {
-        if (!cur || x.side != curSide || x.group != curGroup) {
-            cur = newGroup(x.side);
-            cur->weight = std::max(0.05, x.weight / 1000.0);
-            cur->lastSide = x.last;
-            curSide = x.side;
-            curGroup = x.group;
-            if (x.side == DS_FLOAT) {
-                cur->floatRect = {x.x, x.y, x.x + std::max(200, x.w), x.y + std::max(120, x.h)};
-                // Back on screen if the monitor it was on is gone.
-                if (!MonitorFromRect(&cur->floatRect, MONITOR_DEFAULTTONULL)) OffsetRect(&cur->floatRect, 100 - x.x, 100 - x.y);
-            } else {
-                D.sides[x.side].push_back(cur);
-            }
-        }
-        attachPanel(&D.panels[x.panel], cur);
-        if (x.front) cur->active = (int)cur->panels.size() - 1;
-    }
-    for (auto& gr : D.groups)
-        if (gr->side == DS_FLOAT) {
-            RECT r = gr->floatRect;
-            gr->side = DS_FLOAT;
-            floatGroup(gr.get(), r);
-            ShowWindow(gr->floatWnd, SW_HIDE);  // shown by the layout when one of its panels is open
-        }
     D.ready = true;
+    for (auto& t : g.tabs) docAttach(t.get());  // files opened before this (none, as the program starts)
 }
 
 void dockTheme() {
-    for (auto& gr : D.groups) {
-        if (gr->floatWnd) themeWindow(gr->floatWnd, g.pal.dark);
-        InvalidateRect(gr->wnd, nullptr, FALSE);
-    }
+    for (auto& r : D.floats)
+        if (r->host) {
+            themeWindow(r->host, g.pal.dark);
+            RedrawWindow(r->host, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+        }
+    for (auto& t : g.tabs)
+        if (t->view) {
+            // Scroll bars of the editors follow the theme too.
+            SetWindowTheme(t->view, g.pal.dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+            SendMessageW(t->view, WM_THEMECHANGED, 0, 0);
+        }
+    if (D.ready) layoutAllRoots();  // the tab rows follow the font
+    for (DockGroup* gr : allGroups()) InvalidateRect(gr->wnd, nullptr, TRUE);
+    if (D.back) InvalidateRect(D.back, nullptr, TRUE);
 }
 
 
@@ -13000,33 +13964,18 @@ void layoutFrame() {
     GetClientRect(g.frame, &rc);
     const int statusTop = std::max<int>(0, rc.bottom - g.statusH);
     const int headerTop = titleH() + tabBarH() + headerH();
-    // The find bar sits right above the text, across the window.
+    // The find bar sits right above the panels, across the window.
     const int fb = barHeight(g_findBar);
     if (g_findBar.wnd && fb) MoveWindow(g_findBar.wnd, 0, headerTop, rc.right, fb, TRUE);
-    // The docked panels around the editor (see dockLayout); the editor gets the middle.
-    RECT center = {0, headerTop + fb, rc.right, statusTop};
-    if (D.ready) center = dockLayout(center);
-    const int top = center.top, h = std::max<int>(center.top, center.bottom);
-    int left = center.left;
-    const int right = std::max<int>(center.left, center.right);
-    const int base = left;
     SetRectEmpty(&g.sideSplitRect);
-    if (g.diffOn) {
-        // The strip in the middle can be dragged: the left side gets diffSplit of the rest.
-        int sw = stripW();
-        const int avail = std::max(0, right - base - sw), min = MulDiv(120, g.dpi, 96);
-        left = base + std::clamp((int)(avail * g.diffSplit), std::min(min, avail / 2), std::max(0, avail - min));
-        MoveWindow(g.diffPane, base, top, left - base, h - top, TRUE);
-        MoveWindow(g.strip, left, top, sw, h - top, TRUE);
-        left += sw;
-    }
     g.sideShown = sideVisible();
-    MoveWindow(g.view, left, top, right - left, h - top, TRUE);
+    // Everything between the bars and the status bar is the docking's.
+    D.main.area = {0, headerTop + fb, rc.right, std::max<int>(headerTop + fb, statusTop)};
+    if (D.ready) layoutAllRoots();
     RECT s = {0, statusTop, rc.right, rc.bottom};
     InvalidateRect(g.frame, &s, FALSE);
     RECT hd = {0, 0, rc.right, headerTop};
     InvalidateRect(g.frame, &hd, FALSE);
-    for (const DockSplit& d : D.splits) InvalidateRect(g.frame, &d.rc, FALSE);
 }
 
 // ====================================================================== tabs
@@ -13047,6 +13996,7 @@ void invalidateTabs() {
     if (!g.frame) return;
     RECT r = {0, 0, 32767, titleH() + tabBarH()};
     InvalidateRect(g.frame, &r, FALSE);
+    dockInvalidate();  // the tabs themselves, and the files shown beside the one being edited
 }
 
 std::wstring tabTitle(const DocState* d) {
@@ -13060,7 +14010,9 @@ void activateTab(int i) {
     if (g.tabs[(size_t)i].get() != g.d && refuseWhileBusy()) return;  // the wait belongs to this tab
     if (g.tabs[(size_t)i].get() == g.d) return;
     if (g.findDlg) g.d->doc.breakCoalesce();
+    DocState* was = g.d;
     g.d = g.tabs[(size_t)i].get();
+    docCurrent(was);  // its view is the editor now, its tab comes to the front of its group
     KillTimer(g.frame, kTimerIndex);
     if (g.d->indexing) SetTimer(g.frame, kTimerIndex, 200, nullptr);
     g.hoverHunk = g.hoverChoice = -1;
@@ -13073,16 +14025,20 @@ void activateTab(int i) {
     InvalidateRect(g.strip, nullptr, FALSE);
     layoutFrame();
     updateSidePane();
-    SetFocus(g.view);
+    docFocus();
     PostMessageW(g.frame, WM_APP_DISKCHECK, 0, 0);  // changed on disk while in the background?
     termFollowFile();
 }
 
 // A new empty tab, made active.
 void addTab() {
+    DocState* was = g.d;
     g.tabs.push_back(std::make_unique<DocState>());
     g.d = g.tabs.back().get();
+    docAttach(g.d);  // its view and its tab, in the group files open in
+    if (was && was->view) InvalidateRect(was->view, nullptr, FALSE);
     newDocument();
+    layoutFrame();
     invalidateTabs();
 }
 
@@ -13102,13 +14058,17 @@ bool openInTab(const std::wstring& path) {
     if (!isPristine(g.d)) {
         g.tabs.push_back(std::make_unique<DocState>());
         g.d = g.tabs.back().get();
+        docAttach(g.d);
         newDocument();
         added = true;
     }
     if (!openPath(path, false)) {
         if (added) {
+            docDetach(g.tabs.back().get());
             g.tabs.pop_back();
             g.d = prev;
+            docCurrent(nullptr);
+            layoutFrame();
             refresh(false);
         }
         invalidateTabs();
@@ -13118,6 +14078,8 @@ bool openInTab(const std::wstring& path) {
     // An empty Untitled tab was reused: its terminal, if it had one, belongs to no file.
     if (!added && g.term) termClose((UINT_PTR)g.d);
     termFollowFile();
+    if (prev && prev != g.d && prev->view) InvalidateRect(prev->view, nullptr, FALSE);
+    layoutFrame();
     invalidateTabs();
     InvalidateRect(g.diffPane, nullptr, FALSE);
     return true;
@@ -13147,16 +14109,24 @@ bool closeTab(int i) {
         g.closed.push_back({t->path, t->caret, t->top});
         if (g.closed.size() > 30) g.closed.erase(g.closed.begin());
     }
+    DocState* beside = docNeighbor(g.tabs[(size_t)i].get());  // the tab next to it in its group
+    const bool hadKeys = GetFocus() == g.tabs[(size_t)i]->view;
     std::unique_ptr<DocState> dead = std::move(g.tabs[(size_t)i]);
     g.tabs.erase(g.tabs.begin() + i);
+    docDetach(dead.get());  // its tab and its view go (and its group, if that was all it held)
     if (wasActive) {
         g.d = nullptr;
         int next = std::min(i, (int)g.tabs.size() - 1);
-        g.d = g.tabs[(size_t)next].get();
+        g.d = beside ? beside : g.tabs[(size_t)next].get();
+        docCurrent(nullptr);
         KillTimer(g.frame, kTimerIndex);
         if (g.d->indexing) SetTimer(g.frame, kTimerIndex, 200, nullptr);
         recomputeDiff();
+        layoutFrame();
         refresh(false);
+        if (hadKeys || !GetFocus()) docFocus();
+    } else {
+        layoutFrame();
     }
     dead->index.reset();  // stop its worker before the file it reads is released
     if (g.term) termClose((UINT_PTR)dead.get());  // its terminal goes with it
@@ -13178,122 +14148,13 @@ bool closeAllTabs() {
     return true;
 }
 
-void paintTabs(HDC dc) {
-    RECT rc;
-    GetClientRect(g.frame, &rc);
-    const int H = tabBarH(), pad = MulDiv(12, g.dpi, 96), xw = MulDiv(20, g.dpi, 96), gap = MulDiv(1, g.dpi, 96);
-    const int xpad = MulDiv(4, g.dpi, 96);  // right of the close button
-    const int T0 = titleH();  // the tabs sit right below the title bar
-    const COLORREF face = g.pal.face, bg = g.pal.bg;
-    // The row is part of the chrome; a line closes it at the bottom, and the open tab breaks that line.
-    fillRect(dc, 0, T0, rc.right, T0 + H, face);
-    fillRect(dc, 0, T0 + H - edgeW(), rc.right, T0 + H, g.pal.border);
-    g.tabRects.assign(g.tabs.size(), RECT{});
-    g.tabCloseRects.assign(g.tabs.size(), RECT{});
-    HGDIOBJ of = SelectObject(dc, g.uiFont);
-    SetBkMode(dc, TRANSPARENT);
-    const int maxW = MulDiv(240, g.dpi, 96), minW = MulDiv(90, g.dpi, 96);
-    const int n = (int)g.tabs.size();
-    // Each tab's width for its name; when they do not all fit, they shrink
-    // (down to minW), and past that the row scrolls to keep the open tab in
-    // view, with a list of every tab at the right end.
-    std::vector<int> w((size_t)n);
-    int total = 0;
-    for (int i = 0; i < n; i++) {
-        std::wstring title = tabTitle(g.tabs[(size_t)i].get());
-        SIZE sz = {};
-        GetTextExtentPoint32W(dc, title.c_str(), (int)title.size(), &sz);
-        const int busyW = g.term && termBusy((UINT_PTR)g.tabs[(size_t)i].get()) ? MulDiv(16, g.dpi, 96) : 0;
-        w[(size_t)i] = std::clamp((int)sz.cx + 2 * pad + xw + busyW, minW, maxW);
-        total += w[(size_t)i] + gap;
-    }
-    const int listW = H;
+// The editor's window has no tab row of its own any more: every dock group
+// draws the tabs of what is in it (paintGroup). What the window still asks
+// about tabs of its own finds none.
+void paintTabs(HDC) {
+    g.tabRects.clear();
+    g.tabCloseRects.clear();
     SetRectEmpty(&g.tabListRect);
-    int avail = rc.right;
-    if (total > avail) {
-        avail = std::max(minW, (int)rc.right - listW - gap);
-        g.tabListRect = {(int)rc.right - listW, T0, (int)rc.right, T0 + H};
-        // Shrink the wide ones first: cap every tab at the same width until it fits.
-        int lo = minW, hi = maxW;
-        while (lo < hi) {
-            const int mid = (lo + hi + 1) / 2;
-            int t = 0;
-            for (int x : w) t += std::min(x, mid) + gap;
-            if (t <= avail) lo = mid;
-            else hi = mid - 1;
-        }
-        for (int& x : w) x = std::min(x, lo);
-        // Still too many: scroll so the open tab shows.
-        const int act = tabIndex(g.d);
-        g.tabFirst = std::clamp(g.tabFirst, 0, std::max(0, n - 1));
-        if (act >= 0 && act < g.tabFirst) g.tabFirst = act;
-        auto endOf = [&](int last) {
-            int e = 0;
-            for (int i = g.tabFirst; i <= last; i++) e += w[(size_t)i] + gap;
-            return e;
-        };
-        while (act >= 0 && g.tabFirst < act && endOf(act) > avail) g.tabFirst++;
-        // No empty space at the end when tabs were closed.
-        while (g.tabFirst > 0 && endOf(n - 1) + w[(size_t)(g.tabFirst - 1)] + gap <= avail) g.tabFirst--;
-    } else {
-        g.tabFirst = 0;
-    }
-    int x = 0;
-    for (size_t i = 0; i < g.tabs.size(); i++) {
-        const DocState* t = g.tabs[i].get();
-        const bool active = t == g.d, hot = (int)i == g.tabHover;
-        if ((int)i < g.tabFirst || x >= avail) continue;  // scrolled out of the row
-        std::wstring title = tabTitle(t);
-        const int tw = std::min(w[i], avail - x);
-        RECT r = {x, T0, x + tw, T0 + H};
-        if (active) fillRect(dc, r.left, r.top, r.right, r.bottom, bg);
-        else if (hot) fillRect(dc, r.left, r.top, r.right, r.bottom - edgeW(), g.pal.hot);
-        if (active) fillRect(dc, r.left, r.top, r.right, r.top + MulDiv(2, g.dpi, 96), g.pal.accent);  // the open one
-        RECT tr = {r.left + pad, T0, r.right - xpad - xw, T0 + H};
-        // A command running in this file's terminal: a small prompt sign after the name.
-        const bool termCmd = g.term && termBusy((UINT_PTR)t);
-        const int iw = MulDiv(12, g.dpi, 96), igap = MulDiv(5, g.dpi, 96);
-        if (termCmd) tr.right -= iw + igap;
-        SetTextColor(dc, active ? g.pal.fg : g.pal.faceDim);
-        DrawTextW(dc, title.c_str(), (int)title.size(), &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-        if (termCmd) {
-            RECT m = tr;
-            DrawTextW(dc, title.c_str(), (int)title.size(), &m, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | DT_CALCRECT);
-            const int ix = std::min<int>(m.right, tr.right) + igap, iy = T0 + (H - iw) / 2, one = std::max(1, MulDiv(1, g.dpi, 96));
-            // A square terminal window with ">_" in it, in the accent colour.
-            const COLORREF ac = g.pal.accent;
-            fillRect(dc, ix, iy, ix + iw, iy + one, ac);
-            fillRect(dc, ix, iy + iw - one, ix + iw, iy + iw, ac);
-            fillRect(dc, ix, iy, ix + one, iy + iw, ac);
-            fillRect(dc, ix + iw - one, iy, ix + iw, iy + iw, ac);
-            const int k = std::max(1, iw / 6);
-            for (int d = 0; d < k + 1; d++) {  // ">"
-                fillRect(dc, ix + 2 * one + d, iy + 2 * one + d, ix + 3 * one + d, iy + 3 * one + d, ac);
-                fillRect(dc, ix + 2 * one + d, iy + iw - 4 * one - d, ix + 3 * one + d, iy + iw - 3 * one - d, ac);
-            }
-            fillRect(dc, ix + iw / 2, iy + iw - 4 * one, ix + iw - 2 * one, iy + iw - 3 * one, ac);  // "_"
-        }
-        // Close button: shown on the open tab and the one under the mouse.
-        RECT xr = {r.right - xpad - xw, T0 + (H - xw) / 2, r.right - xpad, T0 + (H - xw) / 2 + xw};
-        if (active || hot) {
-            // A plain × that gets the hover fill under the mouse, darker while held.
-            const bool xhot = (int)i == g.tabCloseHover, xheld = xhot && g.tabClosePress == (int)i;
-            drawGhostButton(dc, xr, xheld ? BTN_PRESSED : xhot ? BTN_HOT : BTN_NORMAL, g.pal);
-            drawGlyph(dc, glyphBox(xr), GLYPH_CLOSE, xhot ? g.pal.faceText : g.pal.faceDim, 0, false);
-        }
-        g.tabRects[i] = r;
-        g.tabCloseRects[i] = xr;
-        x += tw + gap;
-    }
-    // The list of all tabs, when they do not fit.
-    if (!IsRectEmpty(&g.tabListRect)) {
-        RECT lr = g.tabListRect;
-        InflateRect(&lr, -MulDiv(4, g.dpi, 96), -MulDiv(4, g.dpi, 96));
-        const bool held = g.tabListPress;
-        drawGhostButton(dc, lr, held ? BTN_PRESSED : g.tabListHot ? BTN_HOT : BTN_NORMAL, g.pal);
-        drawGlyph(dc, glyphBox(lr), GLYPH_DOWN, g.tabListHot || held ? g.pal.faceText : g.pal.faceDim, 0, false);
-    }
-    SelectObject(dc, of);
 }
 
 // The ▾ at the end of a full tab row: every tab, the open one ticked.
@@ -16089,11 +16950,7 @@ void onCommand(int id) {
         break;
     case IDM_MOVETABLEFT:
     case IDM_MOVETABRIGHT: {
-        int i = tabIndex(g.d), j = i + (id == IDM_MOVETABLEFT ? -1 : 1);
-        if (i >= 0 && j >= 0 && j < (int)g.tabs.size()) {
-            std::swap(g.tabs[(size_t)i], g.tabs[(size_t)j]);
-            invalidateTabs();
-        }
+        dockMoveTab(g.d->panel, id == IDM_MOVETABLEFT ? -1 : 1);  // among the tabs of its group
         break;
     }
     case IDM_NEXTTAB:
@@ -16447,7 +17304,8 @@ void dragTo(int x, int y) {
     refresh(false);
 }
 
-LRESULT CALLBACK viewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+// The view of the file being edited (g.d in g.view).
+LRESULT CALLBACK viewProcActive(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: paintView(hwnd); return 0;
@@ -16697,6 +17555,50 @@ LRESULT CALLBACK viewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// Every open file has a view. The one of the file being edited works as
+// above. Another one that is on screen (the tab in front of another group)
+// is only painted, until it is used: then its file becomes the one being
+// edited, and the message goes on as for that.
+LRESULT CALLBACK viewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    DocState* own = (DocState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (!own) return DefWindowProcW(hwnd, msg, wp, lp);  // being made, or going away
+    if (own != g.d || hwnd != g.view) {
+        switch (msg) {
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: paintPassive(own); return 0;
+        case WM_KILLFOCUS:
+        case WM_TIMER:  // what it started while it was the one edited
+            KillTimer(hwnd, kTimerBlink);
+            KillTimer(hwnd, kTimerDrag);
+            return 0;
+        case WM_MOUSEWHEEL:
+            if (!(GET_KEYSTATE_WPARAM(wp) & MK_CONTROL)) {  // scrolls without becoming the file being edited
+                passiveWheel(own, GET_WHEEL_DELTA_WPARAM(wp));
+                return 0;
+            }
+            [[fallthrough]];
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK:
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN:
+        case WM_VSCROLL:
+        case WM_HSCROLL:
+        case WM_SETFOCUS:
+        case WM_KEYDOWN:
+        case WM_CHAR:
+        case WM_CONTEXTMENU: {
+            const int i = tabIndex(own);
+            if (i < 0) return 0;
+            activateTab(i);
+            if (own != g.d || hwnd != g.view) return 0;  // refused: something is still running in the file in front
+            break;
+        }
+        default: return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+    return viewProcActive(hwnd, msg, wp, lp);
 }
 
 // ====================================================================== title bar
@@ -17087,9 +17989,7 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g.frame = hwnd;
         g.dpi = (int)GetDpiForWindow(hwnd);
         makeFonts();
-        g.view = CreateWindowExW(0, kViewClass, L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL, 0, 0, 0, 0,
-                                 hwnd, nullptr, g.inst, nullptr);
-        if (g.wrap) ShowScrollBar(g.view, SB_HORZ, FALSE);
+        // (No view here: every file gets its own when it is opened, see docAttach.)
         g.diffPane = CreateWindowExW(0, kDiffClass, L"", WS_CHILD, 0, 0, 0, 0, hwnd, nullptr, g.inst, nullptr);
         g.strip = CreateWindowExW(0, kStripClass, L"", WS_CHILD, 0, 0, 0, 0, hwnd, nullptr, g.inst, nullptr);
         g.sideTree = CreateWindowExW(0, WC_TREEVIEWW, L"",
@@ -17517,12 +18417,14 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         termShutdown();
         for (auto& t : g.tabs) t->index.reset();
         // The floating panels are windows of their own: they go with the editor.
-        for (auto& gr : D.groups)
-            if (gr->floatWnd) {
-                HWND fw = gr->floatWnd;
-                gr->floatWnd = nullptr;
+        for (auto& r : D.floats) {
+            HWND fw = r->host;
+            r->host = nullptr;
+            if (fw) {
+                SetWindowLongPtrW(fw, GWLP_USERDATA, 0);
                 DestroyWindow(fw);
             }
+        }
         RemovePropW(hwnd, kScFocusProp);
         PostQuitMessage(0);
         return 0;
@@ -17585,7 +18487,12 @@ void dispatchAppMessage(MSG& msg) {
     static HWND lastFocus = nullptr;
     if (HWND f = GetFocus(); f != lastFocus) {  // the focused panel's caption shows it
         lastFocus = f;
-        for (auto& gr : D.groups) InvalidateRect(gr->wnd, nullptr, FALSE);
+        for (DockGroup* gr : allGroups()) {  // (its tab row)
+            RECT tr;
+            GetClientRect(gr->wnd, &tr);
+            tr.bottom = groupTabH(gr);
+            InvalidateRect(gr->wnd, &tr, FALSE);
+        }
     }
     // In the source-control panels most keys belong to their lists and text
     // boxes (Enter, Del, Ctrl+C, Ctrl+A, Ctrl+F ...). Of the editor's
@@ -17734,7 +18641,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
     CreateWindowExW(WS_EX_ACCEPTFILES, kFrameClass, kAppName, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, w, h,
                     nullptr, nullptr, inst, nullptr);  // the menus live in our title bar
-    if (!g.frame || !g.view) return 1;
+    if (!g.frame) return 1;  // (the first view comes with the first file, below)
 
     // Load the document before the window is shown, so the first frame the
     // user sees already has the text in it.
