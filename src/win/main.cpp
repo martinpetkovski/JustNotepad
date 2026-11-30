@@ -6162,18 +6162,23 @@ void clRefreshSoon();
 // shellIcon). Files get one drawn for their type (themeFileTypeIcon), never
 // the icon Windows has for it (which, for the files JustNotepad opens, is
 // JustNotepad's); folders and drives keep Windows' icons.
+// One size for a file's icon in every list: a little larger than Windows'
+// small icons (20 pixels at 100%), so the type's label can be read.
+int fileIconPx() { return MulDiv(20, g.dpi, 96); }
+
 HIMAGELIST fileIconList() {
     static HIMAGELIST il = nullptr;
     if (!il) {
-        int s = GetSystemMetrics(SM_CXSMICON);
-        SHFILEINFOW sfi = {};
-        if (HIMAGELIST sys = (HIMAGELIST)SHGetFileInfoW(L"C:\\", 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX | SHGFI_SMALLICON)) {
-            int w = 0, h = 0;
-            if (ImageList_GetIconSize(sys, &w, &h) && w > 0) s = w;
-        }
+        const int s = fileIconPx();
         il = ImageList_Create(s, s, ILC_COLOR32 | ILC_MASK, 64, 64);
     }
     return il;
+}
+
+// A square `fileIconPx` across, `x` from the left of a row, in the middle of its height.
+RECT scFileBox(const RECT& r, int x) {
+    const int s = fileIconPx(), top = (r.top + r.bottom - s) / 2;
+    return {r.left + x, top, r.left + x + s, top + s};
 }
 
 // The icon of the file's type in the square `box`, then its mark.
@@ -7263,9 +7268,9 @@ void clDrawRow(const DRAWITEMSTRUCT* di) {
     }
     if (row.file >= (int)l.files.size()) return;
     const ClFile& f = l.files[(size_t)row.file];
-    drawFileIcon(dc, scIconBox(rc, scPx(40)), f.name, scActionIcon(f.action, c.git));
+    drawFileIcon(dc, scFileBox(rc, scPx(40)), f.name, scActionIcon(f.action, c.git));
     HGDIOBJ of = SelectObject(dc, g.uiFont);
-    RECT r = {rc.left + scPx(64), rc.top, rc.right - pad, rc.bottom};
+    RECT r = {rc.left + scPx(68), rc.top, rc.right - pad, rc.bottom};
     r.right -= scText(dc, r, c.git ? scGitState(f.action) : f.action, g.pal.dim, DT_RIGHT) + 2 * pad;
     scDrawPath(dc, r, f.name);
     SelectObject(dc, of);
@@ -7955,11 +7960,11 @@ void wsDrawFile(const DRAWITEMSTRUCT* di) {
     HDC dc = di->hDC;
     const RECT rc = di->rcItem;
     scRowBack(di, g.pal.bg);
-    drawFileIcon(dc, scIconBox(rc, scPx(8)), widenUtf8(f.rel), wsIcon(f));
+    drawFileIcon(dc, scFileBox(rc, scPx(8)), widenUtf8(f.rel), wsIcon(f));
     HGDIOBJ of = SelectObject(dc, g.uiFont);
     SetBkMode(dc, TRANSPARENT);
     const int pad = scPx(8);
-    RECT r = {rc.left + scPx(32), rc.top, rc.right - pad, rc.bottom};
+    RECT r = {rc.left + scPx(36), rc.top, rc.right - pad, rc.bottom};
     std::wstring state = wsStateText(f);
     if ((f.flags & kWsOpened) && f.extra >= 0 && f.extra < (int)s.extras.size()) {
         const std::wstring& change = s.extras[(size_t)f.extra].change;
@@ -8289,7 +8294,7 @@ struct HiCols {
 HiCols hiCols() {
     const bool p4 = g_hi.kind == VcsKind::Perforce;
     HiCols c;
-    c.rev = scPx(32);  // after the icon
+    c.rev = scPx(36);  // after the icon
     c.change = c.rev + scPx(p4 ? 56 : 84);
     c.date = c.change + (p4 ? scPx(76) : 0);  // Git has no second number
     c.user = c.date + scPx(128);
@@ -8369,7 +8374,7 @@ void hiDrawRow(const DRAWITEMSTRUCT* di) {
     scRowBack(di, g.pal.bg);
     const HiCols c = hiCols();
     const int pad = scPx(8);
-    drawFileIcon(dc, scIconBox(rc, scPx(8)), g_hi.path, scActionIcon(r.action, !p4));
+    drawFileIcon(dc, scFileBox(rc, scPx(8)), g_hi.path, scActionIcon(r.action, !p4));
     SetBkMode(dc, TRANSPARENT);
     const auto cell = [&](int from, int to, const std::wstring& t, COLORREF col) {
         RECT cr = {rc.left + from, rc.top, std::min((int)rc.right, (int)rc.left + to) - pad, rc.bottom};
@@ -13467,7 +13472,7 @@ void paintGroup(DockGroup* gr) {
     HGDIOBJ of = SelectObject(dc, g.uiFont);
     SetBkMode(dc, TRANSPARENT);
     const int pad = dockPx(12), gap = dockPx(1), xpad = dockPx(4), xw = std::min(dockPx(20), H - dockPx(4));
-    const int fic = dockPx(16), ficGap = dockPx(6);  // a file's icon before its name
+    const int fic = std::min(fileIconPx(), H - dockPx(6)), ficGap = dockPx(6);  // a file's icon before its name
     HWND f = GetFocus();
     const bool focused = f && (f == gr->wnd || IsChild(gr->wnd, f));
     // The row is part of the chrome; a line closes it at the bottom, and the tab in front breaks that line.
@@ -16150,10 +16155,31 @@ int shellIcon(const std::wstring& p, bool dir, bool open) {
     ImageList_GetIconSize(il, &w, &h);
     HICON icon = nullptr;
     if (drive || dir) {
-        SHFILEINFOW sfi = {};
-        SHGetFileInfoW(drive ? p.c_str() : L"folder", drive ? 0 : FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi),
-                       SHGFI_ICON | SHGFI_SMALLICON | (drive ? 0 : SHGFI_USEFILEATTRIBUTES) | (open ? SHGFI_OPENICON : 0));
-        icon = sfi.hIcon;
+        // Where Windows keeps the icon (a folder: the stock one; a drive: its
+        // own), extracted at exactly this size, so it is as sharp as the files'.
+        std::wstring file;
+        int index = 0;
+        if (drive) {
+            SHFILEINFOW loc = {};
+            if (SHGetFileInfoW(p.c_str(), 0, &loc, sizeof(loc), SHGFI_ICONLOCATION) && loc.szDisplayName[0]) {
+                file = loc.szDisplayName;
+                index = loc.iIcon;
+            }
+        } else {
+            SHSTOCKICONINFO si = {};
+            si.cbSize = sizeof(si);
+            if (SUCCEEDED(SHGetStockIconInfo(open ? SIID_FOLDEROPEN : SIID_FOLDER, SHGSI_ICONLOCATION, &si))) {
+                file = si.szPath;
+                index = si.iIcon;
+            }
+        }
+        if (!file.empty()) SHDefExtractIconW(file.c_str(), index, 0, &icon, nullptr, (UINT)MAKELONG(w, 0));
+        if (!icon) {  // the small icon, scaled
+            SHFILEINFOW sfi = {};
+            SHGetFileInfoW(drive ? p.c_str() : L"folder", drive ? 0 : FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi),
+                           SHGFI_ICON | SHGFI_SMALLICON | (drive ? 0 : SHGFI_USEFILEATTRIBUTES) | (open ? SHGFI_OPENICON : 0));
+            icon = sfi.hIcon;
+        }
     } else {
         icon = themeFileTypeIcon(ext, w);
     }
@@ -19060,7 +19086,8 @@ void paintPalette(HWND hwnd) {
         else if (hot) fillRect(dc, x0, y, x1, y + rh, g.pal.hot);
         const int ix = x0 + gap, iy = y + (rh - isz) / 2;
         if (!it.command && g_pal.icons && it.icon >= 0) {
-            const RECT ib = {ix, iy, ix + isz, iy + isz};
+            const int fs = fileIconPx(), fx = ix + (isz - fs) / 2, fy = y + (rh - fs) / 2;  // a file's icon: the size it has everywhere
+            const RECT ib = {fx, fy, fx + fs, fy + fs};
             drawFileIcon(dc, ib, it.path, fileMark(it.path));
         } else {
             // A command: a chevron in the accent colour.

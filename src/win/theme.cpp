@@ -12,6 +12,8 @@
 #include <vssym32.h>
 #include <commctrl.h>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <algorithm>
 #include <cmath>
@@ -447,13 +449,62 @@ static COLORREF fileTypeColor(const std::wstring& e) {
     return RGB(f(0), f(8), f(4));
 }
 
+// What a type's icon says: a short label (three characters at most, so it
+// stays readable at list size) or, for pictures and plain text, a drawing.
+static std::wstring fileTypeLabel(const std::wstring& e) {
+    struct Lab { const wchar_t* exts; const wchar_t* label; };
+    static const Lab kLabels[] = {
+        {L" c ", L"C"},
+        {L" h hh hpp hxx ", L"H"},
+        {L" cpp cc cxx c++ ", L"C++"},
+        {L" cs csx ", L"C#"},
+        {L" js mjs cjs jsx ", L"JS"},
+        {L" ts tsx ", L"TS"},
+        {L" py pyw pyi ", L"PY"},
+        {L" ps1 psm1 psd1 ", L"PS"},
+        {L" bat cmd sh bash zsh ", L">_"},
+        {L" json jsonc json5 ", L"{}"},
+        {L" xml xaml xsd xsl config csproj vcxproj props targets filters resx manifest ", L"</>"},
+        {L" html htm xhtml ", L"<>"},
+        {L" css scss sass less ", L"#"},
+        {L" md markdown ", L"M\x2193"},
+        {L" yaml yml ", L"YML"},
+        {L" toml ", L"TML"},
+        {L" uasset umap uproject uplugin ", L"UE"},
+        {L" java ", L"J"},
+        {L" kt kts ", L"KT"},
+        {L" hlsl glsl shader usf ush fx ", L"FX"},
+        {L" sln ", L"SLN"},
+    };
+    const std::wstring key = L" " + e + L" ";
+    for (const Lab& l : kLabels)
+        if (wcsstr(l.exts, key.c_str())) return l.label;
+    std::wstring s = e.size() > 3 ? e.substr(0, 3) : e;
+    for (wchar_t& ch : s) ch = (wchar_t)towupper(ch);
+    return s;
+}
+
+static bool fileTypeIsPicture(const std::wstring& e) {
+    return wcsstr(L" png jpg jpeg gif bmp ico svg webp tga dds psd tif tiff exr hdr ", (L" " + e + L" ").c_str()) != nullptr;
+}
+
+static bool fileTypeIsText(const std::wstring& e) {
+    return e.empty() || wcsstr(L" txt log text ", (L" " + e + L" ").c_str()) != nullptr;
+}
+
 HICON themeFileTypeIcon(const std::wstring& extIn, int size) {
     using namespace Gdiplus;
     if (!g_gdiplusToken || size < 8) return nullptr;
     std::wstring ext = extIn;
     for (wchar_t& ch : ext) ch = (wchar_t)towlower(ch);
     const COLORREF c = fileTypeColor(ext);
-    const Color col(255, GetRValue(c), GetGValue(c), GetBValue(c));
+    // Light colours (JavaScript's yellow) take dark ink, the rest white.
+    const float lum = (0.299f * GetRValue(c) + 0.587f * GetGValue(c) + 0.114f * GetBValue(c)) / 255.0f;
+    const Color inkCol = lum > 0.62f ? Color(255, 32, 32, 36) : Color(255, 255, 255, 255);
+    auto shade = [&](COLORREF to, float t) {  // t of `to`
+        return Color(255, (BYTE)(GetRValue(c) * (1 - t) + GetRValue(to) * t), (BYTE)(GetGValue(c) * (1 - t) + GetGValue(to) * t),
+                     (BYTE)(GetBValue(c) * (1 - t) + GetBValue(to) * t));
+    };
     Bitmap bmp(size, size, PixelFormat32bppARGB);
     {
         Graphics gr(&bmp);
@@ -462,58 +513,92 @@ HICON themeFileTypeIcon(const std::wstring& extIn, int size) {
         gr.SetPixelOffsetMode(PixelOffsetModeHalf);
         gr.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
         const float S = (float)size, u = S / 16.0f;
-        // The page: a white sheet with its top right corner folded.
-        const float l = 2.5f * u, r = 13.5f * u, t = 0.5f * u, b = 15.5f * u, fold = 4.0f * u;
+        // The page, in the type's colour, its top right corner folded over.
+        const float l = 1.5f * u, r = 14.5f * u, t = 0.5f * u, b = 15.5f * u, fold = 4.5f * u;
         GraphicsPath page;
         page.AddLine(l, t, r - fold, t);
         page.AddLine(r - fold, t, r, t + fold);
         page.AddLine(r, t + fold, r, b);
         page.AddLine(r, b, l, b);
         page.CloseFigure();
-        SolidBrush paper(Color(255, 250, 250, 252));
-        gr.FillPath(&paper, &page);
-        Pen edge(Color(255, 150, 156, 166), std::max(1.0f, u * 0.9f));
+        SolidBrush fill(shade(RGB(0, 0, 0), 0.0f));
+        gr.FillPath(&fill, &page);
+        // The outline: darker than the page, or lighter for very dark types (so they still stand out on a dark theme).
+        Pen edge(lum < 0.28f ? shade(RGB(255, 255, 255), 0.40f) : shade(RGB(0, 0, 0), 0.30f), std::max(1.0f, 0.8f * u));
+        edge.SetLineJoin(LineJoinRound);
         gr.DrawPath(&edge, &page);
         GraphicsPath dog;
         dog.AddLine(r - fold, t, r - fold, t + fold);
         dog.AddLine(r - fold, t + fold, r, t + fold);
         dog.CloseFigure();
-        SolidBrush dogFill(Color(255, 214, 218, 224));
+        SolidBrush dogFill(shade(RGB(255, 255, 255), 0.45f));
         gr.FillPath(&dogFill, &dog);
         gr.DrawPath(&edge, &dog);
-        // The band with the extension (or, with none, a few lines of "text").
-        SolidBrush band(col);
-        if (ext.empty()) {
-            Pen line(col, std::max(1.0f, u * 1.2f));
-            for (int i = 0; i < 3; i++) gr.DrawLine(&line, l + 2 * u, (7.5f + 2.5f * i) * u, r - 2 * u, (7.5f + 2.5f * i) * u);
+        SolidBrush ink(inkCol);
+        // The lower part of the page carries the label or the drawing; the top
+        // right is left to the source-control mark (drawStatusMark), which
+        // sits there over the folded corner.
+        const float ax = l + 1.0f * u, aw = (r - l) - 2.0f * u, ay = t + fold + 3.0f * u, ah = b - 0.8f * u - ay;
+        if (fileTypeIsPicture(ext)) {
+            // A picture: a sun (on the left, away from the mark) over two hills.
+            gr.FillEllipse(&ink, ax + aw * 0.04f, ay, aw * 0.30f, aw * 0.30f);
+            PointF hills[5] = {{ax, ay + ah}, {ax + aw * 0.32f, ay + ah * 0.38f}, {ax + aw * 0.55f, ay + ah * 0.72f},
+                               {ax + aw * 0.75f, ay + ah * 0.52f}, {ax + aw, ay + ah}};
+            gr.FillPolygon(&ink, hills, 5);
+        } else if (fileTypeIsText(ext)) {
+            // Plain text: lines of it.
+            const float th = std::max(1.0f, 1.3f * u);
+            for (int i = 0; i < 4; i++) {
+                const float y = ay + ah * (0.12f + 0.27f * i);
+                const float w = i == 3 ? aw * 0.6f : aw;
+                gr.FillRectangle(&ink, ax, y - th / 2, w, th);
+            }
         } else {
-            std::wstring label = ext.size() > 4 ? ext.substr(0, 4) : ext;
-            for (wchar_t& ch : label) ch = (wchar_t)towupper(ch);
-            const float bx = 0.5f * u, bw = S - 1.0f * u, by = 7.5f * u, bh = 7.0f * u;
-            GraphicsPath pill;  // a rounded rectangle across the page, wider than it
-            const float rad = 1.5f * u;
-            pill.AddArc(bx, by, 2 * rad, 2 * rad, 180, 90);
-            pill.AddArc(bx + bw - 2 * rad, by, 2 * rad, 2 * rad, 270, 90);
-            pill.AddArc(bx + bw - 2 * rad, by + bh - 2 * rad, 2 * rad, 2 * rad, 0, 90);
-            pill.AddArc(bx, by + bh - 2 * rad, 2 * rad, 2 * rad, 90, 90);
-            pill.CloseFigure();
-            gr.FillPath(&band, &pill);
-            // The largest bold size whose text fits the band.
+            const std::wstring label = fileTypeLabel(ext);
             FontFamily fam(L"Segoe UI");
-            StringFormat sf;
+            StringFormat sf(StringFormat::GenericTypographic());
             sf.SetAlignment(StringAlignmentCenter);
             sf.SetLineAlignment(StringAlignmentCenter);
-            sf.SetFormatFlags(StringFormatFlagsNoWrap | StringFormatFlagsNoClip);
-            float em = bh * 1.05f;
-            RectF box;
-            for (; em > 3.0f; em -= 0.25f) {
-                Font probe(&fam, em, FontStyleBold, UnitPixel);
-                gr.MeasureString(label.c_str(), -1, &probe, PointF(0, 0), &sf, &box);
-                if (box.Width - em * 0.25f <= bw - 0.5f * u) break;
+            sf.SetFormatFlags(StringFormatFlagsNoWrap | StringFormatFlagsNoClip | StringFormatFlagsMeasureTrailingSpaces);
+            const float wide = aw + 1.5f * u;  // letters may reach the page's edge
+            // One size for every label at this icon size, so the letters are
+            // the same height from type to type: the largest at which the
+            // two-character labels fit. Kept per icon size.
+            static std::vector<std::pair<int, float>> emBySize;
+            float em = 0;
+            for (const auto& e : emBySize)
+                if (e.first == size) em = e.second;
+            if (em <= 0) {
+                static const wchar_t* const kWidest[] = {L"C#", L"PS", L"JS", L"TS", L"PY", L"UE", L"GO", L"RS", L"KT", L"FX",
+                                                         L"{}", L"<>", L">_", L"M\x2193"};
+                em = ah * 1.15f;
+                RectF box;
+                for (; em > 3.0f; em -= 0.25f) {
+                    Font probe(&fam, em, FontStyleBold, UnitPixel);
+                    bool fits = true;
+                    for (const wchar_t* w : kWidest) {
+                        gr.MeasureString(w, -1, &probe, PointF(0, 0), &sf, &box);
+                        if (box.Width > wide) {
+                            fits = false;
+                            break;
+                        }
+                    }
+                    if (fits) break;
+                }
+                emBySize.push_back({size, em});
             }
             Font font(&fam, em, FontStyleBold, UnitPixel);
-            SolidBrush ink(Color(255, 255, 255, 255));
-            gr.DrawString(label.c_str(), -1, &font, RectF(bx - 2 * u, by + 0.3f * u, bw + 4 * u, bh), &sf, &ink);
+            // Wider labels (three characters: C++, YML, EXE) are narrowed to fit, never made shorter.
+            RectF box;
+            gr.MeasureString(label.c_str(), -1, &font, PointF(0, 0), &sf, &box);
+            const float squeeze = box.Width > wide ? wide / box.Width : 1.0f;
+            const float cx = (l + r) / 2.0f;
+            gr.TranslateTransform(cx, 0);
+            gr.ScaleTransform(squeeze, 1.0f);
+            gr.TranslateTransform(-cx, 0);
+            // Segoe's cap height sits a little high in its line: nudge it down to look centred.
+            gr.DrawString(label.c_str(), -1, &font, RectF(l - 1.0f * u, ay + 0.06f * em, (r - l) + 2.0f * u, ah), &sf, &ink);
+            gr.ResetTransform();
         }
     }
     HICON icon = nullptr;
@@ -704,7 +789,9 @@ static void statusIconDraw(HDC dc, const RECT& rc, StatusIcon icon, const Palett
     if (!markOnly) sheet(0, 0);
     if (icon == ICON_FILE) return;
 
-    // The mark: a disc at the bottom right, in the colour of the state, with a sign in it.
+    // The mark: a disc in the top right corner, over the folded corner, in the
+    // colour of the state, with a sign in it. File icons keep their label in
+    // the lower part of the page, so the two never meet.
     COLORREF col = p.dim;
     switch (icon) {
     case ICON_EDIT: col = p.accent; break;
@@ -715,7 +802,8 @@ static void statusIconDraw(HDC dc, const RECT& rc, StatusIcon icon, const Palett
     case ICON_MISSING: col = p.removed; break;
     default: break;
     }
-    const float cx = x + 11 * u, cy = y + 11 * u, r = 4.5f * u;
+    const float r = 3.5f * u, cx = x + 16 * u - r - 0.5f * line, cy = y + r;
+    const float v = u * (3.5f / 4.5f);  // the sign's unit: drawn for a disc of 4.5, scaled to this one
     SolidBrush ring(gp(p.bg));  // a gap between the mark and the sheet
     gr.FillEllipse(&ring, cx - r - line, cy - r - line, 2 * (r + line), 2 * (r + line));
     if (icon == ICON_WRITABLE) {  // open circle: nothing is wrong yet
@@ -725,11 +813,11 @@ static void statusIconDraw(HDC dc, const RECT& rc, StatusIcon icon, const Palett
     }
     SolidBrush disc(gp(col));
     gr.FillEllipse(&disc, cx - r, cy - r, 2 * r, 2 * r);
-    Pen sign(gp(p.bg), 1.5f * line);
-    const float k = 2.2f * u;
+    Pen sign(gp(p.bg), 1.4f * line);
+    const float k = 2.2f * v;
     switch (icon) {
     case ICON_EDIT: {  // a tick
-        PointF t[3] = {{cx - k, cy + 0.1f * u}, {cx - 0.5f * u, cy + k * 0.8f}, {cx + k, cy - k * 0.8f}};
+        PointF t[3] = {{cx - k, cy + 0.1f * v}, {cx - 0.5f * v, cy + k * 0.8f}, {cx + k, cy - k * 0.8f}};
         gr.DrawLines(&sign, t, 3);
         break;
     }
@@ -746,19 +834,19 @@ static void statusIconDraw(HDC dc, const RECT& rc, StatusIcon icon, const Palett
         break;
     case ICON_BRANCH: {  // an arrow to the right
         gr.DrawLine(&sign, cx - k, cy, cx + k, cy);
-        PointF t[3] = {{cx + 0.3f * u, cy - k * 0.8f}, {cx + k, cy}, {cx + 0.3f * u, cy + k * 0.8f}};
+        PointF t[3] = {{cx + 0.3f * v, cy - k * 0.8f}, {cx + k, cy}, {cx + 0.3f * v, cy + k * 0.8f}};
         gr.DrawLines(&sign, t, 3);
         break;
     }
     case ICON_CHANGED: {  // an exclamation mark
-        gr.DrawLine(&sign, cx, cy - k, cx, cy + 0.4f * u);
+        gr.DrawLine(&sign, cx, cy - k, cx, cy + 0.4f * v);
         SolidBrush dot(gp(p.bg));
-        gr.FillEllipse(&dot, cx - 0.8f * u, cy + 1.4f * u, 1.6f * u, 1.6f * u);
+        gr.FillEllipse(&dot, cx - 0.8f * v, cy + 1.4f * v, 1.6f * v, 1.6f * v);
         break;
     }
     case ICON_UNTRACKED: {  // a dot: unknown to source control
         SolidBrush dot(gp(p.bg));
-        gr.FillEllipse(&dot, cx - 1.3f * u, cy - 1.3f * u, 2.6f * u, 2.6f * u);
+        gr.FillEllipse(&dot, cx - 1.3f * v, cy - 1.3f * v, 2.6f * v, 2.6f * v);
         break;
     }
     default: break;
