@@ -178,6 +178,9 @@ struct DocState {
     struct HlCache {
         std::vector<u32> states;
         u64 version = NPOS;
+        // The state at the start of lines worked out recently (exactly): going
+        // back up a line then costs one line, not up to kHlStep of them.
+        std::unordered_map<u64, u32> lineStates;
     };
     const Lang* lang = nullptr;
     HlCache hl, hlBase;
@@ -357,6 +360,16 @@ const UINT_PTR kTimerBusy = 10;
 bool busy() { return g_busy.depth > 0; }
 void paintBusy(HDC dc, RECT r);
 
+// The spinner: eight squares around a circle, one bright, going round. One
+// timer turns every spinner on screen (see spinTick); spinKick starts it.
+int g_spinFrame = 0;
+const UINT_PTR kTimerSpin = 22;
+void spinKick();
+int spinnerW() { return MulDiv(16, g.dpi, 96); }
+void drawSpinner(HDC dc, int cx, int cy, COLORREF bg);
+const wchar_t* bgWork();
+ULONGLONG g_bgSince = 0;  // since when bgWork has had something
+
 struct Project;  // a Git repository or Perforce workspace the folder view can show (see "the project view")
 struct FolderView {
     HWND tree = nullptr, splitter = nullptr;
@@ -440,6 +453,8 @@ void paintTitle(HDC dc);
 void termFollowFile();
 void fvTheme();
 void toggleFolderView();
+void updateMenu();
+void fvInitGitHub(const std::wstring& folder);
 void fvStartSearch();
 void fvFollow(bool force);
 void fvShowProject();
@@ -1046,7 +1061,6 @@ void ensureBackBuffer(HDC ref) {
 
 const u64 kHlStep = 256;               // keep the tokenizer state every 256 lines
 const u64 kHlLineCap = 64u << 10;      // longer lines are coloured only in their first 64 KB
-const u64 kHlBudgetLines = 200000;     // most lines worked through per paint to reach the view
 
 bool hlOn() { return g.highlight && g.d && g.d->lang; }
 
@@ -1054,27 +1068,52 @@ bool hlOn() { return g.highlight && g.d && g.d->lang; }
 u32 hlLex(const Doc& d, const Lang* lang, u64 line, u32 st, std::vector<u8>* kinds) {
     u64 s = d.lineStart(line), e = d.lineStart(line + 1);
     u64 n = std::min(e - s, kHlLineCap);
-    std::string t = d.text(s, n);
-    size_t len = t.size();
+    static std::vector<u8> t;  // one buffer for every line (no allocation per line)
+    if (t.size() < n) t.resize((size_t)n);
+    size_t len = (size_t)d.copy(s, t.data(), n);
     while (len && (t[len - 1] == '\n' || t[len - 1] == '\r')) len--;
     if (kinds) kinds->assign(len, (u8)HL_TEXT);
-    return highlightLine(lang, (const u8*)t.data(), len, st, kinds ? kinds->data() : nullptr);
+    return highlightLine(lang, t.data(), len, st, kinds ? kinds->data() : nullptr);
+}
+
+// Seconds on a fine clock.
+double nowSec() {
+    static LARGE_INTEGER f = {};
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)f.QuadPart;
+}
+
+const UINT_PTR kTimerHl = 21;
+
+// Works the saved states forward towards `need` (a state index) for at most
+// `ms`; true once there.
+bool hlAdvance(const Doc& d, const Lang* lang, DocState::HlCache& c, u64 need, double ms) {
+    if (c.states.empty()) c.states.push_back(0);
+    const double stop = nowSec() + ms / 1000.0;
+    while (c.states.size() <= need) {
+        u64 l0 = (c.states.size() - 1) * kHlStep;
+        u32 st = c.states.back();
+        for (u64 l = l0; l < l0 + kHlStep; l++) st = hlLex(d, lang, l, st, nullptr);
+        c.states.push_back(st);
+        if (nowSec() > stop) return c.states.size() > need;
+    }
+    return true;
 }
 
 // Tokenizer state at the start of `line`, from the nearest saved state. Far
 // below what has been worked out (huge files), it works forward a bounded
 // amount per paint and starts fresh a little above the line meanwhile.
-u32 hlStateAt(const Doc& d, const Lang* lang, DocState::HlCache& c, u64 line) {
-    if (c.states.empty()) c.states.push_back(0);
-    const u64 need = line / kHlStep;
-    u64 done = 0;
-    while (c.states.size() <= need && done < kHlBudgetLines) {
-        u64 l0 = (c.states.size() - 1) * kHlStep;
-        u32 st = c.states.back();
-        for (u64 l = l0; l < l0 + kHlStep; l++) st = hlLex(d, lang, l, st, nullptr);
-        c.states.push_back(st);
-        done += kHlStep;
+u32 hlStateAt(const Doc& d, const Lang* lang, DocState::HlCache& c, u64 line, bool* exact = nullptr) {
+    if (auto it = c.lineStates.find(line); it != c.lineStates.end()) {
+        if (exact) *exact = true;
+        return it->second;
     }
+    const u64 need = line / kHlStep;
+    // A few milliseconds per paint at most, so scrolling never waits on it; the
+    // rest is done between messages (kTimerHl) and the view repainted then.
+    if (!hlAdvance(d, lang, c, need, 3.0) && g.frame) SetTimer(g.frame, kTimerHl, 1, nullptr);
     u64 from;
     u32 st;
     if (c.states.size() > need) {
@@ -1084,7 +1123,14 @@ u32 hlStateAt(const Doc& d, const Lang* lang, DocState::HlCache& c, u64 line) {
         from = line > 64 ? line - 64 : 0;
         st = 0;
     }
-    for (u64 l = from; l < line; l++) st = hlLex(d, lang, l, st, nullptr);
+    const bool ok = c.states.size() > need;  // from a saved state, not a guess
+    if (exact) *exact = ok;
+    if (c.lineStates.size() > 20000) c.lineStates.clear();
+    for (u64 l = from; l < line; l++) {
+        if (ok) c.lineStates[l] = st;
+        st = hlLex(d, lang, l, st, nullptr);
+    }
+    if (ok) c.lineStates[line] = st;
     return st;
 }
 
@@ -1092,6 +1138,7 @@ u32 hlStateAt(const Doc& d, const Lang* lang, DocState::HlCache& c, u64 line) {
 void hlSync(const Doc& d, DocState::HlCache& c) {
     if (c.version == d.version()) return;
     c.version = d.version();
+    c.lineStates.clear();
     if (d.size() < (8u << 20) || !d.linesKnown()) {
         c.states.clear();  // small: start over, it is quick
         return;
@@ -1108,14 +1155,18 @@ struct HlPainter {
     DocState::HlCache* cache = nullptr;
     u64 line = NPOS;
     u32 endState = 0;
+    bool exact = false;  // endState came from a saved state
     std::vector<u8> kinds;
 
     // Kinds for the row starting at byte `rowStart` of line `ln`, or null.
     const u8* row(u64 ln, u64 rowStart, u64 rowEnd) {
         if (!lang || !d->linesKnown()) return nullptr;
         if (ln != line) {
-            u32 st = (line != NPOS && ln == line + 1) ? endState : hlStateAt(*d, lang, *cache, ln);
+            bool ok = exact;
+            u32 st = (line != NPOS && ln == line + 1) ? endState : hlStateAt(*d, lang, *cache, ln, &ok);
             endState = hlLex(*d, lang, ln, st, &kinds);
+            exact = ok;
+            if (ok) cache->lineStates[ln + 1] = endState;  // the next line's start, for whoever comes next
             kinds.resize(kinds.size() + 2, (u8)HL_TEXT);  // a line break the row may include
             line = ln;
         }
@@ -1263,6 +1314,7 @@ void startBlame() {
         t->vcs.toolMissing || !t->vcs.tracked)
         return;
     t->blamePending = true;
+    spinKick();
     unsigned gen = t->blameGen = ++g_gen;
     std::wstring path = t->path;
     VcsKind kind = t->vcs.kind;
@@ -1477,6 +1529,12 @@ struct Minimap {
     // The picture without the slider, redrawn only when what it shows changes.
     std::vector<u32> pic;
     std::string key;
+    std::string layoutKey;  // what the rows were laid out for
+    // Each row's text, drawn once: colour and coverage per pixel (w x lh),
+    // by the row's first byte. Dropped when the text or its look changes.
+    struct Strip { std::vector<u32> col; std::vector<u8> a; };
+    std::unordered_map<u64, Strip> strips;
+    std::string stripKey;
     HDC dc = nullptr;
     HBITMAP bmp = nullptr;
     HGDIOBJ old = nullptr;
@@ -1513,9 +1571,34 @@ void mmSetFraction(double f) {
 
 void mmLayout() {
     Minimap& m = g_mm;
-    m.rows.clear();
     m.shown = g.minimap && g.mmW > 0 && g.cliH > 0 && g.d;
-    if (!m.shown) return;
+    if (!m.shown) {
+        m.rows.clear();
+        m.layoutKey.clear();
+        return;
+    }
+    // Paints that change nothing here (the caret blinking, the mouse over it)
+    // keep the rows from last time.
+    {
+        std::string k;
+        auto put = [&](const auto& v) { k.append((const char*)&v, sizeof(v)); };
+        put(g.d);
+        put(g.d->doc.version());
+        put(g.d->doc.linesKnown());
+        put(g.d->top);
+        put(g.d->topFill);
+        put(g.cliW);
+        put(g.cliH);
+        put(g.mmW);
+        put(g.ch);
+        put(g.visRows);
+        put(g.wrap);
+        put(g.visCols);
+        put(g.dpi);
+        if (k == m.layoutKey && !m.rows.empty()) return;
+        m.layoutKey.swap(k);
+    }
+    m.rows.clear();
     m.x = g.cliW;
     m.w = g.mmW;
     m.h = g.cliH;
@@ -1671,13 +1754,42 @@ void mmRender() {
     }
     const u32 fgPx = mmPx(g.pal.fg), selPx = mmPx(g.pal.selection), findPx = mmPx(RGB(209, 134, 22));
     static std::vector<u8> bytes;
+    // The rows' text is kept from paint to paint while the text and its look stay.
+    {
+        std::string sk;
+        auto put2 = [&](const auto& v) { sk.append((const char*)&v, sizeof(v)); };
+        put2(g.d);
+        put2(d.version());
+        put2(W);
+        put2(s);
+        put2(g.pal.fg);
+        put2(g.pal.dark);
+        put2(hlOn());
+        put2(g.d->hl.states.size());
+        put2(c.wrapCols);
+        put2(g.d->enc);
+        put2(g.mmChars);
+        put2(g_mmAtlas.gen);
+        if (sk != m.stripKey || m.strips.size() > (size_t)8 * std::max<size_t>(1, m.rows.size())) {
+            m.strips.clear();
+            m.stripKey.swap(sk);
+        }
+    }
+    u64 rowLine = NPOS;  // line of the previous row, to step instead of looking up
+    u64 prevStart = NPOS;
     for (size_t i = 0; i < m.rows.size(); i++) {
         const Row& r = m.rows[i];
         const int y = m.y0 + (int)i * lh;
         if (y + lh <= 0) continue;
         if (y >= H) break;
-        const u64 line = linesOk ? d.lineOf(r.start) : 0;
         const bool startsLine = r.start == 0 || d.at(r.start - 1) == '\n';
+        u64 line = 0;
+        if (linesOk) {
+            if (rowLine != NPOS && prevStart != NPOS && r.start > prevStart) line = startsLine ? rowLine + 1 : rowLine;
+            else line = d.lineOf(r.start);
+        }
+        rowLine = line;
+        prevStart = r.start;
         // Changes against version control: a bar in the gutter (the whole row in the diff).
         if (linesOk && !g.d->hunks.empty()) {
             const int hi = hunkAtB(g.d->hunks, (u32)line);
@@ -1714,43 +1826,53 @@ void mmRender() {
                 if (b > a) span(a, b, findPx, false);
             }
         }
-        // The text.
+        // The text: drawn into the row's strip the first time it shows, then reused.
         const u64 n = std::min<u64>(r.end - r.start, 8192);
         if (n == 0) continue;
-        if (bytes.size() < n + 8) bytes.resize((size_t)n + 8);
-        d.copy(r.start, bytes.data(), n);
-        const u8* kinds = hlOn() && linesOk ? hp.row(line, r.start, r.end) : nullptr;
-        int col = 0;
-        u64 bi = 0;
-        while (bi < n && col < maxCols) {
-            u32 cp;
-            const int len = decodeChar(bytes.data() + bi, n - bi, c.ansi, cp);
-            const int w = cellsFor(cp, col, c.tabw);
-            const u8 kind = kinds ? kinds[bi] : (u8)HL_TEXT;
-            bi += (u64)std::max(1, len);
-            if (cp > ' ' && cp != 0x7F && !(cp >= 0x80 && cp < 0xA0) && cp != 0x3000 && cp != 0xA0) {
-                const u32 fc = kind == HL_TEXT ? fgPx : mmPx(hlColor(kind));
-                const u8* gl = mmGlyph(cp);
-                for (int k = 0; k < w && col + k < maxCols; k++) {
-                    const int x = textX + (col + k) * s;
-                    if (g.mmChars) {
-                        for (int gy = 0; gy < 2 * s; gy++) {
-                            const int yy = y + gy;
-                            if (yy < 0 || yy >= H) continue;
-                            for (int gx = 0; gx < s; gx++) {
-                                const int a = gl[gy * s + gx];
-                                if (a) {
-                                    u32& px = p[(size_t)yy * W + x + gx];
-                                    px = mmMix(px, fc, a);
-                                }
+        auto found = m.strips.find(r.start);
+        if (found == m.strips.end()) {
+            Minimap::Strip st;
+            st.col.assign((size_t)W * lh, 0);
+            st.a.assign((size_t)W * lh, 0);
+            if (bytes.size() < n + 8) bytes.resize((size_t)n + 8);
+            d.copy(r.start, bytes.data(), n);
+            const u8* kinds = hlOn() && linesOk ? hp.row(line, r.start, r.end) : nullptr;
+            int col = 0;
+            u64 bi = 0;
+            while (bi < n && col < maxCols) {
+                u32 cp;
+                const int len = decodeChar(bytes.data() + bi, n - bi, c.ansi, cp);
+                const int w = cellsFor(cp, col, c.tabw);
+                const u8 kind = kinds ? kinds[bi] : (u8)HL_TEXT;
+                bi += (u64)std::max(1, len);
+                if (cp > ' ' && cp != 0x7F && !(cp >= 0x80 && cp < 0xA0) && cp != 0x3000 && cp != 0xA0) {
+                    const u32 fc = kind == HL_TEXT ? fgPx : mmPx(hlColor(kind));
+                    const u8* gl = mmGlyph(cp);
+                    for (int k = 0; k < w && col + k < maxCols; k++) {
+                        const int x = textX + (col + k) * s;
+                        for (int gy = 0; gy < lh; gy++)
+                            for (int gx = 0; gx < s && x + gx < W; gx++) {
+                                // characters: the glyph's ink; blocks: half the row, a gap below
+                                const int a = g.mmChars ? gl[gy * s + gx] : (gy < std::max(1, lh / 2) ? 140 : 0);
+                                if (!a) continue;
+                                st.col[(size_t)gy * W + x + gx] = fc;
+                                st.a[(size_t)gy * W + x + gx] = (u8)a;
                             }
-                        }
-                    } else {
-                        mmFill(p, W, H, x, y, x + s, y + std::max(1, lh / 2), fc, 140);  // blocks, a gap between rows
                     }
                 }
+                col += w;
             }
-            col += w;
+            found = m.strips.emplace(r.start, std::move(st)).first;
+        }
+        const Minimap::Strip& st = found->second;
+        for (int gy = 0; gy < lh; gy++) {
+            const int yy = y + gy;
+            if (yy < 0 || yy >= H) continue;
+            u32* dst = &p[(size_t)yy * W];
+            const u32* sc = &st.col[(size_t)gy * W];
+            const u8* sa = &st.a[(size_t)gy * W];
+            for (int x = 0; x < W; x++)
+                if (sa[x]) dst[x] = mmMix(dst[x], sc[x], sa[x]);
         }
     }
     // A soft shadow on the left edge when the text goes on under the minimap.
@@ -2332,6 +2454,19 @@ void paintStatus(HWND hwnd) {
     RECT t = {rc.left + pad, rc.top + 1, rc.right - pad, rc.bottom};
     DrawTextW(dc, g.statusRight.c_str(), (int)g.statusRight.size(), &t,
               DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    // Background work for this file (version control, who changed what): a
+    // spinner with what it is, left of the details on the right.
+    if (const wchar_t* what = bgWork(); what && GetTickCount64() - g_bgSince >= 250) {
+        SIZE rs = {};
+        GetTextExtentPoint32W(dc, g.statusRight.c_str(), (int)g.statusRight.size(), &rs);
+        SIZE ws = {};
+        GetTextExtentPoint32W(dc, what, lstrlenW(what), &ws);
+        const int gap = MulDiv(16, g.dpi, 96), x1 = (int)t.right - rs.cx - gap, x0 = x1 - ws.cx;
+        RECT wr = {x0, t.top, x1, t.bottom};
+        SetTextColor(dc, g.pal.faceDim);
+        DrawTextW(dc, what, -1, &wr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        drawSpinner(dc, x0 - spinnerW() / 2 - MulDiv(4, g.dpi, 96), (t.top + t.bottom) / 2, g.pal.face);
+    }
     if (busy() && GetTickCount64() - g_busy.since >= 150) {  // after a moment: the throbber instead of the position
         paintBusy(dc, t);
     } else
@@ -2649,6 +2784,7 @@ void startVcsQuery(bool samePath) {
         g.d->p4Asked = false;
     }
     g.d->vcsPending = !g.d->path.empty();
+    if (g.d->vcsPending) spinKick();
     if (g.d->path.empty()) return;
     std::wstring path = g.d->path, spec = g.d->baseSpec;
     HWND frame = g.frame;
@@ -3568,6 +3704,7 @@ auto awaitWork(const std::wstring& label, F&& work) -> decltype(work()) {
         g_busy.since = GetTickCount64();
         g_busy.frame = 0;
         SetTimer(g.frame, kTimerBusy, 90, nullptr);
+        spinKick();
     }
     const std::wstring prevLabel = g_busy.label;
     g_busy.label = label;
@@ -3618,15 +3755,21 @@ RunResult runAwait(const std::wstring& cmd, const std::wstring& cwd, unsigned lo
 }
 
 // The throbber: eight squares around a circle, one bright, going round.
-void paintBusy(HDC dc, RECT r) {
+// A spinner centred on (cx, cy), fading into `bg`.
+void drawSpinner(HDC dc, int cx, int cy, COLORREF bg) {
     const int sz = std::max(2, MulDiv(3, g.dpi, 96)), rad = MulDiv(5, g.dpi, 96);
-    const int cx = r.left + rad + sz, cy = (r.top + r.bottom) / 2;
     for (int i = 0; i < 8; i++) {
         const double a = i * 3.14159265 / 4;
         const int x = cx + (int)std::lround(std::cos(a) * rad) - sz / 2, y = cy + (int)std::lround(std::sin(a) * rad) - sz / 2;
-        const int age = (g_busy.frame - i + 8 * 1000) % 8;  // 0: the bright one
-        fillRect(dc, x, y, x + sz, y + sz, blend(g.pal.accent, g.pal.face, std::max(15, 100 - age * 14)));
+        const int age = (g_spinFrame - i + 8 * 1000) % 8;  // 0: the bright one
+        fillRect(dc, x, y, x + sz, y + sz, blend(g.pal.accent, bg, std::max(15, 100 - age * 14)));
     }
+}
+
+void paintBusy(HDC dc, RECT r) {
+    const int sz = std::max(2, MulDiv(3, g.dpi, 96)), rad = MulDiv(5, g.dpi, 96);
+    const int cx = r.left + rad + sz, cy = (r.top + r.bottom) / 2;
+    drawSpinner(dc, cx, cy, g.pal.face);
     RECT t = {cx + rad + sz + MulDiv(8, g.dpi, 96), r.top, r.right, r.bottom};
     std::wstring label = g_busy.label + L"\x2026";
     SetTextColor(dc, g.pal.faceText);
@@ -5100,6 +5243,7 @@ struct BarButton {
     int row;              // 0 first row, 1 replace row
     RECT rc;
     const wchar_t* tip;
+    bool outside = false;  // compact bar: a button of its own right of the box (not inside it)
 };
 
 struct Bar {
@@ -5118,6 +5262,7 @@ struct Bar {
     std::function<void()> changed;        // the first box's text changed
     HWND tabTo = nullptr;                 // where Tab goes from the box (the editor when not set)
     bool compact = false;                 // one search box filling the bar: icon, placeholder, count inside
+    bool spinning = false;                // compact: a spinner before the count (indexing, searching)
     int statusRight = 0;                  // compact: where the count ends (buttons to its right)
     const wchar_t* placeholder = nullptr; // grey text while the box is empty
 };
@@ -5126,7 +5271,7 @@ Bar g_findBar, g_dataBar, g_fvBar;  // g_fvBar: the folder view's file search
 Bar g_clBar, g_wsBar;                // the search boxes of the Changelists and Workspace Files windows
 const wchar_t* const kBarClass = L"JustNotepadBar";
 enum BarIds { BAR_ENTER = 1, BAR_SHIFTENTER = 2, BAR_ESC = 3, BAR_CASE = 10, BAR_WORD, BAR_PREV, BAR_NEXT, BAR_CLOSE,
-              BAR_REPLMODE, BAR_REPLACE, BAR_REPLACEALL };
+              BAR_REPLMODE, BAR_REPLACE, BAR_REPLACEALL, BAR_GITHUB };
 
 int barRowH() { return stripH(); }
 // How far an edit control sits inside the text box drawn around it (at 100%).
@@ -5146,18 +5291,21 @@ RECT compactBox(const Bar& b) {
     RECT rc;
     GetClientRect(b.wnd, &rc);
     const int rh = barRowH(), pad = MulDiv(4, g.dpi, 96), bh = ctlH();
-    return {pad, (rh - bh) / 2, std::max(pad + MulDiv(40, g.dpi, 96), (int)rc.right - pad), (rh - bh) / 2 + bh};
+    int right = (int)rc.right - pad;
+    for (const BarButton& bt : b.buttons)
+        if (bt.outside) right -= bh + pad;  // square buttons beside the box
+    return {pad, (rh - bh) / 2, std::max(pad + MulDiv(40, g.dpi, 96), right), (rh - bh) / 2 + bh};
 }
 
 int compactStatusW(const Bar& b) {
-    if (b.status.empty()) return 0;
+    if (b.status.empty()) return b.spinning ? spinnerW() + MulDiv(8, g.dpi, 96) : 0;
     HDC dc = GetDC(b.wnd);
     HGDIOBJ of = SelectObject(dc, g.uiFont);
     SIZE sz = {};
     GetTextExtentPoint32W(dc, b.status.c_str(), (int)b.status.size(), &sz);
     SelectObject(dc, of);
     ReleaseDC(b.wnd, dc);
-    return sz.cx + MulDiv(8, g.dpi, 96);
+    return sz.cx + MulDiv(8, g.dpi, 96) + (b.spinning ? spinnerW() + MulDiv(6, g.dpi, 96) : 0);
 }
 
 // The buttons' tooltips: one per button, moved along when the layout changes.
@@ -5189,7 +5337,15 @@ void barLayout(Bar& b) {
         const RECT box = compactBox(b);
         const int inset = MulDiv(2, g.dpi, 96);  // between the box's edge and what is inside it
         int right = box.right - inset;
-        for (BarButton& bt : b.buttons) {  // small square buttons inside the box, on the right
+        int outX = box.right + MulDiv(4, g.dpi, 96);
+        for (BarButton& bt : b.buttons) {
+            if (bt.outside) {  // beside the box, as tall as it
+                const int bs = box.bottom - box.top;
+                bt.rc = {outX, box.top, outX + bs, box.bottom};
+                outX += bs + MulDiv(4, g.dpi, 96);
+                continue;
+            }
+            // small square buttons inside the box, on the right
             const int bs = box.bottom - box.top - 2 * inset;
             bt.rc = {right - bs, box.top + inset, right, box.top + inset + bs};
             right -= bs + inset;
@@ -5282,13 +5438,37 @@ void paintBar(HWND hwnd) {
             const BarButton& bt = b.buttons[k];
             const bool hot = b.hot == (int)k, held = hot && b.press == (int)k;
             drawGhostButton(dc, bt.rc, held ? BTN_PRESSED : hot ? BTN_HOT : BTN_NORMAL, g.pal);
+            if (bt.id == BAR_GITHUB) {
+                // A branch: two commits on a line and one off to the side, joined.
+                const COLORREF c = hot ? g.pal.fg : ic;
+                const int w = bt.rc.right - bt.rc.left, cxL = bt.rc.left + w * 2 / 5, cxR = bt.rc.left + w * 2 / 3;
+                const int yT = bt.rc.top + w / 4, yB = bt.rc.bottom - w / 4, yM = (yT + yB) / 2, d = std::max(2, w / 9);
+                HPEN bp = CreatePen(PS_SOLID, std::max(1, g.dpi * 3 / 192), c);
+                HGDIOBJ op2 = SelectObject(dc, bp), ob2 = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                MoveToEx(dc, cxL, yT + d, nullptr);
+                LineTo(dc, cxL, yB - d);
+                MoveToEx(dc, cxR, yT + d, nullptr);
+                LineTo(dc, cxR, yM);
+                LineTo(dc, cxL, yM + (yB - yM) / 2);
+                Ellipse(dc, cxL - d, yT - d, cxL + d + 1, yT + d + 1);
+                Ellipse(dc, cxL - d, yB - d, cxL + d + 1, yB + d + 1);
+                Ellipse(dc, cxR - d, yT - d, cxR + d + 1, yT + d + 1);
+                SelectObject(dc, ob2);
+                SelectObject(dc, op2);
+                DeleteObject(bp);
+                continue;
+            }
             drawGlyph(dc, glyphBox(bt.rc), (Glyph)bt.glyph, hot ? g.pal.fg : ic, ic, false);
         }
-        // The count, inside on the right.
-        if (!b.status.empty()) {
+        // The count, inside on the right (a spinner before it while busy).
+        if (!b.status.empty() || b.spinning) {
             RECT sr = {box.left, box.top, b.statusRight - MulDiv(4, g.dpi, 96), box.bottom};
             SetTextColor(dc, b.noMatch ? g.pal.error : g.pal.dim);
+            RECT calc = sr;
+            DrawTextW(dc, b.status.c_str(), -1, &calc, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
             DrawTextW(dc, b.status.c_str(), -1, &sr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            if (b.spinning)
+                drawSpinner(dc, sr.right - (calc.right - calc.left) - MulDiv(6, g.dpi, 96) - spinnerW() / 2, (box.top + box.bottom) / 2, g.pal.bg);
         }
         SelectObject(dc, of);
         BitBlt(wdc, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
@@ -8564,6 +8744,20 @@ bool boxPoint(int x, int y, u64& line, int& col) {
 
 // The bracket at (or just before) the caret and its partner.
 bool bracketPair(u64& a, u64& b) {
+    // Every paint asks: the answer is kept until the text or the caret changes.
+    static const Doc* cDoc = nullptr;
+    static u64 cVer = NPOS, cCaret = NPOS, cA = NPOS, cB = NPOS;
+    static bool cFound = false;
+    if (cDoc == &g.d->doc && cVer == g.d->doc.version() && cCaret == g.d->caret) {
+        a = cA;
+        b = cB;
+        return cFound;
+    }
+    cDoc = &g.d->doc;
+    cVer = g.d->doc.version();
+    cCaret = g.d->caret;
+    cFound = false;
+    cA = cB = NPOS;
     static const char open[] = "([{", close[] = ")]}";
     Doc& d = g.d->doc;
     const u64 n = d.size();
@@ -8577,19 +8771,42 @@ bool bracketPair(u64& a, u64& b) {
     const int idx = o ? (int)(o - open) : (int)(strchr(close, ch) - close);
     const u8 me = (u8)open[idx], other = (u8)close[idx];
     const bool fwd = o != nullptr;
-    int depth = 0;
-    u64 p = at;
+    // Walk out from it in blocks (reading byte by byte is far slower).
     const u64 limit = 1ull << 20;  // enough for any block on screen
-    for (u64 steps = 0; steps < limit; steps++) {
-        const u8 x = d.at(p);
-        if (x == me) depth += fwd ? 1 : -1;
-        else if (x == other) depth += fwd ? -1 : 1;
-        if (depth == 0) {
-            a = at;
-            b = p;
-            return true;
+    const u64 kBlock = 64u << 10;
+    std::vector<u8> buf((size_t)kBlock);
+    int depth = 0;
+    u64 done = 0;
+    if (fwd) {
+        for (u64 pos = at; pos < n && done < limit; pos += kBlock) {
+            const u64 got = d.copy(pos, buf.data(), std::min(kBlock, n - pos));
+            for (u64 i = 0; i < got; i++) {
+                const u8 x = buf[(size_t)i];
+                if (x == me) depth++;
+                else if (x == other && --depth == 0) {
+                    a = cA = at;
+                    b = cB = pos + i;
+                    return cFound = true;
+                }
+            }
+            done += got;
         }
-        if (fwd ? ++p >= n : p-- == 0) return false;
+    } else {
+        for (u64 end = at + 1; end > 0 && done < limit;) {
+            const u64 len = std::min(kBlock, end), pos = end - len;
+            const u64 got = d.copy(pos, buf.data(), len);
+            for (u64 i = got; i-- > 0;) {
+                const u8 x = buf[(size_t)i];
+                if (x == other) depth++;  // the closing bracket we started on, and nested ones
+                else if (x == me && --depth == 0) {
+                    a = cA = at;
+                    b = cB = pos + i;
+                    return cFound = true;
+                }
+            }
+            done += got;
+            end = pos;
+        }
     }
     return false;
 }
@@ -11451,6 +11668,7 @@ HMENU buildMenu() {
     AppendMenuW(view, MF_STRING, IDM_SIDEVIEW, L"Data &View / Preview\tCtrl+Shift+V");
     AppendMenuW(view, MF_STRING, IDM_HEXVIEW, L"Show as He&x");
     AppendMenuW(view, MF_STRING, IDM_TERMINAL_SHOW, L"&Terminal\tF5");
+    AppendMenuW(view, MF_STRING, IDM_PALETTE, L"&Search\tCtrl+Shift+F");
     AppendMenuW(view, MF_STRING, IDM_FOLDERVIEW, L"Fol&der View\tF6");
     AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(view, MF_STRING, IDM_FONT, L"&Font...");
@@ -11555,6 +11773,8 @@ HACCEL buildAccelerators() {
         {FVIRTKEY | FCONTROL, 'R', IDM_REVERTCHANGE},
         {FVIRTKEY, VK_F5, IDM_TERMINAL_SHOW},
         {FVIRTKEY, VK_F6, IDM_FOLDERVIEW},
+        {FVIRTKEY | FCONTROL | FSHIFT, 'F', IDM_PALETTE},
+        {FVIRTKEY | FCONTROL | FSHIFT, 'P', IDM_PALETTE},
         {FVIRTKEY | FALT, 'O', IDM_SWITCHHEADER},
         {FVIRTKEY | FCONTROL, 'P', IDM_PRINT},
         {FVIRTKEY | FCONTROL, VK_OEM_3, IDM_TERMINAL},
@@ -13618,16 +13838,30 @@ void fvShellMenu(const std::wstring& path, POINT screen) {
         return;
     }
     HMENU m = CreatePopupMenu();
-    const UINT first = 1, last = 0x7FFF;
+    const UINT first = 1, last = 0x7FFF, kGitHubCmd = 0x7FFF + 1;
+    const DWORD at = GetFileAttributesW(path.c_str());
+    const bool folderItem = at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY);
     if (SUCCEEDED(cm->QueryContextMenu(m, 0, first, last, CMF_NORMAL | CMF_EXPLORE | (GetKeyState(VK_SHIFT) < 0 ? CMF_EXTENDEDVERBS : 0)))) {
         // Submenus such as "Open with" and "Send to" are drawn by the shell.
         cm->QueryInterface(IID_IContextMenu3, (void**)&g_shellMenu3);
         if (!g_shellMenu3) cm->QueryInterface(IID_IContextMenu2, (void**)&g_shellMenu2);
+        if (folderItem) {  // ours, above the shell's
+            InsertMenuW(m, 0, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
+            InsertMenuW(m, 0, MF_BYPOSITION | MF_STRING, kGitHubCmd, L"Create &GitHub Repository Here...");
+        }
         UINT cmd = (UINT)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen.x, screen.y, g.frame, nullptr);
         if (g_shellMenu3) g_shellMenu3->Release();
         if (g_shellMenu2) g_shellMenu2->Release();
         g_shellMenu3 = nullptr;
         g_shellMenu2 = nullptr;
+        if (cmd == kGitHubCmd) {
+            const std::wstring folderPath = path;
+            DestroyMenu(m);
+            cm->Release();
+            CoTaskMemFree(pidl);
+            fvInitGitHub(folderPath);
+            return;
+        }
         if (cmd >= first) {
             CMINVOKECOMMANDINFOEX ci = {};
             ci.cbSize = sizeof(ci);
@@ -13819,8 +14053,11 @@ void fvStartIndex() {
     g_fvStop = false;
     g_fvIndexCount = 0;
     // While it runs: the count goes up in the box, and × stops it.
-    g_fvBar.buttons = {{BAR_CLOSE, nullptr, GLYPH_CLOSE, false, false, 0, {}, L"Stop indexing"}};
+    auto& bb = g_fvBar.buttons;
+    bb.erase(std::remove_if(bb.begin(), bb.end(), [](const BarButton& x) { return x.id == BAR_CLOSE; }), bb.end());
+    bb.insert(bb.begin(), BarButton{BAR_CLOSE, nullptr, GLYPH_CLOSE, false, false, 0, {}, L"Stop indexing"});
     SetTimer(g.frame, kTimerFvProgress, 200, nullptr);
+    spinKick();
     std::thread(buildFileIndex, g_fv.root, ++g_fvSearchGen, g.frame).detach();
 }
 
@@ -13888,7 +14125,8 @@ void fvFilter() {
 
 void fvIndexingDone() {
     g_fvIndexing = false;
-    g_fvBar.buttons.clear();
+    auto& bb = g_fvBar.buttons;
+    bb.erase(std::remove_if(bb.begin(), bb.end(), [](const BarButton& x) { return x.id == BAR_CLOSE; }), bb.end());
     KillTimer(g.frame, kTimerFvProgress);
     InvalidateRect(g_fvBar.wnd, nullptr, FALSE);
 }
@@ -13929,7 +14167,134 @@ void fvStartSearch() {
     fvFilter();  // at once, from the last index
 }
 
+// ---- folder view: put a folder on GitHub
+//
+// The button next to the search box (or "Create GitHub Repository Here" on a
+// folder's right-click menu): makes the folder a git repository if it is not
+// one, commits what is in it, creates the repository on GitHub with the
+// GitHub CLI (gh) and pushes. gh does the signing in: once, with
+// "gh auth login".
+
+std::wstring findGh() {
+    wchar_t buf[MAX_PATH];
+    if (SearchPathW(nullptr, L"gh.exe", nullptr, MAX_PATH, buf, nullptr)) return buf;
+    for (const wchar_t* env : {L"ProgramFiles", L"ProgramFiles(x86)", L"LOCALAPPDATA"}) {
+        wchar_t base[MAX_PATH];
+        if (!GetEnvironmentVariableW(env, base, MAX_PATH)) continue;
+        for (const wchar_t* sub : {L"\\GitHub CLI\\gh.exe", L"\\Programs\\GitHub CLI\\gh.exe"}) {
+            std::wstring p = std::wstring(base) + sub;
+            if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
+        }
+    }
+    return L"";
+}
+
+// A name GitHub takes: letters, digits, '-', '_' and '.'.
+std::wstring repoName(const std::wstring& folder) {
+    std::wstring n;
+    for (wchar_t c : leafName(folder)) n += (iswalnum(c) || c == L'-' || c == L'_' || c == L'.') && c < 128 ? c : L'-';
+    while (!n.empty() && n.back() == L'-') n.pop_back();
+    while (!n.empty() && n[0] == L'-') n.erase(0, 1);
+    return n.empty() ? std::wstring(L"repository") : n;
+}
+
+// Which folder the button means: the selected one, else the one shown.
+std::wstring fvTargetFolder() {
+    if (HTREEITEM sel = g_fv.tree ? TreeView_GetSelection(g_fv.tree) : nullptr) {
+        const size_t n = fvNodeOf(sel);
+        if (n < g_fv.nodes.size() && g_fv.nodes[n].kind == 1) return g_fv.nodes[n].path;
+    }
+    return g_fv.root;
+}
+
+void fvInitGitHub(const std::wstring& folder) {
+    if (folder.empty() || refuseWhileBusy()) return;
+    const std::wstring git = gitCmd();
+    if (git.empty()) {
+        msgBox(g.frame, L"Git is not installed (git.exe was not found).\n\nInstall it from https://git-scm.com, then try again.",
+               kAppName, MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    const std::wstring ghExe = findGh();
+    bool localOnly = false;
+    if (ghExe.empty()) {
+        const int r = msgBox(g.frame,
+                             L"Creating the repository on GitHub uses the GitHub CLI (gh), which is not installed.\n\n"
+                             L"Yes: open its download page (install it, then run \"gh auth login\" once).\n"
+                             L"No: only make the folder a local git repository for now.",
+                             kAppName, MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (r == IDYES) ShellExecuteW(g.frame, L"open", L"https://cli.github.com", nullptr, nullptr, SW_SHOWNORMAL);
+        if (r != IDNO) return;
+        localOnly = true;
+    }
+    std::wstring name = repoName(folder);
+    bool priv = true;
+    if (!localOnly) {
+        if (!inputBox(g.frame, L"Create GitHub Repository", (L"Repository name for " + folder + L":").c_str(), name)) return;
+        name = repoName(name);
+        const int v = msgBox(g.frame, (L"Make \"" + name + L"\" private?\n\nYes: private (only you and people you invite).\nNo: public.").c_str(),
+                             kAppName, MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (v == IDCANCEL) return;
+        priv = v == IDYES;
+    }
+    const std::wstring gh = ghExe.empty() ? L"" : quoted(ghExe);
+    struct Out { bool ok = false; std::wstring log, url; };
+    // Every step on a worker thread: the window stays usable meanwhile.
+    Out res = awaitWork(localOnly ? L"Creating the repository" : L"Creating the repository on GitHub", [&]() {
+        Out o;
+        auto run = [&](const std::wstring& cmd, unsigned long ms = 120000) {
+            RunResult r = runProcess(cmd, folder, ms, true, 4u << 20);
+            const std::wstring out = widenUtf8(r.out);
+            o.log += L"> " + cmd + L"\n" + out + (out.empty() || out.back() == L'\n' ? L"" : L"\n");
+            if (!r.started) o.log += L"(could not be started)\n";
+            return r.started && !r.timedOut && r.exitCode == 0;
+        };
+        const bool isRepo = runProcess(git + L" rev-parse --is-inside-work-tree", folder, 15000, true, 1 << 16).exitCode == 0;
+        if (!isRepo && !run(git + L" init -b main")) return o;
+        // A first commit, if there is none yet (GitHub needs something to push).
+        if (runProcess(git + L" rev-parse --verify HEAD", folder, 15000, true, 1 << 16).exitCode != 0) {
+            if (!run(git + L" add -A")) return o;
+            if (!run(git + L" commit -m \"Initial commit\"")) return o;
+        }
+        if (localOnly) {
+            o.ok = true;
+            return o;
+        }
+        if (!run(gh + L" auth status", 30000)) {
+            o.log += L"\nNot signed in to GitHub: run \"gh auth login\" once (in the terminal, F5), then try again.\n";
+            return o;
+        }
+        if (!run(gh + L" repo create " + quoted(name) + (priv ? L" --private" : L" --public") +
+                 L" --source . --remote origin --push", 300000))
+            return o;
+        // gh prints the new repository's address.
+        const size_t at = o.log.rfind(L"https://github.com/");
+        if (at != std::wstring::npos) o.url = o.log.substr(at, o.log.find_first_of(L" \r\n", at) - at);
+        o.ok = true;
+        return o;
+    });
+    refreshAllTabsVcs();  // files in that folder are now tracked
+    std::wstring log = res.log;
+    if (log.size() > 3000) log = L"\x2026" + log.substr(log.size() - 3000);
+    if (!res.ok) {
+        msgBox(g.frame, (L"The repository could not be created.\n\n" + log).c_str(), kAppName, MB_OK | MB_ICONERROR);
+        return;
+    }
+    if (localOnly) {
+        msgBox(g.frame, (folder + L"\n\nis now a git repository with its files committed.").c_str(), kAppName, MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    const std::wstring where = res.url.empty() ? L"github.com/" + name : res.url;
+    if (msgBox(g.frame, (L"Created " + where + L" and pushed the folder to it.\n\nOpen it in the browser?").c_str(), kAppName,
+               MB_YESNO | MB_ICONINFORMATION) == IDYES && !res.url.empty())
+        ShellExecuteW(g.frame, L"open", res.url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 void onFvBarAction(int id) {
+    if (id == BAR_GITHUB) {
+        fvInitGitHub(fvTargetFolder());
+        return;
+    }
     if (id == BAR_CLOSE) {  // stop indexing: search what was listed so far
         g_fvStop = true;
         return;
@@ -14654,6 +15019,9 @@ void fvFollow(bool force) {
 void setupFvBar() {
     createBar(g_fvBar, g.frame, false);
     g_fvBar.compact = true;
+    BarButton gh{BAR_GITHUB, nullptr, 0, false, false, 0, {}, L"Create a GitHub repository from this folder"};
+    gh.outside = true;
+    g_fvBar.buttons.push_back(gh);
     g_fvBar.placeholder = L"Search files (Enter)";
     g_fvBar.action = onFvBarAction;
     g_fvBar.changed = []() {
@@ -14897,6 +15265,756 @@ bool allowedWhileBusy(int id) {
     return (id >= IDM_UNDO && id < IDM_SWITCHHEADER) || (id >= IDM_WRAP && id < 1300) || id == IDM_ABOUT;
 }
 
+// ====================================================================== the palette (Ctrl+Shift+F)
+//
+// One box in the middle at the top of the window: type, and it finds the
+// project's files (the Git repository or Perforce workspace of the file in
+// front; without one, the open files) and every command in the menus, best
+// matches first. Up / Down choose, Enter opens or runs, Esc closes. Starting
+// with ">" lists only commands.
+
+const wchar_t* const kPaletteClass = L"JustNotepadPalette";
+
+struct PaletteItem {
+    bool command = false;
+    std::wstring title, detail, keys;  // name; folder or menu path; shortcut
+    std::wstring path;                 // a file
+    UINT id = 0;                       // a command
+    int score = 0;
+    int icon = -1;                     // system image list index, files
+    bool content = false;              // a line inside a file: off / len are the match, in the file's bytes
+    u64 off = 0;
+    u32 len = 0;
+};
+
+// Searching inside the files runs on worker threads; matches come back in batches.
+const UINT WM_APP_PALGREP = WM_APP + 70;
+const UINT_PTR kPalGrepTimer = 1;
+std::atomic<unsigned> g_grepGen{0};
+struct GrepBatch {
+    unsigned gen = 0;
+    std::vector<PaletteItem> hits;
+    bool done = false;
+    size_t files = 0;  // files searched (with `done`)
+};
+
+struct CmdPalette {
+    HWND wnd = nullptr, edit = nullptr;
+    std::vector<PaletteItem> items, commands;
+    int sel = 0, top = 0, hot = -1;
+    std::wstring note;  // shown instead of results ("Indexing the project…")
+    HIMAGELIST icons = nullptr;
+    std::vector<PaletteItem> named;  // files and commands by name, best first
+    std::vector<PaletteItem> found;  // matches inside files, as they arrive
+    bool grepping = false;
+    std::wstring grepNote;           // "Searching in files…", "24 matches in files"
+} g_pal;  // (not to be mixed up with g.pal, the colours)
+
+int palRowH() { return std::max(MulDiv(30, g.dpi, 96), g.uiTextH + MulDiv(12, g.dpi, 96)); }
+int palBoxH() { return std::max(MulDiv(38, g.dpi, 96), g.uiTextH + MulDiv(18, g.dpi, 96)); }
+const int kPalRows = 12;
+
+// Every command in the menus, as "File › Tabs › Close Tab" with its keys.
+void palCollect(HMENU m, const std::wstring& path, std::vector<PaletteItem>& out) {
+    const int n = GetMenuItemCount(m);
+    for (int i = 0; i < n; i++) {
+        MENUITEMINFOW mii = {sizeof(mii)};
+        mii.fMask = MIIM_ID | MIIM_SUBMENU | MIIM_FTYPE | MIIM_STATE;
+        if (!GetMenuItemInfoW(m, (UINT)i, TRUE, &mii) || (mii.fType & MFT_SEPARATOR)) continue;
+        std::wstring text = themeMenuItemText(m, i), keys;
+        if (size_t tab = text.find(L'\t'); tab != std::wstring::npos) {
+            keys = text.substr(tab + 1);
+            text.resize(tab);
+        }
+        std::wstring clean;
+        for (size_t k = 0; k < text.size(); k++) {
+            if (text[k] == L'&') {
+                if (k + 1 < text.size() && text[k + 1] == L'&') clean += L'&', k++;
+                continue;
+            }
+            clean += text[k];
+        }
+        while (!clean.empty() && (clean.back() == L'.' || clean.back() == L'\x2026')) clean.pop_back();  // "Open..."
+        if (clean.empty()) continue;
+        if (mii.hSubMenu) {
+            palCollect(mii.hSubMenu, path.empty() ? clean : path + L" \x203A " + clean, out);
+            continue;
+        }
+        // Lists that change (recent files, revisions, tabs) are not commands.
+        if ((mii.wID >= IDM_RECENT0 && mii.wID <= IDM_RECENTCLEAR) || (mii.wID >= IDM_REV0 && mii.wID < IDM_REV0 + 1000) ||
+            (mii.wID >= IDM_TAB1 && mii.wID < IDM_TAB1 + 9) || mii.wID == IDM_PALETTE)
+            continue;
+        if (mii.fState & MFS_DISABLED) continue;  // not now
+        PaletteItem it;
+        it.command = true;
+        it.title = clean;
+        it.detail = path;
+        it.keys = keys;
+        it.id = mii.wID;
+        out.push_back(it);
+    }
+}
+
+std::string lowerUtf8(const std::wstring& w) {
+    std::wstring l = w;
+    if (!l.empty()) CharLowerBuffW(&l[0], (DWORD)l.size());
+    return toUtf8(l);
+}
+
+// The words of the query, lower case: every one must match.
+std::vector<std::string> palWords(const std::wstring& q) {
+    std::vector<std::string> v;
+    std::wstring cur;
+    for (wchar_t c : q + L" ") {
+        if (c == L' ') {
+            if (!cur.empty()) v.push_back(lowerUtf8(cur));
+            cur.clear();
+        } else {
+            cur += c;
+        }
+    }
+    return v;
+}
+
+int palScore(const std::wstring& text, const std::vector<std::string>& words) {
+    const std::string t = lowerUtf8(text);
+    int total = 0;
+    for (const std::string& w : words) {
+        const int s = pathMatchScore(t, w);
+        if (s < 0) return -1;
+        total += s;
+    }
+    return total;
+}
+
+PaletteItem palFile(const std::wstring& path, const std::wstring& root) {
+    PaletteItem it;
+    it.path = path;
+    it.title = fileNameOf(path);
+    std::wstring dir = parentFolder(path);
+    if (!root.empty() && dir.size() >= root.size() && _wcsnicmp(dir.c_str(), root.c_str(), root.size()) == 0) {
+        dir = dir.substr(root.size());
+        while (!dir.empty() && (dir[0] == L'\\' || dir[0] == L'/')) dir.erase(0, 1);
+    }
+    it.detail = dir;
+    it.icon = shellIcon(path, false, false);
+    return it;
+}
+
+void palLayout();
+
+// Every file of the list that contains `needle` (ASCII case ignored), up to a
+// few matches per file and a few hundred in all, with the line each is on.
+// Files never worth reading for text: images, builds, archives, game assets.
+bool skipForText(const std::wstring& path) {
+    static const wchar_t* const kSkip[] = {
+        L".png", L".jpg", L".jpeg", L".gif", L".bmp", L".ico", L".tga", L".dds", L".psd", L".exr", L".hdr", L".tif", L".tiff",
+        L".exe", L".dll", L".pdb", L".obj", L".o", L".lib", L".a", L".so", L".dylib", L".exp", L".ilk", L".idb", L".pch",
+        L".zip", L".7z", L".rar", L".gz", L".tar", L".pak", L".utoc", L".ucas", L".uasset", L".umap", L".ubulk", L".uexp",
+        L".mp3", L".wav", L".ogg", L".flac", L".mp4", L".mov", L".avi", L".mkv", L".bank", L".wem", L".bnk",
+        L".fbx", L".blend", L".max", L".ma", L".mb", L".abc", L".glb", L".ttf", L".otf", L".woff", L".woff2",
+        L".pdf", L".doc", L".docx", L".xls", L".xlsx", L".ppt", L".pptx", L".bin", L".dat", L".db", L".sqlite", L".class", L".jar"};
+    const size_t dot = path.find_last_of(L'.'), slash = path.find_last_of(L"\\/");
+    if (dot == std::wstring::npos || (slash != std::wstring::npos && dot < slash)) return false;
+    const wchar_t* ext = path.c_str() + dot;
+    for (const wchar_t* k : kSkip)
+        if (_wcsicmp(ext, k) == 0) return true;
+    return false;
+}
+
+// ASCII lower case, by table (faster than tolower per byte).
+const struct LowerTable {
+    char t[256];
+    LowerTable() {
+        for (int i = 0; i < 256; i++) t[i] = (char)(i >= 'A' && i <= 'Z' ? i + 32 : i);
+    }
+    char operator[](unsigned char c) const { return t[c]; }
+} kLower;
+
+void grepWorker(std::vector<std::wstring> files, std::string needle, unsigned gen, HWND to) {
+    // Only what can hold text.
+    files.erase(std::remove_if(files.begin(), files.end(), skipForText), files.end());
+    std::atomic<size_t> next{0}, total{0}, searched{0};
+    const size_t kPerFile = 20, kTotal = 500;
+    const u64 kMaxFile = 16u << 20;
+    for (char& c : needle) c = (char)tolower((unsigned char)c);
+    auto work = [&]() {
+        std::vector<char> buf, low;
+        for (;;) {
+            const size_t i = next.fetch_add(1);
+            if (i >= files.size() || g_grepGen.load() != gen || total.load() >= kTotal) return;
+            const std::wstring& path = files[i];
+            HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                   OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            if (h == INVALID_HANDLE_VALUE) continue;
+            LARGE_INTEGER sz = {};
+            if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || (u64)sz.QuadPart > kMaxFile) {
+                CloseHandle(h);
+                continue;
+            }
+            // The start first: a binary file (or UTF-16) is left after 4 KB, not read whole.
+            buf.resize((size_t)sz.QuadPart);
+            DWORD got = 0;
+            const DWORD head = (DWORD)std::min<u64>(buf.size(), 4096);
+            BOOL ok = ReadFile(h, buf.data(), head, &got, nullptr) && got == head;
+            if (ok && memchr(buf.data(), 0, got)) ok = FALSE;
+            if (ok && buf.size() > head) {
+                DWORD more = 0;
+                ok = ReadFile(h, buf.data() + head, (DWORD)(buf.size() - head), &more, nullptr);
+                got += more;
+            }
+            CloseHandle(h);
+            searched++;
+            if (!ok) continue;
+            buf.resize(got);
+            // Cheap first: is it in there at all? (Case ignored: both cases of the first byte.)
+            const char f0 = needle[0], f1 = (char)toupper((unsigned char)needle[0]);
+            if (!memchr(buf.data(), f0, buf.size()) && (f0 == f1 || !memchr(buf.data(), f1, buf.size()))) continue;
+            low.resize(buf.size());
+            for (size_t k = 0; k < buf.size(); k++) low[k] = kLower[(unsigned char)buf[k]];
+            const std::string_view hay(low.data(), low.size());
+            auto* b = new GrepBatch;
+            b->gen = gen;
+            size_t at = 0, lineNo = 0, counted = 0;
+            while (b->hits.size() < kPerFile && (at = hay.find(needle, at)) != std::string_view::npos) {
+                lineNo += (size_t)std::count(low.begin() + (std::ptrdiff_t)counted, low.begin() + (std::ptrdiff_t)at, '\n');
+                counted = at;
+                size_t ls = hay.rfind('\n', at);
+                ls = ls == std::string_view::npos ? 0 : ls + 1;
+                size_t le = hay.find('\n', at);
+                if (le == std::string_view::npos) le = hay.size();
+                // The line, from its first non-blank character, cut to a readable length.
+                size_t t0 = ls;
+                while (t0 < at && (buf[t0] == ' ' || buf[t0] == '\t')) t0++;
+                if (at - t0 > 60) t0 = at - 40;
+                size_t t1 = std::min(le, t0 + 220);
+                while (t1 > t0 && (buf[t1 - 1] == '\r' || buf[t1 - 1] == ' ')) t1--;
+                PaletteItem it;
+                it.content = true;
+                it.path = path;
+                it.off = at;
+                it.len = (u32)needle.size();
+                it.title = fileNameOf(path) + L":" + std::to_wstring(lineNo + 1);
+                it.detail = widenUtf8(std::string(buf.data() + t0, t1 - t0));
+                for (wchar_t& c : it.detail)
+                    if (c == L'\t') c = L' ';
+                b->hits.push_back(std::move(it));
+                at += std::max<size_t>(1, needle.size());
+                if (total.fetch_add(1) + 1 >= kTotal) break;
+            }
+            if (b->hits.empty() || !PostMessageW(to, WM_APP_PALGREP, 0, (LPARAM)b)) delete b;
+        }
+    };
+    const unsigned n = std::clamp(std::thread::hardware_concurrency(), 2u, 8u);
+    std::vector<std::thread> pool;
+    for (unsigned i = 0; i < n; i++) pool.emplace_back(work);
+    for (auto& t : pool) t.join();
+    auto* end = new GrepBatch;
+    end->gen = gen;
+    end->done = true;
+    end->files = searched.load();
+    if (!PostMessageW(to, WM_APP_PALGREP, 0, (LPARAM)end)) delete end;
+}
+
+// Puts the two lists together: names first, then the matches inside files.
+void palMerge(bool keepSel) {
+    std::wstring curPath;
+    u64 curOff = 0;
+    UINT curId = 0;
+    if (keepSel && g_pal.sel >= 0 && g_pal.sel < (int)g_pal.items.size()) {
+        curPath = g_pal.items[(size_t)g_pal.sel].path;
+        curOff = g_pal.items[(size_t)g_pal.sel].off;
+        curId = g_pal.items[(size_t)g_pal.sel].id;
+    }
+    g_pal.items = g_pal.named;
+    g_pal.items.insert(g_pal.items.end(), g_pal.found.begin(), g_pal.found.end());
+    if (keepSel)
+        for (size_t i = 0; i < g_pal.items.size(); i++)
+            if (g_pal.items[i].path == curPath && g_pal.items[i].off == curOff && g_pal.items[i].id == curId) g_pal.sel = (int)i;
+    g_pal.sel = std::clamp(g_pal.sel, 0, std::max(0, (int)g_pal.items.size() - 1));
+    if (!g_pal.items.empty() && g_pal.note == L"Nothing matches") g_pal.note.clear();
+    palLayout();
+}
+
+// After a pause in typing: search inside the files (the project's, or the open ones).
+void palStartGrep() {
+    std::wstring q = editText(g_pal.edit);
+    while (!q.empty() && q.back() == L' ') q.pop_back();
+    while (!q.empty() && q[0] == L' ') q.erase(0, 1);
+    const unsigned gen = ++g_grepGen;
+    g_pal.found.clear();
+    if (q.size() < 2 || q[0] == L'>') {
+        g_pal.grepping = false;
+        g_pal.grepNote.clear();
+        palMerge(true);
+        return;
+    }
+    std::vector<std::wstring> files;
+    if (Project* p = projectOf(g.d, true); p && p->idx) {
+        const std::wstring root = projRoot(p);
+        files.reserve(p->idx->size());
+        for (u32 i = 0; i < (u32)p->idx->size(); i++) files.push_back(joinPath(root, widenUtf8(std::string(p->idx->path(i)))));
+    } else {
+        for (auto& t : g.tabs)
+            if (!t->path.empty()) files.push_back(t->path);
+    }
+    // The folder of the file in front first: its matches come in soonest.
+    if (const std::wstring here = parentFolder(g.d->path); !here.empty())
+        std::stable_partition(files.begin(), files.end(), [&](const std::wstring& f) { return isUnder(f, here); });
+    g_pal.grepping = true;
+    g_pal.grepNote = L"Searching in files\x2026";
+    InvalidateRect(g_pal.wnd, nullptr, FALSE);
+    spinKick();
+    std::thread(grepWorker, std::move(files), toUtf8(q), gen, g_pal.wnd).detach();
+}
+
+void palGrepBatch(GrepBatch* b) {
+    std::unique_ptr<GrepBatch> keep(b);
+    if (b->gen != g_grepGen.load()) return;
+    if (b->done) {
+        KillTimer(g_pal.wnd, 2);
+        palMerge(true);  // the last ones
+        g_pal.grepping = false;
+        const size_t n = g_pal.found.size();
+        g_pal.grepNote = n == 0 ? L"No matches in files" : std::to_wstring(n) + (n == 1 ? L" match in files" : L" matches in files");
+        InvalidateRect(g_pal.wnd, nullptr, FALSE);
+        return;
+    }
+    for (PaletteItem& it : b->hits) {
+        it.icon = shellIcon(it.path, false, false);
+        g_pal.found.push_back(std::move(it));
+    }
+    SetTimer(g_pal.wnd, 2, 80, nullptr);  // shown with the next ones (see WM_TIMER 2)
+}
+
+void palSearch() {
+    std::wstring q = editText(g_pal.edit);
+    const bool onlyCommands = !q.empty() && q[0] == L'>';
+    if (onlyCommands) q.erase(0, 1);
+    const std::vector<std::string> words = palWords(q);
+    g_pal.items.clear();
+    g_pal.note.clear();
+    // Files.
+    if (!onlyCommands) {
+        Project* const p = projectOf(g.d, true);
+        if (p) {
+            const std::shared_ptr<const ProjectIndex> idx = p->idx;
+            const std::wstring root = projRoot(p);
+            if (!idx) {
+                g_pal.note = L"Reading the project's files\x2026";
+            } else if (!words.empty()) {
+                std::string query;
+                for (const std::string& w : words) query += (query.empty() ? "" : " ") + w;
+                for (const auto& h : idx->search(query, 60)) {
+                    PaletteItem it = palFile(joinPath(root, widenUtf8(std::string(idx->path(h.file)))), root);
+                    it.score = h.score;
+                    g_pal.items.push_back(it);
+                }
+            }
+        }
+        // The open files: listed while the box is empty, and searched when
+        // there is no project (then they are all there is).
+        if (words.empty() || !p)
+            for (auto& t : g.tabs) {
+                if (t->path.empty()) continue;
+                const int sc = words.empty() ? (t.get() == g.d ? 1 : 0) : palScore(t->path, words);
+                if (sc < 0) continue;
+                PaletteItem it = palFile(t->path, p ? projRoot(p) : std::wstring());
+                it.score = sc;
+                g_pal.items.push_back(it);
+            }
+    }
+    // Commands.
+    if (!words.empty() || onlyCommands)
+        for (const PaletteItem& c : g_pal.commands) {
+            const int s = words.empty() ? 0 : palScore(c.title + L" " + c.detail, words);
+            if (s < 0) continue;
+            PaletteItem it = c;
+            it.score = s;
+            g_pal.items.push_back(it);
+        }
+    std::stable_sort(g_pal.items.begin(), g_pal.items.end(), [](const PaletteItem& a, const PaletteItem& b) { return a.score > b.score; });
+    if (g_pal.items.size() > 200) g_pal.items.resize(200);
+    if (g_pal.items.empty() && g_pal.note.empty() && !words.empty()) g_pal.note = L"Nothing matches";
+    g_pal.named = std::move(g_pal.items);
+    // The matches inside files were for other words: they go, and come back
+    // for these once typing pauses.
+    ++g_grepGen;
+    g_pal.found.clear();
+    g_pal.grepping = false;
+    g_pal.grepNote.clear();
+    KillTimer(g_pal.wnd, kPalGrepTimer);
+    if (!onlyCommands && q.size() >= 2) {
+        SetTimer(g_pal.wnd, kPalGrepTimer, 150, nullptr);
+        g_pal.grepNote = L"Searching in files\x2026";
+        spinKick();
+    }
+    if (!g_pal.note.empty()) spinKick();  // reading the project's list
+    g_pal.sel = 0;
+    g_pal.top = 0;
+    palMerge(false);
+}
+
+void palClose() {
+    if (!g_pal.wnd || !IsWindowVisible(g_pal.wnd)) return;
+    ++g_grepGen;  // any search still running stops
+    KillTimer(g_pal.wnd, kPalGrepTimer);
+    ShowWindow(g_pal.wnd, SW_HIDE);
+    SetFocus(g.view);
+}
+
+void palRun(int i) {
+    if (i < 0 || i >= (int)g_pal.items.size()) return;
+    const PaletteItem it = g_pal.items[(size_t)i];
+    palClose();
+    if (it.command) {
+        PostMessageW(g.frame, WM_COMMAND, it.id, 0);
+        return;
+    }
+    if (!openInTab(it.path) || !it.content || _wcsicmp(g.d->path.c_str(), it.path.c_str()) != 0) return;
+    // The match is at a byte offset in the file; the text starts after any BOM.
+    const u64 n = g.d->doc.size();
+    const u64 pos = std::min(n, it.off >= g.d->bomSkip ? it.off - g.d->bomSkip : 0);
+    g.d->anchor = pos;
+    g.d->caret = std::min(n, pos + it.len);
+    g.d->wantCol = -1;
+    refresh(true);
+}
+
+// Places the window: centred near the top of the editor, as tall as its rows.
+void palLayout() {
+    if (!g_pal.wnd) return;
+    RECT fr;
+    GetClientRect(g.frame, &fr);
+    const int W = std::min<int>(MulDiv(640, g.dpi, 96), std::max<int>(MulDiv(300, g.dpi, 96), (int)fr.right - MulDiv(80, g.dpi, 96)));
+    const int rows = std::min<int>(kPalRows, (int)g_pal.items.size() + (g_pal.note.empty() ? 0 : 1));
+    const int pad = MulDiv(6, g.dpi, 96);
+    const int H = palBoxH() + pad * 2 + rows * palRowH() + (rows ? pad : 0);
+    // In the middle of the window. Its top stays put as the results come and
+    // go: it is placed as if it were full.
+    const int Hfull = palBoxH() + pad * 3 + kPalRows * palRowH();
+    POINT pt = {((int)fr.right - W) / 2, std::max<int>(titleH(), ((int)fr.bottom - Hfull) / 2)};
+    ClientToScreen(g.frame, &pt);
+    SetWindowPos(g_pal.wnd, HWND_TOP, pt.x, pt.y, W, H, SWP_NOACTIVATE);
+    const int eh = g.uiTextH;
+    MoveWindow(g_pal.edit, pad + MulDiv(34, g.dpi, 96), pad + (palBoxH() - eh) / 2, W - 2 * pad - MulDiv(44 + 150, g.dpi, 96), eh, TRUE);
+    InvalidateRect(g_pal.wnd, nullptr, FALSE);
+}
+
+void palEnsureVisible() {
+    if (g_pal.sel < g_pal.top) g_pal.top = g_pal.sel;
+    if (g_pal.sel >= g_pal.top + kPalRows) g_pal.top = g_pal.sel - kPalRows + 1;
+    InvalidateRect(g_pal.wnd, nullptr, FALSE);
+}
+
+// The palette is waiting: on the search inside files, or for the project's list.
+bool palSpinning() {
+    if (!g_pal.wnd || !IsWindowVisible(g_pal.wnd)) return false;
+    return g_pal.grepping || (g_pal.items.empty() && g_pal.note.find(L"Reading") == 0) ||
+           (!g_pal.grepNote.empty() && g_pal.grepNote.find(L"Searching") == 0);
+}
+
+void paintPalette(HWND hwnd) {
+    PAINTSTRUCT ps;
+    HDC wdc = BeginPaint(hwnd, &ps);
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    HDC dc = CreateCompatibleDC(wdc);
+    HBITMAP bmp = CreateCompatibleBitmap(wdc, std::max(1, (int)rc.right), std::max(1, (int)rc.bottom));
+    HGDIOBJ ob = SelectObject(dc, bmp);
+    const int one = std::max(1, MulDiv(1, g.dpi, 96)), pad = MulDiv(6, g.dpi, 96);
+    // A panel lifted off the window by its shadow (no edges anywhere): its
+    // own face, the text field a shade apart.
+    fillRect(dc, 0, 0, rc.right, rc.bottom, g.pal.face);
+    RECT box = {pad, pad, rc.right - pad, pad + palBoxH()};
+    fillRect(dc, box.left, box.top, box.right, box.bottom, g.pal.bg);
+    // Searching inside files: how it is going, at the right of the box.
+    if (!g_pal.grepNote.empty() || palSpinning()) {
+        HGDIOBJ of0 = SelectObject(dc, g.uiFont);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, g.pal.dim);
+        RECT nr = {box.left, box.top, box.right - MulDiv(10, g.dpi, 96), box.bottom};
+        DrawTextW(dc, g_pal.grepNote.c_str(), -1, &nr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (palSpinning()) {
+            SIZE ns = {};
+            GetTextExtentPoint32W(dc, g_pal.grepNote.c_str(), (int)g_pal.grepNote.size(), &ns);
+            drawSpinner(dc, nr.right - ns.cx - MulDiv(8, g.dpi, 96) - spinnerW() / 2, (box.top + box.bottom) / 2, g.pal.bg);
+        }
+        SelectObject(dc, of0);
+    }
+    {
+        const int r = MulDiv(6, g.dpi, 96), cx = box.left + MulDiv(17, g.dpi, 96), cy = (box.top + box.bottom) / 2 - one;
+        HPEN pen = CreatePen(PS_SOLID, std::max(1, g.dpi * 3 / 192), g.pal.dim);
+        HGDIOBJ op = SelectObject(dc, pen), obr = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Ellipse(dc, cx - r, cy - r, cx + r + 1, cy + r + 1);
+        MoveToEx(dc, cx + r - one, cy + r - one, nullptr);
+        LineTo(dc, cx + r + MulDiv(5, g.dpi, 96), cy + r + MulDiv(5, g.dpi, 96));
+        SelectObject(dc, obr);
+        SelectObject(dc, op);
+        DeleteObject(pen);
+    }
+    HGDIOBJ of = SelectObject(dc, g.uiFont);
+    SetBkMode(dc, TRANSPARENT);
+    // The rows.
+    const int rh = palRowH(), y0 = box.bottom + pad, x0 = pad, x1 = rc.right - pad;
+    const int isz = MulDiv(16, g.dpi, 96), gap = MulDiv(10, g.dpi, 96);
+    int y = y0;
+    if (!g_pal.note.empty() && g_pal.items.empty()) {
+        RECT t = {x0 + gap, y, x1 - gap, y + rh};
+        SetTextColor(dc, g.pal.dim);
+        DrawTextW(dc, g_pal.note.c_str(), -1, &t, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    for (int i = g_pal.top; i < (int)g_pal.items.size() && i < g_pal.top + kPalRows; i++, y += rh) {
+        const PaletteItem& it = g_pal.items[(size_t)i];
+        const bool sel = i == g_pal.sel, hot = i == g_pal.hot;
+        if (sel) fillRect(dc, x0, y, x1, y + rh, g.pal.selection);
+        else if (hot) fillRect(dc, x0, y, x1, y + rh, g.pal.hot);
+        const int ix = x0 + gap, iy = y + (rh - isz) / 2;
+        if (!it.command && g_pal.icons && it.icon >= 0) {
+            ImageList_Draw(g_pal.icons, it.icon, dc, ix, iy, ILD_TRANSPARENT);
+        } else {
+            // A command: a chevron in the accent colour.
+            const COLORREF ac = g.pal.accent;
+            const int k = isz / 3, t = std::max(2, MulDiv(2, g.dpi, 96)), cx0 = ix + isz / 3;
+            for (int d = 0; d <= k; d++) {
+                fillRect(dc, cx0 + d, iy + isz / 2 - k + d, cx0 + d + t, iy + isz / 2 - k + d + one, ac);
+                fillRect(dc, cx0 + d, iy + isz / 2 + k - d, cx0 + d + t, iy + isz / 2 + k - d + one, ac);
+            }
+        }
+        int tx = ix + isz + gap;
+        // Shortcut on the right, in small key caps.
+        int right = x1 - gap;
+        if (!it.keys.empty()) {
+            SIZE ks = {};
+            GetTextExtentPoint32W(dc, it.keys.c_str(), (int)it.keys.size(), &ks);
+            const int kw = ks.cx + MulDiv(10, g.dpi, 96), kh = g.uiTextH + MulDiv(4, g.dpi, 96);
+            RECT kr = {right - kw, y + (rh - kh) / 2, right, y + (rh - kh) / 2 + kh};
+            fillRect(dc, kr.left, kr.top, kr.right, kr.bottom, sel ? g.pal.face : g.pal.bg);  // a key cap: just a shade
+            SetTextColor(dc, g.pal.dim);
+            DrawTextW(dc, it.keys.c_str(), -1, &kr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            right = kr.left - gap;
+        }
+        // Name, then where it is (dimmer).
+        SIZE ts = {};
+        GetTextExtentPoint32W(dc, it.title.c_str(), (int)it.title.size(), &ts);
+        RECT t1 = {tx, y, std::min<int>(right, tx + ts.cx), y + rh};
+        SetTextColor(dc, g.pal.fg);
+        DrawTextW(dc, it.title.c_str(), -1, &t1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        if (!it.detail.empty() && t1.right + gap < right) {
+            RECT t2 = {t1.right + gap, y, right, y + rh};
+            SetTextColor(dc, g.pal.dim);
+            DrawTextW(dc, it.detail.c_str(), -1, &t2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | (it.content ? DT_END_ELLIPSIS : DT_PATH_ELLIPSIS));
+        }
+    }
+    SelectObject(dc, of);
+    BitBlt(wdc, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, ob);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    EndPaint(hwnd, &ps);
+}
+
+int palRowAt(int y) {
+    const int y0 = MulDiv(6, g.dpi, 96) * 2 + palBoxH();
+    if (y < y0) return -1;
+    const int i = g_pal.top + (y - y0) / palRowH();
+    return i < (int)g_pal.items.size() && i < g_pal.top + kPalRows ? i : -1;
+}
+
+LRESULT CALLBACK palEditProc(HWND e, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_KEYDOWN) {
+        const int n = (int)g_pal.items.size();
+        switch (wp) {
+        case VK_ESCAPE: palClose(); return 0;
+        case VK_RETURN: palRun(g_pal.sel); return 0;
+        case VK_DOWN:
+        case VK_UP:
+            if (n) {
+                g_pal.sel = (g_pal.sel + (wp == VK_DOWN ? 1 : n - 1)) % n;
+                palEnsureVisible();
+            }
+            return 0;
+        case VK_NEXT:
+        case VK_PRIOR:
+            if (n) {
+                g_pal.sel = std::clamp(g_pal.sel + (wp == VK_NEXT ? kPalRows : -kPalRows), 0, n - 1);
+                palEnsureVisible();
+            }
+            return 0;
+        }
+    }
+    if (msg == WM_PAINT && GetWindowTextLengthW(e) == 0) {  // the hint while it is empty
+        LRESULT r = DefSubclassProc(e, msg, wp, lp);
+        HDC dc = GetDC(e);
+        RECT rc;
+        GetClientRect(e, &rc);
+        rc.left += LOWORD(SendMessageW(e, EM_GETMARGINS, 0, 0)) + 1;
+        HGDIOBJ of = SelectObject(dc, g.uiFont);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, g.pal.dim);
+        DrawTextW(dc, L"Search files, commands and text in files  (> for commands only)", -1, &rc,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SelectObject(dc, of);
+        ReleaseDC(e, dc);
+        return r;
+    }
+    if (msg == WM_CHAR && (wp == L'\r' || wp == 27)) return 0;  // no beep
+    if (msg == WM_CHAR && wp == 1) {  // Ctrl+A
+        SendMessageW(e, EM_SETSEL, 0, -1);
+        return 0;
+    }
+    if (msg == WM_KILLFOCUS && (HWND)wp != g_pal.wnd) {  // clicked elsewhere: gone
+        LRESULT r = DefSubclassProc(e, msg, wp, lp);
+        if (!wp || (GetParent((HWND)wp) != g_pal.wnd && (HWND)wp != g_pal.wnd)) PostMessageW(g_pal.wnd, WM_CLOSE, 0, 0);
+        return r;
+    }
+    return DefSubclassProc(e, msg, wp, lp);
+}
+
+LRESULT CALLBACK paletteProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: paintPalette(hwnd); return 0;
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;  // the box keeps the keyboard
+    case WM_CTLCOLOREDIT:
+        SetTextColor((HDC)wp, g.pal.fg);
+        SetBkColor((HDC)wp, g.pal.bg);
+        return (LRESULT)themeCtlColor(msg, wp, g.pal);
+    case WM_COMMAND:
+        if ((HWND)lp == g_pal.edit && HIWORD(wp) == EN_CHANGE) {
+            InvalidateRect(g_pal.edit, nullptr, TRUE);  // the hint goes or comes back
+            palSearch();
+        }
+        return 0;
+    case WM_MOUSEMOVE: {
+        const int i = palRowAt(GET_Y_LPARAM(lp));
+        if (i != g_pal.hot) {
+            g_pal.hot = i;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        g_pal.hot = -1;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_LBUTTONDOWN: {
+        const int i = palRowAt(GET_Y_LPARAM(lp));
+        if (i >= 0) palRun(i);
+        else SetFocus(g_pal.edit);
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        const int n = (int)g_pal.items.size();
+        g_pal.top = std::clamp(g_pal.top - GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA * 3, 0, std::max(0, n - kPalRows));
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case WM_CLOSE: palClose(); return 0;
+    case WM_TIMER:
+        if (wp == kPalGrepTimer) {
+            KillTimer(hwnd, kPalGrepTimer);
+            palStartGrep();
+        } else if (wp == 2) {  // matches inside files that came in since the last time
+            KillTimer(hwnd, 2);
+            palMerge(true);
+        }
+        return 0;
+    case WM_APP_PALGREP: palGrepBatch((GrepBatch*)lp); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// Ctrl+Shift+F: opens it (again: closes it).
+void showPalette() {
+    if (g_pal.wnd && IsWindowVisible(g_pal.wnd)) {
+        palClose();
+        return;
+    }
+    if (!g_pal.wnd) {
+        WNDCLASSEXW wc = {sizeof(wc)};
+        wc.lpfnWndProc = paletteProc;
+        wc.hInstance = g.inst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = kPaletteClass;
+        wc.style = CS_DROPSHADOW;
+        RegisterClassExW(&wc);
+        g_pal.wnd = CreateWindowExW(WS_EX_TOOLWINDOW, kPaletteClass, L"", WS_POPUP | WS_CLIPCHILDREN, 0, 0, 0, 0, g.frame, nullptr,
+                                    g.inst, nullptr);
+        g_pal.edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, g_pal.wnd, nullptr, g.inst,
+                                     nullptr);
+        SetWindowTheme(g_pal.edit, L"", L"");
+        SetWindowSubclass(g_pal.edit, palEditProc, 1, 0);
+        SHFILEINFOW sfi = {};
+        g_pal.icons = (HIMAGELIST)SHGetFileInfoW(L"C:\\", 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
+    }
+    SendMessageW(g_pal.edit, WM_SETFONT, (WPARAM)g.uiFont, FALSE);
+    // The commands, as they stand now (enabled or not).
+    updateMenu();
+    g_pal.commands.clear();
+    palCollect(g.menu, L"", g_pal.commands);
+    projectOf(g.d, true);  // starts reading the project's files if it has not yet
+    // A selection on one line becomes what to search for (as in VS Code).
+    std::wstring start;
+    if (hasSel() && !multi() && selMax() - selMin() <= 1000) {
+        start = fromDocBytes(g.d->doc.text(selMin(), selMax() - selMin()));
+        if (start.find_first_of(L"\r\n") != std::wstring::npos) start.clear();
+    }
+    SetWindowTextW(g_pal.edit, start.c_str());  // its EN_CHANGE runs the search
+    if (start.empty()) palSearch();
+    ShowWindow(g_pal.wnd, SW_SHOWNA);
+    SetFocus(g_pal.edit);
+    SendMessageW(g_pal.edit, EM_SETSEL, 0, -1);  // typing replaces it
+}
+
+// Background work for the file in front, as the status bar names it (or null).
+const wchar_t* bgWork() {
+    if (!g.d) return nullptr;
+    if (g.d->vcsPending) return g.d->vcs.kind == VcsKind::Perforce ? L"Checking Perforce" : L"Checking version control";
+    if (g.d->blamePending) return L"Loading who changed what";
+    return nullptr;
+}
+
+void spinKick() {
+    if (g.frame) SetTimer(g.frame, kTimerSpin, 90, nullptr);
+}
+
+// Every ~90 ms while anything is under way: the spinners turn; when nothing
+// is, the timer stops.
+void spinTick() {
+    g_spinFrame++;
+    bool any = busy();
+    const wchar_t* bg = bgWork();
+    if (bg) {
+        if (!g_bgSince) g_bgSince = GetTickCount64();
+        any = true;
+    } else if (g_bgSince) {
+        g_bgSince = 0;
+        invalidateStatus();
+    }
+    if (bg || busy()) invalidateStatus();
+    // The folder view's box: indexing, or a project's list still coming.
+    const bool fvSpin = g_fv.on && g_fvBar.wnd && (g_fvIndexing || (g_fv.searching && g_fv.proj && !g_fv.proj->idx));
+    if (fvSpin != g_fvBar.spinning) {
+        g_fvBar.spinning = fvSpin;
+        barLayout(g_fvBar);
+    }
+    if (fvSpin) {
+        InvalidateRect(g_fvBar.wnd, nullptr, FALSE);
+        any = true;
+    }
+    if (palSpinning()) {
+        RECT r;
+        GetClientRect(g_pal.wnd, &r);
+        r.bottom = palBoxH() + MulDiv(12, g.dpi, 96);
+        InvalidateRect(g_pal.wnd, &r, FALSE);
+        any = true;
+    }
+    if (!any) KillTimer(g.frame, kTimerSpin);
+}
+
 void onCommand(int id) {
     if (busy() && !allowedWhileBusy(id)) {
         refuseWhileBusy();
@@ -15100,6 +16218,7 @@ void onCommand(int id) {
     case IDM_TERMINAL: toggleTerminal(); break;
     case IDM_TERMINAL_SHOW: showHideTerminal(); break;
     case IDM_FOLDERVIEW: toggleFolderView(); break;
+    case IDM_PALETTE: showPalette(); break;
     case IDM_SWITCHHEADER: switchHeaderSource(); break;
     case IDM_TERMINAL_FOCUS:  // a tab's "Open Terminal Here": open the terminal, or go to it; never hides it
         if (g.termOn && g.term) {
@@ -16312,9 +17431,32 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             autosaveSession();
             return 0;
         }
+        if (wp == kTimerHl) {
+            // Colouring far into a big file: carry on towards what is on screen.
+            bool doneAll = true;
+            if (hlOn() && g.d->doc.linesKnown()) {
+                hlSync(g.d->doc, g.d->hl);
+                const u64 need = std::min<u64>(g.d->doc.lineOf(g.d->top) + (u64)g.visRows, g.d->doc.newlineCount()) / kHlStep;
+                doneAll = hlAdvance(g.d->doc, g.d->lang, g.d->hl, need, 12.0);
+                if (doneAll && g.diffOn && g.d->baseDoc.linesKnown() && g.d->baseDoc.size()) {
+                    hlSync(g.d->baseDoc, g.d->hlBase);
+                    const u64 bneed = std::min<u64>(need, g.d->baseDoc.newlineCount() / kHlStep);
+                    doneAll = hlAdvance(g.d->baseDoc, g.d->lang, g.d->hlBase, bneed, 12.0);
+                }
+            }
+            if (doneAll) {
+                KillTimer(hwnd, kTimerHl);
+                InvalidateRect(g.view, nullptr, FALSE);
+                if (g.diffOn && g.diffPane) InvalidateRect(g.diffPane, nullptr, FALSE);
+            }
+            return 0;
+        }
         if (wp == kTimerBusy) {
-            g_busy.frame++;
-            invalidateStatus();
+            invalidateStatus();  // the throbber turns with kTimerSpin
+            return 0;
+        }
+        if (wp == kTimerSpin) {
+            spinTick();
             return 0;
         }
         if (wp == kTimerFvProgress) {

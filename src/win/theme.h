@@ -96,6 +96,9 @@ void drawStatusIcon(HDC dc, const RECT& r, StatusIcon icon, const Palette& p);
 // Turns every item below the menu bar into an owner-drawn one (keeps its text).
 void themeOwnerDrawMenu(HMENU bar);
 void themeSetMenuText(HMENU bar, UINT id, const wchar_t* text);
+// The text of item `pos` of `m` ("label\tshortcut"), owner-drawn or not.
+#include <string>
+std::wstring themeMenuItemText(HMENU m, int pos);
 // The same for a context menu (a popup on its own) and its submenus.
 void themeOwnerDrawPopup(HMENU popup);
 void themePopupColors(HMENU popup, const Palette& p);

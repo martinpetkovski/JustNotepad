@@ -717,6 +717,16 @@ void themeReleasePopup(HMENU m) {
 
 void themePopupColors(HMENU popup, const Palette& p) { applyMenuBrush(popup, brushFor(g_menuBrush, g_menuBrushCol, p.face)); }
 
+std::wstring themeMenuItemText(HMENU m, int pos) {
+    MENUITEMINFOW mii = {sizeof(mii)};
+    mii.fMask = MIIM_FTYPE | MIIM_DATA;
+    if (GetMenuItemInfoW(m, (UINT)pos, TRUE, &mii) && (mii.fType & MFT_OWNERDRAW) && mii.dwItemData)
+        return ((const MenuItem*)mii.dwItemData)->text;
+    wchar_t b[256] = {};
+    GetMenuStringW(m, (UINT)pos, b, 256, MF_BYPOSITION);
+    return b;
+}
+
 void themeSetMenuText(HMENU bar, UINT id, const wchar_t* text) {
     if (MenuItem* it = itemFor(bar, id)) it->text = text;
 }
