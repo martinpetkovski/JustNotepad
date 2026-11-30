@@ -338,7 +338,7 @@ struct App {
     u64 boxL0 = 0, boxL1 = 0;        // column (box) selection: lines and columns of its corners
     int boxC0 = 0, boxC1 = 0;
     std::vector<std::wstring> recent;  // File > Open Recent, newest first
-    HMENU recentMenu = nullptr, encMenu = nullptr, eolMenu = nullptr, revMenu = nullptr;
+    HMENU recentMenu = nullptr, encMenu = nullptr, eolMenu = nullptr, revMenu = nullptr, layoutMenu = nullptr;
 
     // terminal panel (View > Terminal, Ctrl+`), below the editor
     HWND term = nullptr;
@@ -459,6 +459,14 @@ void invalidateTitle();
 void paintTitle(HDC dc);
 void termFollowFile();
 void fvTheme();
+void toggleScripts();
+void scriptsRefresh(bool force);
+void scriptsTheme();
+LRESULT onScriptsNotify(NMHDR* h);
+void runScript(const std::wstring& path);
+HWND g_scriptsTree();  // the Command Palette's list (null until first shown)
+bool g_scriptsOn();
+void showHideTerminal();
 void toggleFolderView();
 void updateMenu();
 void fvInitGitHub(const std::wstring& folder);
@@ -471,7 +479,7 @@ Project* projectOf(const DocState* d, bool create);
 const std::wstring& projRoot(const Project* p);
 std::wstring parentFolder(const std::wstring& p);
 enum { DS_LEFT = 0, DS_RIGHT = 1, DS_TOP = 2, DS_BOTTOM = 3, DS_FLOAT = 4 };      // where a panel group docks
-enum { DP_FOLDER = 0, DP_SIDE = 1, DP_TERMINAL = 2, DP_CHANGES = 3, DP_WORKSPACE = 4, DP_HISTORY = 5, DP_COUNT = 6 };  // the dockable panels
+enum { DP_FOLDER = 0, DP_SIDE = 1, DP_TERMINAL = 2, DP_CHANGES = 3, DP_WORKSPACE = 4, DP_HISTORY = 5, DP_SCRIPTS = 6, DP_COUNT = 7 };  // the dockable panels
 bool dockShowing(int id);
 void dockSideChanged();
 void saveDock();
@@ -480,6 +488,18 @@ void paintDockSplits(HDC dc);
 void dockTheme();
 void dockFront(int id);
 void dockInvalidate();
+std::vector<DocState*> dockTabOrder();
+int docGroupOrdinal(const DocState* d);
+bool docIsFront(const DocState* d);
+void dockOpenIn(int ordinal);
+void docPlace(DocState* d);
+void docToFront(DocState* d);
+void dockRestoreDone();
+void rebuildLayoutMenu();
+void cmdLayoutSave();
+void cmdLayoutLoad(size_t i);
+void cmdLayoutDelete(size_t i);
+void cmdLayoutReset();
 void docCurrent(DocState* was);
 void docFocus();
 void docAttach(DocState* d);
@@ -11463,8 +11483,7 @@ void saveSession() {
     const wchar_t* f = tmpIni.c_str();
     std::vector<std::wstring> keep;
     int n = 0, active = 0;
-    for (auto& tp : g.tabs) {
-        DocState* t = tp.get();
+    for (DocState* t : dockTabOrder()) {  // in the order they are on screen: group by group, tab by tab
         if (t->path.empty() && !needsBackup(t)) continue;  // empty Untitled: nothing to keep
         wchar_t sec[16];
         swprintf(sec, 16, L"tab%d", n);
@@ -11488,6 +11507,10 @@ void saveSession() {
         putU64(sec, L"top", t->top, f);
         putInt(sec, L"enc", (int)t->enc, f);
         putInt(sec, L"crlf", t->crlf ? 1 : 0, f);
+        // Where it is in the layout: the number of its group among the groups
+        // that hold files, and whether it is the tab in front there.
+        putInt(sec, L"group", docGroupOrdinal(t), f);
+        putInt(sec, L"front", docIsFront(t) ? 1 : 0, f);
         if (t == g.d) active = n;
         n++;
     }
@@ -11557,9 +11580,11 @@ bool restoreSession() {
     int n = (int)GetPrivateProfileIntW(L"session", L"count", 0, f);
     int active = (int)GetPrivateProfileIntW(L"session", L"active", 0, f);
     int activeTab = -1, restored = 0;
+    std::vector<DocState*> fronts;  // the tab in front of each group
     for (int i = 0; i < n; i++) {
         wchar_t sec[16], path[32768], bak[128];
         swprintf(sec, 16, L"tab%d", i);
+        dockOpenIn((int)GetPrivateProfileIntW(sec, L"group", -1, f));  // it opens in the group it was in
         GetPrivateProfileStringW(sec, L"path", L"", path, 32768, f);
         GetPrivateProfileStringW(sec, L"backup", L"", bak, 128, f);
         const bool exists = path[0] && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
@@ -11591,9 +11616,14 @@ bool restoreSession() {
         g.d->caret = std::min(getU64(sec, L"caret", f), size);
         g.d->anchor = std::min(getU64(sec, L"anchor", f), size);
         g.d->top = std::min(getU64(sec, L"top", f), size);
+        docPlace(g.d);  // (an empty tab that was used for it may sit in another group)
+        if (GetPrivateProfileIntW(sec, L"front", 0, f)) fronts.push_back(g.d);
         if (i == active) activeTab = tabIndex(g.d);
         restored++;
     }
+    dockOpenIn(-1);
+    for (DocState* d : fronts)
+        if (tabIndex(d) >= 0) docToFront(d);
     if (activeTab >= 0) activateTab(activeTab);
     if (restored) {
         recomputeDiff();
@@ -11702,6 +11732,7 @@ HMENU buildMenu() {
     AppendMenuW(view, MF_STRING, IDM_SIDEVIEW, L"Data &View / Preview\tCtrl+Shift+V");
     AppendMenuW(view, MF_STRING, IDM_HEXVIEW, L"Show as He&x");
     AppendMenuW(view, MF_STRING, IDM_TERMINAL_SHOW, L"&Terminal\tF5");
+    AppendMenuW(view, MF_STRING, IDM_SCRIPTS, L"&Command Palette");
     AppendMenuW(view, MF_STRING, IDM_PALETTE, L"&Search\tCtrl+Shift+F");
     AppendMenuW(view, MF_STRING, IDM_FOLDERVIEW, L"Fol&der View\tF6");
     AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
@@ -11715,6 +11746,9 @@ HMENU buildMenu() {
     AppendMenuW(theme, MF_STRING, IDM_THEME_LIGHT, L"&Light");
     AppendMenuW(theme, MF_STRING, IDM_THEME_DARK, L"&Dark");
     AppendMenuW(view, MF_POPUP, (UINT_PTR)theme, L"The&me");
+    g.layoutMenu = CreatePopupMenu();
+    AppendMenuW(g.layoutMenu, MF_STRING, IDM_LAYOUT_SAVE, L"&Save Layout As...");  // filled when it opens
+    AppendMenuW(view, MF_POPUP, (UINT_PTR)g.layoutMenu, L"La&yout");
     HMENU sc = CreatePopupMenu();
     // This file: compare, look back, go back. Then everything checked out, in one window.
     AppendMenuW(sc, MF_STRING, IDM_DIFF, L"&Diff\tF8");
@@ -11901,6 +11935,13 @@ struct Dock {
     std::vector<std::unique_ptr<DockRoot>> floats; // the floating windows
     DockPanel panels[DP_COUNT];                    // the built-in panels (files have their own, see DocState)
     DockGroup* lastDocs = nullptr;                 // where files open: the group a file was last used in
+    // While a layout is being built from text: its groups for files, in the
+    // order they were read (a file knows the number of its group), and the
+    // one the file being put back belongs in.
+    std::vector<DockGroup*> docGroups;
+    DockGroup* openIn = nullptr;
+    bool restoring = false;                        // being built: nothing is saved meanwhile
+    std::wstring noted;                            // the layout as the autosave last saw it
     std::wstring savedTree;                        // from settings, applied once the panels exist
     std::vector<std::wstring> savedFloats;
     HWND back = nullptr;                           // fills the editor's window when nothing is docked in it
@@ -11919,8 +11960,11 @@ const wchar_t* const kDockBackClass = L"JustNotepadDockEmpty";
 // its own button on the taskbar.
 const DWORD kFloatStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, kFloatEx = 0;
 
+const UINT_PTR kTimerDockSave = 24;  // the layout changed: it is saved once things have stopped moving
+
 void layoutFrame();
 void saveDock();
+void dockNoteChange();
 std::wstring tabTitle(const DocState* d);
 void showTabMenu(int tab, POINT screen);
 bool closeTab(int i);
@@ -12074,6 +12118,9 @@ void freeNode(std::unique_ptr<DockNode> n) {
         for (DockPanel* p : gr->panels) p->group = nullptr;
         gr->panels.clear();
         if (D.lastDocs == gr) D.lastDocs = nullptr;
+        if (D.openIn == gr) D.openIn = nullptr;
+        for (DockGroup*& x : D.docGroups)
+            if (x == gr) x = nullptr;
         // Nothing of a panel may go down with the group's window (the diff's
         // panes, for one, move between groups): what is still in it is taken out.
         while (HWND c = GetWindow(gr->wnd, GW_CHILD)) {
@@ -12286,9 +12333,10 @@ void attachPanel(DockPanel* p, DockGroup* gr, int at = -1) {
     for (HWND w : p->windows()) SetParent(w, gr->wnd);
 }
 
-// Takes a panel out of its group. The group goes when nothing is left in it,
-// and a floating window when nothing is left in that.
-void detachPanel(DockPanel* p) {
+// Takes a panel out of its group. The group goes when nothing is left in it
+// (unless it is to be kept for what comes next), and a floating window when
+// nothing is left in that.
+void detachPanel(DockPanel* p, bool keepEmpty = false) {
     DockGroup* gr = p->group;
     if (!gr) return;
     for (HWND w : p->windows()) {
@@ -12304,6 +12352,8 @@ void detachPanel(DockPanel* p) {
     if (gr->hot == p) gr->hot = nullptr;
     if (gr->pressClose == p) gr->pressClose = nullptr;
     if (gr->panels.empty()) {
+        gr->active = 0;
+        if (keepEmpty || D.restoring) return;  // (a layout being built keeps its groups until every file is in)
         DockRoot* root = rootOf(gr->node);
         freeNode(takeNode(gr->node));
         dropRootIfEmpty(root);
@@ -12410,6 +12460,7 @@ void layoutAllRoots() {
     layoutRoot(&D.main);
     // (By index: laying out does not add or remove windows, but stay safe.)
     for (size_t i = 0; i < D.floats.size(); i++) layoutRoot(D.floats[i].get());
+    dockNoteChange();  // whatever changed the layout ends up here: it is saved by itself
 }
 
 // A divider between two parts of a split: drag it to share their space anew.
@@ -12462,7 +12513,7 @@ LRESULT CALLBACK dockBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONUP:
         if (GetCapture() == hwnd) {
             ReleaseCapture();
-            saveDock();
+            dockNoteChange();
         }
         return 0;
     }
@@ -12540,7 +12591,7 @@ void dockMoveTab(DockPanel* p, int dir) {
     for (size_t i = 0; i < gr->panels.size(); i++)
         if (gr->panels[i] == front) gr->active = (int)i;
     InvalidateRect(gr->wnd, nullptr, FALSE);
-    saveDock();
+    dockNoteChange();
 }
 
 // The tab rows (names, the dot of unsaved changes) and the files that are on
@@ -13307,7 +13358,7 @@ LRESULT CALLBACK dockFloatProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_EXITSIZEMOVE:
         if (root) {
             GetWindowRect(hwnd, &root->floatRect);
-            saveDock();
+            dockNoteChange();
         }
         return 0;
     case WM_CLOSE: {  // its × (or Alt+F4): what is in it is closed; a file that cannot be goes back to the editor's window
@@ -13401,6 +13452,7 @@ bool isDocView(HWND w) {
 // The group a new file opens in: where a file was last used; else any group
 // with a file; else a new one in the editor's window.
 DockGroup* docGroupFor() {
+    if (D.openIn) return D.openIn;  // a layout is being built: this file's place in it
     if (D.lastDocs) return D.lastDocs;
     for (auto& t : g.tabs)
         if (t->panel && t->panel->group) return D.lastDocs = t->panel->group;
@@ -13704,6 +13756,19 @@ void dockInitPanels() {
     };
     hi.wanted = []() { return g_hiWnd != nullptr; };
     hi.close = []() { scClose(g_hiWnd); };
+
+    DockPanel& sp = D.panels[DP_SCRIPTS];
+    sp.id = DP_SCRIPTS;
+    sp.title = []() { return std::wstring(L"Command Palette"); };
+    sp.windows = []() { return g_scriptsTree() ? std::vector<HWND>{g_scriptsTree()} : std::vector<HWND>(); };
+    sp.place = [](const RECT& r) {
+        MoveWindow(g_scriptsTree(), r.left, r.top, r.right - r.left, r.bottom - r.top, TRUE);
+        ShowWindow(g_scriptsTree(), SW_SHOWNA);
+    };
+    sp.wanted = []() { return g_scriptsOn(); };
+    sp.close = []() {
+        if (g_scriptsOn()) toggleScripts();
+    };
 }
 
 // Shows a built-in panel that is open: in front of the others in its group,
@@ -13735,7 +13800,7 @@ void dockFront(int id) {
 // "tree" is the editor's window; "float0" ... are the floating windows, each
 // with where it is in front ("x y w h|tree").
 
-const wchar_t* const kDefaultTree = L"H[190:G(0*),590:V[680:G(d),320:G(2*,4,5)],220:G(1*,3)]";
+const wchar_t* const kDefaultTree = L"H[190:G(0*,6),590:V[680:G(d),320:G(2*,4,5)],220:G(1*,3)]";
 
 void dockWrite(DockNode* n, std::wstring& out) {
     if (n->group) {
@@ -13780,6 +13845,7 @@ std::unique_ptr<DockNode> dockRead(const wchar_t*& s, HWND host, int depth = 0) 
         DockGroup* gr = n->group.get();
         while (*s && *s != L')') {
             if (*s == L'd') {
+                if (D.docGroups.empty() || D.docGroups.back() != gr) D.docGroups.push_back(gr);
                 if (!D.lastDocs) D.lastDocs = gr;
                 s++;
             } else if (*s >= L'0' && *s <= L'9') {
@@ -13836,27 +13902,25 @@ std::unique_ptr<DockNode> dockRead(const wchar_t*& s, HWND host, int depth = 0) 
     return nullptr;
 }
 
-// Groups that came out of the text with nothing in them go (but not the one files open in).
+// Groups with nothing in them go (but not the one files open in, nor those
+// that wait for the files of a layout being built).
 void dockPrune(DockRoot* root) {
     for (;;) {
         DockGroup* empty = nullptr;
         eachGroup(root->node.get(), [&](DockGroup* gr) {
-            if (!empty && gr->panels.empty() && gr != D.lastDocs) empty = gr;
+            if (!empty && gr->panels.empty() && gr != D.lastDocs && std::find(D.docGroups.begin(), D.docGroups.end(), gr) == D.docGroups.end())
+                empty = gr;
         });
         if (!empty) break;
         freeNode(takeNode(empty->node));
     }
 }
 
-void saveDock() {
-    if (!D.ready) return;
-    std::wstring p = settingsPath(true);
-    if (p.empty()) return;
-    const wchar_t* f = p.c_str();
-    std::wstring tree;
+// The trees as text (see above): the editor's window, and one entry per floating window.
+void dockCapture(std::wstring& tree, std::vector<std::wstring>& floats) {
+    tree.clear();
+    floats.clear();
     if (D.main.node) dockWrite(D.main.node.get(), tree);
-    WritePrivateProfileStringW(L"dock", L"tree", tree.c_str(), f);
-    int n = 0;
     for (auto& r : D.floats) {
         if (!r->node || !r->host) continue;
         RECT fr = r->floatRect;
@@ -13867,15 +13931,54 @@ void saveDock() {
         swprintf(b, 96, L"%d %d %d %d|", (int)fr.left, (int)fr.top, (int)(fr.right - fr.left), (int)(fr.bottom - fr.top));
         std::wstring v = b;
         dockWrite(r->node.get(), v);
-        wchar_t key[16];
-        swprintf(key, 16, L"float%d", n++);
-        WritePrivateProfileStringW(L"dock", key, v.c_str(), f);
+        floats.push_back(v);
     }
-    putInt(L"dock", L"floats", n, f);
+}
+
+void saveDock() {
+    if (!D.ready || D.restoring) return;
+    std::wstring p = settingsPath(true);
+    if (p.empty()) return;
+    const wchar_t* f = p.c_str();
+    std::wstring tree;
+    std::vector<std::wstring> floats;
+    dockCapture(tree, floats);
+    WritePrivateProfileStringW(L"dock", L"tree", tree.c_str(), f);
+    for (size_t i = 0; i < floats.size(); i++) {
+        wchar_t key[16];
+        swprintf(key, 16, L"float%d", (int)i);
+        WritePrivateProfileStringW(L"dock", key, floats[i].c_str(), f);
+    }
+    putInt(L"dock", L"floats", (int)floats.size(), f);
+}
+
+// ---- layouts saved under a name (View > Layout)
+
+struct SavedLayout {
+    std::wstring name, tree;
+    std::vector<std::wstring> floats;
+};
+std::vector<SavedLayout> g_layouts;
+const size_t kLayoutMax = 20;
+
+// One layout is one line in the settings: name;tree;floating window;floating window ...
+void saveLayouts() {
+    std::wstring p = settingsPath(true);
+    if (p.empty()) return;
+    const wchar_t* f = p.c_str();
+    WritePrivateProfileStringW(L"layouts", nullptr, nullptr, f);  // the section anew
+    putInt(L"layouts", L"count", (int)g_layouts.size(), f);
+    for (size_t i = 0; i < g_layouts.size(); i++) {
+        std::wstring v = g_layouts[i].name + L";" + g_layouts[i].tree;
+        for (const std::wstring& fl : g_layouts[i].floats) v += L";" + fl;
+        wchar_t key[16];
+        swprintf(key, 16, L"layout%d", (int)i);
+        WritePrivateProfileStringW(L"layouts", key, v.c_str(), f);
+    }
 }
 
 void loadDockSettings(const wchar_t* f) {
-    std::vector<wchar_t> buf(4096);
+    std::vector<wchar_t> buf(8192);
     GetPrivateProfileStringW(L"dock", L"tree", L"", buf.data(), (DWORD)buf.size(), f);
     D.savedTree = buf.data();
     D.savedFloats.clear();
@@ -13886,32 +13989,84 @@ void loadDockSettings(const wchar_t* f) {
         GetPrivateProfileStringW(L"dock", key, L"", buf.data(), (DWORD)buf.size(), f);
         if (buf[0]) D.savedFloats.push_back(buf.data());
     }
+    g_layouts.clear();
+    const int ln = std::clamp((int)GetPrivateProfileIntW(L"layouts", L"count", 0, f), 0, (int)kLayoutMax);
+    for (int i = 0; i < ln; i++) {
+        wchar_t key[16];
+        swprintf(key, 16, L"layout%d", i);
+        GetPrivateProfileStringW(L"layouts", key, L"", buf.data(), (DWORD)buf.size(), f);
+        const std::wstring v = buf.data();
+        std::vector<std::wstring> parts;
+        size_t pos = 0;
+        for (;;) {
+            const size_t e = v.find(L';', pos);
+            parts.push_back(v.substr(pos, e == std::wstring::npos ? std::wstring::npos : e - pos));
+            if (e == std::wstring::npos) break;
+            pos = e + 1;
+        }
+        if (parts.size() < 2 || parts[0].empty() || parts[1].empty()) continue;
+        SavedLayout l;
+        l.name = parts[0];
+        l.tree = parts[1];
+        for (size_t k = 2; k < parts.size(); k++)
+            if (!parts[k].empty()) l.floats.push_back(parts[k]);
+        g_layouts.push_back(l);
+    }
 }
 
-// Builds the trees: the saved layout, or the folder view on the left, the
-// side view and Changelists on the right, the terminal with Workspace Files
-// and File History at the bottom, the files in the middle.
-void dockInit() {
-    dockInitPanels();
-    D.main.host = g.frame;
-    const wchar_t* s = D.savedTree.c_str();
-    if (*s) D.main.node = dockRead(s, g.frame);
+// Whether a text is a tree as dockRead takes it (checked before a layout in use is taken apart for it).
+bool dockValidNode(const wchar_t*& s, int depth) {
+    if (depth > 24) return false;
+    if (*s == L'G' && s[1] == L'(') {
+        s += 2;
+        while (*s && *s != L')') {
+            if (*s != L'd' && *s != L'*' && *s != L',' && !(*s >= L'0' && *s <= L'9')) return false;
+            s++;
+        }
+        if (*s != L')') return false;
+        s++;
+        return true;
+    }
+    if ((*s == L'H' || *s == L'V') && s[1] == L'[') {
+        s += 2;
+        int n = 0;
+        while (*s && *s != L']') {
+            if (!(*s >= L'0' && *s <= L'9')) return false;
+            while (*s >= L'0' && *s <= L'9') s++;
+            if (*s != L':') return false;
+            s++;
+            if (!dockValidNode(s, depth + 1)) return false;
+            n++;
+            if (*s == L',') s++;
+        }
+        if (*s != L']' || !n) return false;
+        s++;
+        return true;
+    }
+    return false;
+}
+
+bool dockValid(const std::wstring& tree) {
+    const wchar_t* s = tree.c_str();
+    return dockValidNode(s, 0);
+}
+
+// Builds the trees from text. Nothing may be left of the old ones. False
+// (and nothing built) when the text for the editor's window is not a tree.
+bool dockBuild(const std::wstring& tree, const std::vector<std::wstring>& floats) {
+    D.docGroups.clear();
+    D.lastDocs = nullptr;
+    D.openIn = nullptr;
+    const wchar_t* s = tree.c_str();
+    D.main.node = *s ? dockRead(s, g.frame) : nullptr;
     if (!D.main.node) {
-        // No layout yet, or one from an older version, or one that makes no sense: the default.
         for (DockPanel& p : D.panels) p.group = nullptr;
+        D.docGroups.clear();
         D.lastDocs = nullptr;
-        s = kDefaultTree;
-        D.main.node = dockRead(s, g.frame);
-        D.savedFloats.clear();
+        return false;
     }
-    if (D.main.node) D.main.node->parent = nullptr;
-    // The files open in the editor's window when the program starts.
-    if (!D.lastDocs) {
-        std::unique_ptr<DockNode> leaf = newLeaf(g.frame);
-        D.lastDocs = leaf->group.get();
-        insertAtEdge(&D.main, DS_TOP, std::move(leaf), 0.6);
-    }
-    for (const std::wstring& fl : D.savedFloats) {
+    D.main.node->parent = nullptr;
+    for (const std::wstring& fl : floats) {
         int x = 0, y = 0, w = 0, h = 0;
         const size_t bar = fl.find(L'|');
         if (bar == std::wstring::npos || swscanf(fl.c_str(), L"%d %d %d %d", &x, &y, &w, &h) != 4) continue;
@@ -13922,23 +14077,306 @@ void dockInit() {
         const wchar_t* t = fl.c_str() + bar + 1;
         root->node = dockRead(t, root->host);
         if (root->node) root->node->parent = nullptr;
-        dockPrune(root);
-        tidyRoot(root);
         dropRootIfEmpty(root);
+    }
+    return true;
+}
+
+// After dockBuild: there is a group for files, groups that came out empty are
+// gone (those for files stay until the files are in), and every built-in
+// panel has a place, also one the text did not mention.
+void dockFinishBuild() {
+    D.docGroups.erase(std::remove(D.docGroups.begin(), D.docGroups.end(), (DockGroup*)nullptr), D.docGroups.end());
+    if (D.docGroups.empty()) {
+        std::unique_ptr<DockNode> leaf = newLeaf(g.frame);
+        D.docGroups.push_back(leaf->group.get());
+        insertAtEdge(&D.main, DS_TOP, std::move(leaf), 0.6);
+    }
+    D.lastDocs = D.docGroups[0];
+    for (size_t i = D.floats.size(); i-- > 0;) {
+        DockRoot* r = D.floats[i].get();
+        dockPrune(r);
+        tidyRoot(r);
+        dropRootIfEmpty(r);
     }
     dockPrune(&D.main);
     tidyRoot(&D.main);
-    // Every built-in panel has a place, also one the saved layout did not know.
-    const int defSide[DP_COUNT] = {DS_LEFT, DS_RIGHT, DS_BOTTOM, DS_RIGHT, DS_BOTTOM, DS_BOTTOM};
+    const int defSide[DP_COUNT] = {DS_LEFT, DS_RIGHT, DS_BOTTOM, DS_RIGHT, DS_BOTTOM, DS_BOTTOM, DS_LEFT};
     for (int i = 0; i < DP_COUNT; i++) {
         if (D.panels[i].group) continue;
+        // The Command Palette, new to a saved layout: a tab beside the folder view.
+        if (i == DP_SCRIPTS && D.panels[DP_FOLDER].group) {
+            attachPanel(&D.panels[i], D.panels[DP_FOLDER].group);
+            continue;
+        }
         std::unique_ptr<DockNode> leaf = newLeaf(g.frame);
         attachPanel(&D.panels[i], leaf->group.get());
         insertAtEdge(&D.main, defSide[i], std::move(leaf), 0.25);
     }
+}
+
+// The files are in their groups: the groups for files that got none go, and
+// so do floating windows left with nothing.
+void dockSettle() {
+    D.docGroups.clear();
+    D.openIn = nullptr;
+    D.lastDocs = g.d && g.d->panel ? g.d->panel->group : nullptr;  // files open beside the one being edited
+    for (size_t i = D.floats.size(); i-- > 0;) {
+        DockRoot* r = D.floats[i].get();
+        dockPrune(r);
+        tidyRoot(r);
+        dropRootIfEmpty(r);
+    }
+    dockPrune(&D.main);
+    tidyRoot(&D.main);
+}
+
+// Builds the trees as the program starts: the saved layout, or the folder
+// view on the left, the side view and Changelists on the right, the terminal
+// with Workspace Files and File History at the bottom, the files in the middle.
+void dockInit() {
+    dockInitPanels();
+    D.main.host = g.frame;
+    D.restoring = true;  // until the files of the last session are back (dockRestoreDone)
+    if (!dockBuild(D.savedTree, D.savedFloats)) dockBuild(kDefaultTree, std::vector<std::wstring>());
+    dockFinishBuild();
     D.ready = true;
     for (auto& t : g.tabs) docAttach(t.get());  // files opened before this (none, as the program starts)
 }
+
+// ---- which group a file is in, for the session
+
+// The groups that hold files, in the order the layout is written.
+std::vector<DockGroup*> fileGroups() {
+    std::vector<DockGroup*> v;
+    const auto add = [&](DockGroup* gr) {
+        for (DockPanel* p : gr->panels)
+            if (p->doc) {
+                v.push_back(gr);
+                return;
+            }
+    };
+    eachGroup(D.main.node.get(), add);
+    for (auto& r : D.floats)
+        if (r->node && r->host) eachGroup(r->node.get(), add);
+    return v;
+}
+
+// The number of a file's group among those: what the session keeps for it. -1 when it has none.
+int docGroupOrdinal(const DocState* d) {
+    if (!d->panel || !d->panel->group) return -1;
+    const std::vector<DockGroup*> v = fileGroups();
+    for (size_t i = 0; i < v.size(); i++)
+        if (v[i] == d->panel->group) return (int)i;
+    return -1;
+}
+
+int docIndexInGroup(const DocState* d) {
+    if (!d->panel || !d->panel->group) return -1;
+    const DockGroup* gr = d->panel->group;
+    for (size_t i = 0; i < gr->panels.size(); i++)
+        if (gr->panels[i] == d->panel) return (int)i;
+    return -1;
+}
+
+// Whether a file is the tab in front of its group.
+bool docIsFront(const DocState* d) {
+    const int i = docIndexInGroup(d);
+    return i >= 0 && i == d->panel->group->active;
+}
+
+// The open files in the order they are on screen: group by group, tab by tab.
+// (The session is written in that order, so that is how they come back.)
+std::vector<DocState*> dockTabOrder() {
+    const std::vector<DockGroup*> groups = fileGroups();
+    std::vector<std::pair<std::pair<int, int>, DocState*>> order;
+    for (auto& t : g.tabs) {
+        DocState* d = t.get();
+        int gi = (int)groups.size();
+        if (d->panel && d->panel->group)
+            for (size_t k = 0; k < groups.size(); k++)
+                if (groups[k] == d->panel->group) gi = (int)k;
+        order.push_back({{gi, docIndexInGroup(d)}, d});
+    }
+    std::stable_sort(order.begin(), order.end(),
+                     [](const std::pair<std::pair<int, int>, DocState*>& a, const std::pair<std::pair<int, int>, DocState*>& b) { return a.first < b.first; });
+    std::vector<DocState*> out;
+    for (const auto& o : order) out.push_back(o.second);
+    return out;
+}
+
+// While the last session's files come back: the next one opened belongs in
+// the group for files with this number (-1: wherever files open).
+void dockOpenIn(int ordinal) {
+    D.openIn = ordinal >= 0 && (size_t)ordinal < D.docGroups.size() ? D.docGroups[(size_t)ordinal] : nullptr;
+}
+
+// A file that was opened into another group than the one it belongs in (an
+// empty tab was used for it) moves there.
+void docPlace(DocState* d) {
+    if (!D.openIn || !d->panel || d->panel->group == D.openIn) return;
+    detachPanel(d->panel, true);
+    attachPanel(d->panel, D.openIn);
+    if (d == g.d) docCurrent(nullptr);
+}
+
+// Makes a file the tab in front of its group, without making it the file being edited.
+void docToFront(DocState* d) {
+    const int i = docIndexInGroup(d);
+    if (i >= 0) d->panel->group->active = i;
+}
+
+// ---- the layout is saved whenever it changes
+
+// Everything about the layout that is kept: the trees, and where each file is.
+std::wstring dockSignature() {
+    std::wstring s;
+    std::vector<std::wstring> floats;
+    dockCapture(s, floats);
+    for (const std::wstring& fl : floats) s += L";" + fl;
+    for (auto& t : g.tabs)
+        s += L"/" + std::to_wstring(docGroupOrdinal(t.get())) + L"." + std::to_wstring(docIndexInGroup(t.get())) + (docIsFront(t.get()) ? L"*" : L"");
+    return s;
+}
+
+// Called wherever the layout may have changed. When it has, it is written to
+// the settings (and the session, which knows the group of every file) a
+// moment later, once things have stopped moving.
+void dockNoteChange() {
+    if (!D.ready || D.restoring || !g.frame) return;
+    std::wstring sig = dockSignature();
+    if (sig == D.noted) return;
+    D.noted = std::move(sig);
+    SetTimer(g.frame, kTimerDockSave, 500, nullptr);
+}
+
+// The files of the last session are back (or there were none): the layout is complete.
+void dockRestoreDone() {
+    dockSettle();
+    D.restoring = false;
+    if (g.d) docCurrent(nullptr);
+    layoutFrame();
+    D.noted = dockSignature();
+}
+
+// Takes the layout in use apart and builds another from text, with the same
+// panels and files in it. The files of the first group that holds files go to
+// the first such group of the new layout, those of the second to the second,
+// and so on (to the last one when the new layout has fewer). False when the
+// text is not a layout; nothing changes then.
+bool dockApply(const std::wstring& tree, const std::vector<std::wstring>& floats) {
+    if (!D.ready || D.restoring || g_dd.active || !dockValid(tree)) return false;
+    const bool hadKeys = GetFocus() && GetFocus() == g.view;
+    const std::vector<DocState*> docs = dockTabOrder();  // as they are on screen: they keep that order
+    std::vector<int> ord;
+    std::vector<DocState*> fronts;
+    for (DocState* d : docs) {
+        ord.push_back(std::max(0, docGroupOrdinal(d)));
+        if (docIsFront(d)) fronts.push_back(d);
+    }
+    // Everything out of the old layout: its groups and floating windows go with what they held.
+    for (auto& t : g.tabs)
+        if (t->panel) detachPanel(t->panel);
+    for (DockPanel& p : D.panels) detachPanel(&p);
+    if (D.main.node) freeNode(std::move(D.main.node));
+    while (!D.floats.empty()) destroyRoot(D.floats.back().get());
+    D.restoring = true;  // from here until the files are in: nothing is saved, no group goes for being empty
+    if (!dockBuild(tree, floats)) dockBuild(kDefaultTree, std::vector<std::wstring>());
+    dockFinishBuild();
+    for (size_t i = 0; i < docs.size(); i++) {
+        DocState* d = docs[i];
+        if (!d->panel) continue;
+        D.openIn = D.docGroups.empty() ? nullptr : D.docGroups[std::min((size_t)ord[i], D.docGroups.size() - 1)];
+        attachPanel(d->panel, docGroupFor());
+    }
+    D.openIn = nullptr;
+    for (DocState* d : fronts) docToFront(d);
+    dockSettle();
+    D.restoring = false;
+    if (g.d) docCurrent(nullptr);  // the file being edited is in front of its group
+    layoutFrame();
+    if (hadKeys) docFocus();
+    else if (!GetFocus()) SetFocus(g.view);
+    dockNoteChange();
+    return true;
+}
+
+std::wstring menuSafe(const std::wstring& s) {
+    std::wstring out;
+    for (wchar_t c : s) {
+        if (c == L'&') out += L'&';
+        out += c;
+    }
+    return out;
+}
+
+// View > Layout, filled each time it opens: save, the saved ones (a click loads), delete, reset.
+void rebuildLayoutMenu() {
+    HMENU m = g.layoutMenu;
+    if (!m) return;
+    themeReleasePopup(m);
+    while (GetMenuItemCount(m) > 0) DeleteMenu(m, 0, MF_BYPOSITION);
+    AppendMenuW(m, MF_STRING, IDM_LAYOUT_SAVE, L"&Save Layout As...");
+    if (!g_layouts.empty()) {
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        HMENU del = CreatePopupMenu();
+        for (size_t i = 0; i < g_layouts.size(); i++) {
+            const std::wstring name = menuSafe(g_layouts[i].name);
+            AppendMenuW(m, MF_STRING, IDM_LAYOUT0 + (UINT)i, ((i < 9 ? L"&" + std::to_wstring(i + 1) : std::to_wstring(i + 1)) + L"  " + name).c_str());
+            AppendMenuW(del, MF_STRING, IDM_LAYOUT_DEL0 + (UINT)i, name.c_str());
+        }
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)del, L"&Delete Layout");
+    }
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_LAYOUT_RESET, L"&Reset to Default");
+    themeOwnerDrawPopup(m);
+    themePopupColors(m, g.pal);
+}
+
+// Save Layout As: the layout in use under a name; an existing name is replaced after a question.
+void cmdLayoutSave() {
+    std::wstring name = L"Layout " + std::to_wstring(g_layouts.size() + 1);
+    if (!inputBox(g.frame, L"Save Layout", L"Name:", name)) return;
+    for (wchar_t& c : name)
+        if (c == L';' || c < 32) c = L' ';  // (a layout is one line in the settings, its parts split at ";")
+    while (!name.empty() && name.back() == L' ') name.pop_back();
+    while (!name.empty() && name.front() == L' ') name.erase(0, 1);
+    if (name.empty()) return;
+    SavedLayout l;
+    l.name = name;
+    dockCapture(l.tree, l.floats);
+    for (SavedLayout& old : g_layouts)
+        if (lstrcmpiW(old.name.c_str(), name.c_str()) == 0) {
+            if (msgBox(g.frame, (L"Replace the layout \"" + old.name + L"\"?").c_str(), kAppName, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+            old = l;
+            saveLayouts();
+            return;
+        }
+    if (g_layouts.size() >= kLayoutMax) {
+        msgBox(g.frame, (L"There are " + std::to_wstring(kLayoutMax) + L" saved layouts already. Delete one first (View > Layout > Delete Layout).").c_str(),
+               kAppName, MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    g_layouts.push_back(l);
+    saveLayouts();
+}
+
+void cmdLayoutLoad(size_t i) {
+    if (i >= g_layouts.size()) return;
+    const SavedLayout l = g_layouts[i];  // (a copy: applying it may run messages)
+    if (!dockApply(l.tree, l.floats))
+        msgBox(g.frame, (L"The layout \"" + l.name + L"\" could not be applied.").c_str(), kAppName, MB_OK | MB_ICONWARNING);
+}
+
+void cmdLayoutDelete(size_t i) {
+    if (i >= g_layouts.size()) return;
+    if (msgBox(g.frame, (L"Delete the layout \"" + g_layouts[i].name + L"\"?").c_str(), kAppName, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+    g_layouts.erase(g_layouts.begin() + (std::ptrdiff_t)i);
+    saveLayouts();
+}
+
+void cmdLayoutReset() { dockApply(kDefaultTree, std::vector<std::wstring>()); }
 
 void dockTheme() {
     for (auto& r : D.floats)
@@ -14638,6 +15076,7 @@ void fvReveal(const std::wstring& file) {
 }
 
 void fvTheme() {
+    scriptsTheme();
     if (!g_fv.tree) return;
     SetWindowTheme(g_fv.tree, g.pal.dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
     TreeView_SetBkColor(g_fv.tree, g.pal.bg);
@@ -15456,6 +15895,84 @@ void projWatchThread(std::shared_ptr<ProjWatch> w) {
 
 void projStart(Project* p, bool full, std::vector<std::wstring> removed = {}, std::vector<std::wstring> added = {});
 
+// Every file below `root` on disk, as "sub\file" (UTF-8), walked by several
+// threads at once. Hidden and system files, links, and the folders of tools
+// and builds that are never worth listing (.git, .vs, node_modules, Unreal's
+// Intermediate and DerivedDataCache) are left out. Stops at `max` files.
+void walkDisk(const std::wstring& root, std::vector<std::string>& paths, std::wstring& note, size_t max = 5000000,
+              bool (*keep)(const wchar_t* name) = nullptr) {
+    struct Dir { std::wstring abs; std::string rel; };  // rel: "" or "sub\"
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<Dir> dirs{{root, std::string()}};
+    int busy = 0;
+    std::atomic<size_t> count{0};
+    std::vector<std::vector<std::string>> parts;
+    auto skipDir = [](const wchar_t* n) {
+        static const wchar_t* const kSkip[] = {L".git", L".vs", L".svn", L".hg", L".idea", L"node_modules", L"Intermediate",
+                                               L"DerivedDataCache", L"__pycache__"};
+        for (const wchar_t* k : kSkip)
+            if (_wcsicmp(n, k) == 0) return true;
+        return false;
+    };
+    auto worker = [&](std::vector<std::string>& mine) {
+        std::string nameU8;
+        for (;;) {
+            Dir d;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return !dirs.empty() || busy == 0; });
+                if (dirs.empty()) return;
+                d = std::move(dirs.back());
+                dirs.pop_back();
+                busy++;
+            }
+            std::vector<Dir> found;
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileExW(joinPath(d.abs, L"*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
+                                        FIND_FIRST_EX_LARGE_FETCH);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    const wchar_t* n = fd.cFileName;
+                    if (n[0] == L'.' && (!n[1] || (n[1] == L'.' && !n[2]))) continue;
+                    if (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+                    const int len = (int)wcslen(n);
+                    const int k = WideCharToMultiByte(CP_UTF8, 0, n, len, nullptr, 0, nullptr, nullptr);
+                    nameU8.resize((size_t)k);
+                    if (k) WideCharToMultiByte(CP_UTF8, 0, n, len, &nameU8[0], k, nullptr, nullptr);
+                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                        if (!skipDir(n)) found.push_back({joinPath(d.abs, n), d.rel + nameU8 + "\\"});
+                        continue;
+                    }
+                    if (keep && !keep(n)) continue;
+                    if (count.fetch_add(1) >= max) break;
+                    mine.push_back(d.rel + nameU8);
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                busy--;
+                if (count.load() < max)
+                    for (auto& f : found) dirs.push_back(std::move(f));
+            }
+            cv.notify_all();
+        }
+    };
+    // Disks answer best with a few requests in flight at once.
+    const unsigned n = std::clamp(std::thread::hardware_concurrency() * 2, 4u, 16u);
+    parts.resize(n);
+    std::vector<std::thread> pool;
+    for (unsigned i = 0; i < n; i++) pool.emplace_back(worker, std::ref(parts[i]));
+    for (auto& t : pool) t.join();
+    size_t total = 0;
+    for (auto& v : parts) total += v.size();
+    paths.reserve(paths.size() + total);
+    for (auto& v : parts)
+        for (auto& s : v) paths.push_back(std::move(s));
+    if (count.load() >= max) note = L"Too many files: the list is not complete.";
+}
+
 // Reads the list again (at most every kProjMinGap; a read asked for meanwhile follows the current one).
 void projLoad(Project* p) {
     if (p->loading || (p->loadedAt && GetTickCount64() - p->loadedAt < kProjMinGap)) {
@@ -15476,15 +15993,11 @@ void projStart(Project* p, bool full, std::vector<std::wstring> removed, std::ve
         r->id = id;
         r->gen = gen;
         r->full = full;
+        // The files on disk below the project's root (not what the depot or
+        // the repository says is there): quick, and exactly what is there.
         std::vector<std::string> paths;
-        if (!full && old && kind == VcsKind::Perforce && projApplyP4(*old, removed, added, tool, cwd, root, paths)) {
-            // changed in place
-        } else {
-            r->full = true;
-            paths.clear();
-            if (kind == VcsKind::Git) projReadGit(tool, root, paths, r->note);
-            else projReadP4(tool, cwd, root, client, paths, r->note);
-        }
+        r->full = true;
+        walkDisk(root, paths, r->note);
         auto idx = std::make_shared<ProjectIndex>();
         idx->build(std::move(paths));
         r->idx = std::move(idx);
@@ -15611,6 +16124,7 @@ void onProjList(ProjList* raw) {
     const bool same = p->idx && r->idx && p->idx->sameFiles(*r->idx);
     if (same) return;
     p->idx = r->idx;
+    scriptsRefresh(false);  // its scripts may have changed
     if (p == g_fv.proj && g_fv.on && g_fv.tree) {
         if (g_fv.searching) fvProjectSearch();
         else fvRebuildKeep();
@@ -15937,6 +16451,7 @@ std::wstring fileFolder() {
 // home folder for Untitled) the first time it is shown. The panel shows the
 // one of the file in front; the folder view follows that file too.
 void termFollowFile() {
+    scriptsRefresh(false);  // the Command Palette follows the file's project too
     if (g.term && g.termOn) {
         std::wstring folder = fileFolder();
         if (folder.empty()) {
@@ -15946,6 +16461,198 @@ void termFollowFile() {
         termSelect((UINT_PTR)g.d, folder);
     }
     fvFollow(false);
+}
+
+// ====================================================================== Command Palette (PowerShell scripts)
+//
+// A panel listing every .ps1 script of the project (the Git repository or
+// Perforce workspace of the file in front; without one, the scripts below
+// the file's folder), by folder. Double click (or Enter) runs one in the
+// terminal. They are in the search (Ctrl+Shift+F) too, as "Run …".
+
+struct Scripts {
+    HWND tree = nullptr;
+    bool on = false;
+    std::wstring root;                // what they are below
+    std::vector<std::wstring> paths;  // full paths, sorted
+    const void* from = nullptr;       // the project index (or folder) they were read from
+} g_scripts;
+
+HWND g_scriptsTree() { return g_scripts.tree; }
+bool g_scriptsOn() { return g_scripts.on && g_scripts.tree != nullptr; }
+
+bool isPs1(const std::wstring& p) { return p.size() > 4 && _wcsicmp(p.c_str() + p.size() - 4, L".ps1") == 0; }
+
+// The scripts of the file in front's project, or below its folder.
+void scriptsGather(std::vector<std::wstring>& out, std::wstring& root) {
+    out.clear();
+    root.clear();
+    if (Project* p = projectOf(g.d, true); p && p->idx) {
+        root = projRoot(p);
+        const auto& idx = *p->idx;
+        for (u32 i = 0; i < (u32)idx.size(); i++) {
+            const std::string_view rel = idx.path(i);
+            if (rel.size() > 4 && _strnicmp(rel.data() + rel.size() - 4, ".ps1", 4) == 0)
+                out.push_back(joinPath(root, widenUtf8(std::string(rel))));
+        }
+        return;
+    }
+    root = fileFolder();
+    if (root.empty()) return;
+    // No project: the folder, walked on disk by the same fast walk (off the UI thread).
+    const std::wstring start = root;
+    out = awaitWork(L"Looking for scripts", [start]() {
+        std::vector<std::string> rel;
+        std::wstring note;
+        walkDisk(start, rel, note, 20000, [](const wchar_t* n) { return isPs1(n); });
+        std::vector<std::wstring> found;
+        found.reserve(rel.size());
+        for (const std::string& r : rel) found.push_back(joinPath(start, widenUtf8(r)));
+        return found;
+    });
+}
+
+std::wstring relTo(const std::wstring& path, const std::wstring& root) {
+    if (!root.empty() && path.size() > root.size() && _wcsnicmp(path.c_str(), root.c_str(), root.size()) == 0) {
+        std::wstring r = path.substr(root.size());
+        while (!r.empty() && (r[0] == L'\\' || r[0] == L'/')) r.erase(0, 1);
+        return r;
+    }
+    return path;
+}
+
+// Runs a script in the terminal of the file in front, from the script's own folder.
+void runScript(const std::wstring& path) {
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        MessageBeep(MB_OK);
+        return;
+    }
+    if (!g.termOn || !g.term || !dockShowing(DP_TERMINAL)) showHideTerminal();  // open it, in front
+    else termFollowFile();
+    auto q = [](const std::wstring& s) {
+        std::wstring r = L"'";
+        for (wchar_t c : s) {
+            if (c == L'\'' || c == L'\x2018' || c == L'\x2019') r += c;  // doubled, as PowerShell wants
+            r += c;
+        }
+        return r + L"'";
+    };
+    termRun(L"Set-Location -LiteralPath " + q(parentFolder(path)) + L"; & " + q(path));
+    SetFocus(g.term);
+}
+
+void scriptsFill() {
+    HWND t = g_scripts.tree;
+    if (!t) return;
+    SendMessageW(t, WM_SETREDRAW, FALSE, 0);
+    TreeView_DeleteAllItems(t);
+    auto add = [&](const std::wstring& label, LPARAM data, int icon) {
+        TVINSERTSTRUCTW is = {};
+        is.hParent = TVI_ROOT;
+        is.hInsertAfter = TVI_LAST;
+        is.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_IMAGE | TVIF_SELECTEDIMAGE;
+        is.item.pszText = (LPWSTR)label.c_str();
+        is.item.lParam = data;
+        is.item.iImage = is.item.iSelectedImage = icon;
+        return TreeView_InsertItem(t, &is);
+    };
+    if (g_scripts.paths.empty())
+        add(g_scripts.root.empty() ? L"No project: open a file in one" : L"No PowerShell scripts here", -1, -1);
+    // Just the commands, by name; where each one lives is in its tooltip.
+    const int fileIcon = shellIcon(L"x.ps1", false, false);
+    std::vector<size_t> order(g_scripts.paths.size());
+    for (size_t i = 0; i < order.size(); i++) order[i] = i;
+    auto nameOf = [](const std::wstring& p) { const size_t k = p.find_last_of(L"\\/"); return k == std::wstring::npos ? p : p.substr(k + 1); };
+    std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) {
+        return CompareStringOrdinal(nameOf(g_scripts.paths[x]).c_str(), -1, nameOf(g_scripts.paths[y]).c_str(), -1, TRUE) == CSTR_LESS_THAN;
+    });
+    for (size_t i : order) {
+        std::wstring n = nameOf(g_scripts.paths[i]);
+        if (n.size() > 4) n.resize(n.size() - 4);  // no ".ps1"
+        add(n, (LPARAM)i, fileIcon);
+    }
+    SendMessageW(t, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(t, nullptr, TRUE);
+}
+
+// Reads the list again when the project (or folder) behind it changed.
+void scriptsRefresh(bool force) {
+    if (!g_scripts.on || !g_scripts.tree) return;
+    Project* p = projectOf(g.d, true);
+    const void* from = p && p->idx ? (const void*)p->idx.get() : nullptr;
+    const std::wstring folder = fileFolder();
+    if (!force && from && from == g_scripts.from) return;
+    if (!force && !from && !g_scripts.from && _wcsicmp(folder.c_str(), g_scripts.root.c_str()) == 0) return;
+    scriptsGather(g_scripts.paths, g_scripts.root);
+    std::sort(g_scripts.paths.begin(), g_scripts.paths.end(), [](const std::wstring& a, const std::wstring& b) {
+        return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+    });
+    g_scripts.from = from;
+    scriptsFill();
+}
+
+LRESULT onScriptsNotify(NMHDR* h) {
+    if (h->code == TVN_GETINFOTIPW) {  // the full path of the script under the mouse
+        auto* tip = (NMTVGETINFOTIPW*)h;
+        if (tip->lParam >= 0 && (size_t)tip->lParam < g_scripts.paths.size() && tip->pszText && tip->cchTextMax > 0)
+            lstrcpynW(tip->pszText, g_scripts.paths[(size_t)tip->lParam].c_str(), tip->cchTextMax);
+        return 0;
+    }
+    auto runSel = [](HTREEITEM it) {
+        if (!it) return;
+        TVITEMW tv = {};
+        tv.mask = TVIF_PARAM;
+        tv.hItem = it;
+        TreeView_GetItem(g_scripts.tree, &tv);
+        if (tv.lParam >= 0 && (size_t)tv.lParam < g_scripts.paths.size()) runScript(g_scripts.paths[(size_t)tv.lParam]);
+    };
+    if (h->code == NM_DBLCLK) {
+        TVHITTESTINFO ht = {};
+        GetCursorPos(&ht.pt);
+        ScreenToClient(g_scripts.tree, &ht.pt);
+        HTREEITEM it = TreeView_HitTest(g_scripts.tree, &ht);
+        if (it && (ht.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT))) runSel(it);
+        return 1;
+    }
+    if (h->code == TVN_KEYDOWN) {
+        const auto* k = (NMTVKEYDOWN*)h;
+        if (k->wVKey == VK_RETURN) runSel(TreeView_GetSelection(g_scripts.tree));
+        if (k->wVKey == VK_F5) scriptsRefresh(true);  // the list again
+        return 0;
+    }
+    return 0;
+}
+
+void scriptsTheme() {
+    if (!g_scripts.tree) return;
+    SetWindowTheme(g_scripts.tree, g.pal.dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+    TreeView_SetBkColor(g_scripts.tree, g.pal.bg);
+    TreeView_SetTextColor(g_scripts.tree, g.pal.fg);
+    SendMessageW(g_scripts.tree, WM_SETFONT, (WPARAM)g.uiFont, TRUE);
+    InvalidateRect(g_scripts.tree, nullptr, TRUE);
+}
+
+void toggleScripts() {
+    if (!g_scripts.tree) {
+        g_scripts.tree = CreateWindowExW(0, WC_TREEVIEWW, L"",
+                                         WS_CHILD | WS_TABSTOP | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT | TVS_INFOTIP,
+                                         0, 0, 0, 0, g.frame, (HMENU)(INT_PTR)3, g.inst, nullptr);
+        TreeView_SetExtendedStyle(g_scripts.tree, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
+        SHFILEINFOW sfi = {};
+        TreeView_SetImageList(g_scripts.tree, (HIMAGELIST)SHGetFileInfoW(L"C:\\", 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX | SHGFI_SMALLICON),
+                              TVSIL_NORMAL);
+        scriptsTheme();
+    }
+    g_scripts.on = !g_scripts.on;
+    if (g_scripts.on) {
+        g_scripts.from = nullptr;
+        scriptsRefresh(true);
+        dockFront(DP_SCRIPTS);
+        SetFocus(g_scripts.tree);
+    } else {
+        layoutFrame();
+        SetFocus(g.view);
+    }
 }
 
 // Ctrl+`: shows the terminal of the file in front (starting PowerShell in
@@ -16144,6 +16851,7 @@ struct PaletteItem {
     int score = 0;
     int icon = -1;                     // system image list index, files
     bool content = false;              // a line inside a file: off / len are the match, in the file's bytes
+    bool script = false;               // a PowerShell script: run in the terminal
     u64 off = 0;
     u32 len = 0;
 };
@@ -16203,7 +16911,8 @@ void palCollect(HMENU m, const std::wstring& path, std::vector<PaletteItem>& out
         }
         // Lists that change (recent files, revisions, tabs) are not commands.
         if ((mii.wID >= IDM_RECENT0 && mii.wID <= IDM_RECENTCLEAR) || (mii.wID >= IDM_REV0 && mii.wID < IDM_REV0 + 1000) ||
-            (mii.wID >= IDM_TAB1 && mii.wID < IDM_TAB1 + 9) || mii.wID == IDM_PALETTE)
+            (mii.wID >= IDM_TAB1 && mii.wID < IDM_TAB1 + 9) || mii.wID == IDM_PALETTE ||
+            (mii.wID >= IDM_LAYOUT0 && mii.wID < IDM_LAYOUT_DEL0 + 20))
             continue;
         if (mii.fState & MFS_DISABLED) continue;  // not now
         PaletteItem it;
@@ -16485,6 +17194,26 @@ void palSearch() {
                 g_pal.items.push_back(it);
             }
     }
+    // PowerShell scripts of the project: "Run build.ps1", with the commands.
+    if (!words.empty()) {
+        std::vector<std::wstring> scripts;
+        std::wstring sroot;
+        if (Project* sp = projectOf(g.d, true); sp && sp->idx) scriptsGather(scripts, sroot);  // from the project's list: quick
+        for (const std::wstring& sc : scripts) {
+            PaletteItem it;
+            it.script = true;
+            it.path = sc;
+            it.title = L"Run " + fileNameOf(sc);
+            it.icon = shellIcon(sc, false, false);
+            std::wstring rel = relTo(sc, sroot);
+            const size_t sl = rel.find_last_of(L"\\/");
+            it.detail = L"Script" + (sl == std::wstring::npos ? std::wstring() : L" \x203A " + rel.substr(0, sl));
+            const int s = palScore(it.title + L" " + rel, words);
+            if (s < 0) continue;
+            it.score = s;
+            g_pal.items.push_back(it);
+        }
+    }
     // Commands.
     if (!words.empty() || onlyCommands)
         for (const PaletteItem& c : g_pal.commands) {
@@ -16530,6 +17259,10 @@ void palRun(int i) {
     palClose();
     if (it.command) {
         PostMessageW(g.frame, WM_COMMAND, it.id, 0);
+        return;
+    }
+    if (it.script) {
+        runScript(it.path);
         return;
     }
     if (!openInTab(it.path) || !it.content || _wcsicmp(g.d->path.c_str(), it.path.c_str()) != 0) return;
@@ -16917,6 +17650,19 @@ void onCommand(int id) {
         openRecent((size_t)(id - IDM_RECENT0));
         return;
     }
+    if (id == IDM_LAYOUT_SAVE || id == IDM_LAYOUT_RESET) {
+        if (id == IDM_LAYOUT_SAVE) cmdLayoutSave();
+        else cmdLayoutReset();
+        return;
+    }
+    if (id >= IDM_LAYOUT0 && id < IDM_LAYOUT0 + 20) {
+        cmdLayoutLoad((size_t)(id - IDM_LAYOUT0));
+        return;
+    }
+    if (id >= IDM_LAYOUT_DEL0 && id < IDM_LAYOUT_DEL0 + 20) {
+        cmdLayoutDelete((size_t)(id - IDM_LAYOUT_DEL0));
+        return;
+    }
     if (id >= IDM_TAB1 && id < IDM_TAB1 + 9) {
         // Ctrl+1..8: that tab; Ctrl+9: the last one, as in browsers.
         int i = id - IDM_TAB1;
@@ -17076,6 +17822,7 @@ void onCommand(int id) {
     case IDM_TERMINAL_SHOW: showHideTerminal(); break;
     case IDM_FOLDERVIEW: toggleFolderView(); break;
     case IDM_PALETTE: showPalette(); break;
+    case IDM_SCRIPTS: toggleScripts(); break;
     case IDM_SWITCHHEADER: switchHeaderSource(); break;
     case IDM_TERMINAL_FOCUS:  // a tab's "Open Terminal Here": open the terminal, or go to it; never hides it
         if (g.termOn && g.term) {
@@ -18041,6 +18788,7 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_INITMENUPOPUP:
         if ((HMENU)wp == g.recentMenu) rebuildRecentMenu();
         if ((HMENU)wp == g.revMenu) rebuildRevisionMenu();
+        if ((HMENU)wp == g.layoutMenu) rebuildLayoutMenu();
         updateMenu();
         return 0;
     case WM_SETCURSOR:
@@ -18271,6 +19019,7 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_NOTIFY:
         if (((NMHDR*)lp)->hwndFrom == g.sideTree) return onTreeNotify((NMHDR*)lp);
         if (g_fv.tree && ((NMHDR*)lp)->hwndFrom == g_fv.tree) return onFolderNotify((NMHDR*)lp);
+        if (g_scriptsTree() && ((NMHDR*)lp)->hwndFrom == g_scriptsTree()) return onScriptsNotify((NMHDR*)lp);
         return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_APP_P4ASK: onP4Ask(); return 0;
     case WM_APP_DISKCHECK: checkDisk(IsWindowEnabled(hwnd) != 0); return 0;
@@ -18329,6 +19078,14 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (wp == kTimerSession) {
             autosaveSession();
+            return 0;
+        }
+        if (wp == kTimerDockSave) {
+            if (g_dd.active) return 0;  // still being dragged: once it has landed
+            KillTimer(hwnd, kTimerDockSave);
+            saveDock();
+            saveSession();  // (it knows which group every file is in)
+            g_lastSessionStamp = sessionStamp();
             return 0;
         }
         if (wp == kTimerHl) {
@@ -18651,6 +19408,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g_restoring = false;
     for (int i = 1; i < __argc; i++)
         if (__wargv[i][0]) openInTab(__wargv[i]);
+    dockRestoreDone();  // every file is in its group: the layout is complete, and saved from here on
 
     applyTheme();
     if (g_fvStartOn) toggleFolderView();

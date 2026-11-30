@@ -1824,6 +1824,15 @@ void termClose(UINT_PTR key) {
 
 bool termRunning() { return S && S->running; }
 
+void termRun(const std::wstring& line) {
+    if (!S || !S->running) return;
+    S->viewOff = 0;
+    typedReset();
+    send("\x1b" + utf8(line) + "\r");  // Esc clears what was typed first
+    setBusy(S, true);
+    invalidate();
+}
+
 bool termBusy(UINT_PTR key) {
     for (auto& p : g_terms)
         if (p->key == key) return p->running && p->busy;

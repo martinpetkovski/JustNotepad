@@ -171,3 +171,8 @@
 #define IDM_MINIMAP_SLIDER_ALWAYS 1224
 #define IDM_SWITCHHEADER 1150
 #define IDM_PALETTE 1230
+#define IDM_LAYOUT_SAVE 1240
+#define IDM_LAYOUT_RESET 1241
+#define IDM_LAYOUT0 1250      // .. +19: the saved layouts (View > Layout)
+#define IDM_LAYOUT_DEL0 1270  // .. +19: delete one of them
+#define IDM_SCRIPTS 1231
