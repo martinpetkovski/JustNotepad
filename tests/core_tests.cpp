@@ -14,6 +14,7 @@
 
 #include "../src/core/diff.h"
 #include "../src/core/doc.h"
+#include "../src/core/fileindex.h"
 #include "../src/core/layout.h"
 #include "../src/core/lineindex.h"
 #include "../src/core/utf.h"
@@ -463,6 +464,81 @@ static void testDiff() {
     CHECK(hs.size() == 1 && hs[0].aCount == a.size() && hs[0].bCount == b.size());
 }
 
+// The project index: folders, lookups, and the search against a slow reference.
+static void testProjectIndex() {
+    ProjectIndex x;
+    x.build({"src/win/main.cpp", "src\\win\\terminal.cpp", "README.md", "src/core/doc.cpp", "src/core/Doc.h", "SRC/core/layout.cpp",
+             "docs/index.html", "a.txt", "a\\b.txt", "a-b\\c.txt", "a_b\\d.txt", "readme.md", "", "/lead/slash.txt"});
+    CHECK(x.size() == 12);  // "readme.md" and "README.md" are one file; "" is none
+    const ProjectIndex::Folder& root = x.folder(ProjectIndex::root());
+    CHECK(root.folders.size() == 6 && root.files.size() == 2);
+    CHECK(x.findFolder("src\\core") != ProjectIndex::NONE && x.folder(x.findFolder("src/core")).files.size() == 3);
+    CHECK(x.findFolder("") == ProjectIndex::root());
+    CHECK(x.findFolder("nope") == ProjectIndex::NONE);
+    CHECK(x.findFile("SRC/win/MAIN.cpp") != ProjectIndex::NONE && x.findFile("src/win/main.c") == ProjectIndex::NONE);
+    CHECK(x.findFile("lead\\slash.txt") != ProjectIndex::NONE);
+    size_t total = 0;
+    auto h = x.search("main", 10, &total);
+    CHECK(total == 1 && h.size() == 1 && x.name(h[0].file) == "main.cpp");
+    h = x.search("mcp", 10, &total);  // letters in order
+    CHECK(total >= 1 && x.name(h[0].file) == "main.cpp");
+    h = x.search("core lay", 10, &total);
+    CHECK(total == 1);
+    h = x.search("src/core", 10, &total);
+    CHECK(total == 3);
+    h = x.search("doc.cpp", 10, &total);
+    CHECK(!h.empty() && x.path(h[0].file) == "src\\core\\doc.cpp");
+
+    // Random projects: every file the reference finds, the index finds, and
+    // narrowing from a shorter query gives the same answer.
+    std::vector<std::string> paths;
+    const char* parts[] = {"src", "Core", "win", "engine", "render", "UI", "test_data", "tools-x", "a.b"};
+    for (int i = 0; i < 20000; i++) {
+        std::string p;
+        for (int d = (int)rnd(4); d >= 0; d--) p += std::string(parts[rnd(9)]) + std::to_string(rnd(5)) + (rnd(2) ? "\\" : "/");
+        p += "f" + std::to_string(rnd(3000)) + (rnd(2) ? ".cpp" : ".H");
+        paths.push_back(p);
+    }
+    ProjectIndex big;
+    big.build(paths);
+    u32 files = 0;
+    for (u32 f = 0; f < (u32)big.folderCount(); f++) files += (u32)big.folder(f).files.size();
+    CHECK(files == big.size());
+    const char* queries[] = {"f", "f1", "f12", "f12.c", "core f1", "en/ui", "zz", "rend f2 cpp"};
+    std::vector<u32> prev;
+    std::string pq;
+    for (const char* q : queries) {
+        size_t ref = 0;
+        std::vector<std::string> words;
+        {
+            std::string w;
+            for (const char* c = q;; c++) {
+                if (!*c || *c == ' ') {
+                    if (!w.empty()) words.push_back(w);
+                    w.clear();
+                    if (!*c) break;
+                } else {
+                    w += *c == '/' ? '\\' : (char)tolower((unsigned char)*c);
+                }
+            }
+        }
+        for (u32 i = 0; i < (u32)big.size(); i++) {
+            bool ok = true;
+            for (const std::string& w : words) ok = ok && pathMatchScore(big.path(i), w) >= 0;
+            ref += ok;
+        }
+        size_t t1 = 0, t2 = 0;
+        std::vector<u32> all;
+        auto best = big.search(q, 50, &t1, nullptr, &all, 3);
+        const bool extends = !pq.empty() && std::string(q).rfind(pq, 0) == 0;
+        big.search(q, 50, &t2, extends ? &prev : nullptr, nullptr, 1);
+        CHECK(t1 == ref && t2 == ref && all.size() == ref);
+        for (size_t k = 1; k < best.size(); k++) CHECK(best[k - 1].score >= best[k].score);
+        prev = all;
+        pq = q;
+    }
+}
+
 static void bench() {
     // Not a pass/fail test: prints rough numbers so regressions are visible.
     using clk = std::chrono::steady_clock;
@@ -535,6 +611,7 @@ int main(int argc, char** argv) {
     testEdits(randomText(300000), true, 3000);   // edits while the index is still missing
     testSearch();
     testDiff();
+    testProjectIndex();
     for (int wrap : {0, 7, 40}) {
         testLayout("", wrap);
         testLayout("one line, no newline", wrap);

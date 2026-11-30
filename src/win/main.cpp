@@ -47,6 +47,7 @@
 #include "../core/highlight.h"
 #include "../core/markdown.h"
 #include "../core/doc.h"
+#include "../core/fileindex.h"
 #include "../core/layout.h"
 #include "../core/lineindex.h"
 #include "../core/utf.h"
@@ -319,6 +320,10 @@ struct App {
 
     // editor extras
     bool showWs = false;             // View > Show Whitespace
+    bool minimap = true;             // View > Minimap
+    bool mmChars = true;             // the minimap draws characters (not blocks)
+    bool mmSliderAlways = false;     // its slider shows always, not only under the mouse
+    int mmW = 0;                     // its width; the text area (cliW) ends where it starts
     bool boxActive = false, boxDrag = false, altClicked = false;
     u64 boxL0 = 0, boxL1 = 0;        // column (box) selection: lines and columns of its corners
     int boxC0 = 0, boxC1 = 0;
@@ -352,8 +357,10 @@ const UINT_PTR kTimerBusy = 10;
 bool busy() { return g_busy.depth > 0; }
 void paintBusy(HDC dc, RECT r);
 
+struct Project;  // a Git repository or Perforce workspace the folder view can show (see "the project view")
 struct FolderView {
     HWND tree = nullptr, splitter = nullptr;
+    Project* proj = nullptr;  // the project shown (the tree is its files), or none: folders on disk
     bool on = false;
     double split = 0.2;  // share of the window width
     std::wstring root;
@@ -434,6 +441,12 @@ void termFollowFile();
 void fvTheme();
 void toggleFolderView();
 void fvStartSearch();
+void fvFollow(bool force);
+void fvShowProject();
+bool fvFillProject(HTREEITEM item, size_t node);
+void fvProjectSearch();
+Project* projectOf(const DocState* d, bool create);
+const std::wstring& projRoot(const Project* p);
 std::wstring parentFolder(const std::wstring& p);
 enum { DS_LEFT = 0, DS_RIGHT = 1, DS_TOP = 2, DS_BOTTOM = 3, DS_FLOAT = 4 };      // where a panel group docks
 enum { DP_FOLDER = 0, DP_SIDE = 1, DP_TERMINAL = 2, DP_CHANGES = 3, DP_WORKSPACE = 4, DP_HISTORY = 5, DP_COUNT = 6 };  // the dockable panels
@@ -587,6 +600,20 @@ void makeFonts() {
     g.uiTextH = std::max<int>(1, um.tmHeight);
 }
 
+// Minimap geometry: 1 x 2 pixels per character, 2 x 4 from 200% (as VS Code
+// rounds it), and a narrow gutter on its left for version-control marks.
+int mmScale() { return g.dpi >= 192 ? 2 : 1; }
+int mmGutter() { return MulDiv(8, g.dpi, 96); }
+
+// VS Code's rule: the minimap shows as many columns as the text area beside
+// it, up to 120.
+int minimapWidth(int textW) {
+    if (!g.minimap || textW <= 0) return 0;
+    const int s = mmScale();
+    int w = std::max(0, (textW - MulDiv(2, g.dpi, 96)) * s / (g.cw + s)) + mmGutter();
+    return std::min(w, 120 * s);
+}
+
 void computeMetrics() {
     RECT rc;
     GetClientRect(g.view, &rc);
@@ -604,6 +631,8 @@ void computeMetrics() {
     } else {
         g.gutterPx = g.cw / 2;
     }
+    g.mmW = std::min<int>(minimapWidth((int)rc.right - g.gutterPx), std::max<int>(0, (int)rc.right - g.gutterPx));
+    g.cliW = rc.right - g.mmW;
     g.visCols = std::max(1, (g.cliW - g.gutterPx) / g.cw);
     g.visRows = std::max(1, g.cliH / g.ch);
 }
@@ -1000,13 +1029,13 @@ void scrollRows(int n) {
 // ====================================================================== painting
 
 void ensureBackBuffer(HDC ref) {
-    if (g.memDC && g.memW >= g.cliW && g.memH >= g.cliH) return;
+    if (g.memDC && g.memW >= g.cliW + g.mmW && g.memH >= g.cliH) return;
     if (g.memDC) {
         SelectObject(g.memDC, g.memOld);
         DeleteObject(g.memBmp);
         DeleteDC(g.memDC);
     }
-    g.memW = std::max(g.cliW, 1) + 64;
+    g.memW = std::max(g.cliW + g.mmW, 1) + 64;
     g.memH = std::max(g.cliH, 1) + 64;
     g.memDC = CreateCompatibleDC(ref);
     g.memBmp = CreateCompatibleBitmap(ref, g.memW, g.memH);
@@ -1347,6 +1376,540 @@ Owner changeOwner(const Hunk& h) {
 }
 
 
+// ====================================================================== minimap
+//
+// As in Visual Studio Code: the text in miniature on the right of the editor,
+// one pixel wide and two tall per character (twice that at 200% and up), in
+// its syntax colours, with the selection, find matches and version-control
+// changes. The slider marks what is on screen: drag it to scroll, or click
+// anywhere else to bring that line to the middle of the editor. When the file
+// is taller than the minimap, the minimap scrolls along with the editor so the
+// slider's travel spans the whole file. Only the rows around the view are laid
+// out, so the size of the file does not matter.
+
+// Characters drawn at this size and averaged down to s x 2s pixels, one set
+// per font and scale: how much ink each part of each character has.
+struct MmAtlas {
+    std::wstring face;
+    int s = 0;
+    unsigned gen = 0;
+    std::vector<u8> a;  // printable ASCII (32..126), 2*s*s values each, 0..255
+};
+MmAtlas g_mmAtlas;
+
+void mmBuildAtlas() {
+    const int s = mmScale();
+    MmAtlas& A = g_mmAtlas;
+    A.s = s;
+    A.face = g.fontFace;
+    A.gen++;
+    const int n = 95, cells = 2 * s * s;
+    A.a.assign((size_t)n * cells, 0);
+    HDC dc = CreateCompatibleDC(nullptr);
+    LOGFONTW lf = {};
+    lf.lfHeight = 32 * s;  // positive: the cell height
+    lf.lfQuality = ANTIALIASED_QUALITY;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lstrcpynW(lf.lfFaceName, g.fontFace.c_str(), LF_FACESIZE);
+    HFONT f = CreateFontIndirectW(&lf);
+    HGDIOBJ of = SelectObject(dc, f);
+    TEXTMETRICW tm = {};
+    GetTextMetricsW(dc, &tm);
+    const int W = std::max<int>(1, tm.tmAveCharWidth), H = std::max<int>(1, tm.tmHeight);
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = W;
+    bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (bmp && bits) {
+        HGDIOBJ ob = SelectObject(dc, bmp);
+        SetBkColor(dc, RGB(0, 0, 0));
+        SetTextColor(dc, RGB(255, 255, 255));
+        RECT rc = {0, 0, W, H};
+        std::vector<double> sum((size_t)n * cells, 0.0);
+        for (int i = 0; i < n; i++) {
+            const wchar_t ch = (wchar_t)(32 + i);
+            ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &rc, &ch, 1, nullptr);
+            GdiFlush();
+            const u32* p = (const u32*)bits;
+            for (int y = 0; y < H; y++)
+                for (int x = 0; x < W; x++)
+                    sum[(size_t)i * cells + (size_t)(y * 2 * s / H) * s + (size_t)(x * s / W)] += (p[y * W + x] >> 8) & 0xFF;
+        }
+        // The brightest part of any character becomes full strength (as in VS Code).
+        double top = 1;
+        for (double v : sum) top = std::max(top, v);
+        for (size_t k = 0; k < sum.size(); k++) A.a[k] = (u8)std::min(255L, std::lround(sum[k] * 255.0 / top));
+        SelectObject(dc, ob);
+        DeleteObject(bmp);
+    }
+    SelectObject(dc, of);
+    DeleteObject(f);
+    DeleteDC(dc);
+}
+
+const u8* mmGlyph(u32 cp) {
+    if (g_mmAtlas.s != mmScale() || g_mmAtlas.face != g.fontFace) mmBuildAtlas();
+    const int i = cp >= 33 && cp <= 126 ? (int)cp - 32 : 'x' - 32;  // anything else: like a small letter
+    return g_mmAtlas.a.data() + (size_t)i * 2 * g_mmAtlas.s * g_mmAtlas.s;
+}
+
+struct Minimap {
+    // As last laid out (by the paint); the mouse goes by it.
+    bool shown = false;
+    int x = 0, w = 0, h = 0, s = 1, lh = 2;
+    std::vector<Row> rows;  // drawn from y0 down, lh apart
+    int y0 = 0;
+    int topI = 0;  // index in `rows` of the editor's top row
+    int sliderTop = 0, sliderH = 0, maxSliderTop = 0;
+    bool exact = false;  // the whole file was counted (rows above and below the view)
+    int total = 0;       // rows in the file, when exact
+    double frac = 0;     // otherwise: how far down the file the view is, 0..1
+    // The mouse.
+    bool hover = false, overSlider = false, drag = false;
+    int dragX = 0, dragY = 0, dragFill = 0, dragMax = 0;
+    u64 dragTop = 0;
+    bool dragExact = false;
+    double dragFrac = 0, dragPxPerRow = 0;
+    // The picture without the slider, redrawn only when what it shows changes.
+    std::vector<u32> pic;
+    std::string key;
+    HDC dc = nullptr;
+    HBITMAP bmp = nullptr;
+    HGDIOBJ old = nullptr;
+    u32* bits = nullptr;
+    int bw = 0, bh = 0;
+};
+Minimap g_mm;
+
+bool wholeWordAt(u64 pos, u64 n);
+std::string findNeedle();
+
+// How far down the file the view is, and the other way round. Lines once they
+// are counted (as the scroll bar), bytes before that.
+double mmFraction() {
+    const Doc& d = g.d->doc;
+    if (d.linesKnown()) {
+        const u64 lines = d.newlineCount() + 1;
+        return lines > 1 ? std::min(1.0, (double)d.lineOf(g.d->top) / (double)(lines - 1)) : 0.0;
+    }
+    return d.size() ? std::min(1.0, (double)g.d->top / (double)d.size()) : 0.0;
+}
+
+void mmSetFraction(double f) {
+    f = std::clamp(f, 0.0, 1.0);
+    const Doc& d = g.d->doc;
+    if (d.linesKnown()) {
+        const u64 lines = d.newlineCount() + 1;
+        g.d->top = d.lineStart(std::min(lines - 1, (u64)(f * (double)(lines - 1) + 0.5)));
+    } else {
+        g.d->top = rowContaining(d, std::min(d.size(), (u64)(f * (double)d.size())), cfg()).start;
+    }
+    g.d->topFill = 0;
+}
+
+void mmLayout() {
+    Minimap& m = g_mm;
+    m.rows.clear();
+    m.shown = g.minimap && g.mmW > 0 && g.cliH > 0 && g.d;
+    if (!m.shown) return;
+    m.x = g.cliW;
+    m.w = g.mmW;
+    m.h = g.cliH;
+    m.s = mmScale();
+    m.lh = 2 * m.s;
+    const LayoutCfg c = cfg();
+    const Doc& d = g.d->doc;
+    const int fitting = std::max(1, m.h / m.lh);
+    // Up to a minimap's worth of rows above the editor's top row (nearest
+    // first) and from it down.
+    std::vector<Row> above, below;
+    const Row r = rowAt(d, g.d->top, c);
+    u64 t = r.start;
+    while ((int)above.size() < fitting) {
+        Row pv;
+        if (!prevRow(d, t, c, pv)) break;
+        above.push_back(pv);
+        t = pv.start;
+    }
+    const bool hitStart = t == 0;
+    bool hitEnd = false;
+    below.push_back(r);
+    while (!hitEnd && (int)below.size() < fitting) {
+        Row nx;
+        if (nextRow(d, below.back(), c, nx)) below.push_back(nx);
+        else hitEnd = true;
+    }
+    if (!hitEnd) {
+        Row nx;
+        hitEnd = !nextRow(d, below.back(), c, nx);
+    }
+    const int A = (int)above.size(), B = (int)below.size();
+    // The slider is as tall as the editor, at the minimap's scale. It moves
+    // from 0 to maxSliderTop as the editor scrolls from the top to the last
+    // row at the top.
+    m.sliderH = std::max(m.lh, (int)((long long)g.cliH * m.lh / std::max(1, g.ch)));
+    m.exact = hitStart && hitEnd;
+    if (m.exact) {
+        m.total = A + B;
+        m.maxSliderTop = std::max(0, std::min(m.h - m.sliderH, (m.total - 1) * m.lh));
+        m.sliderTop = m.total > 1 ? (int)((long long)A * m.maxSliderTop / (m.total - 1)) : 0;
+    } else {
+        m.total = 0;
+        m.maxSliderTop = std::max(0, m.h - m.sliderH);
+        m.frac = mmFraction();
+        m.sliderTop = (int)(m.frac * m.maxSliderTop + 0.5);
+    }
+    // Small files are drawn from the top. Otherwise the editor's top row sits
+    // level with the top of the slider, and the minimap scrolls with it.
+    int k;
+    if (m.exact && m.total + g.visRows - 1 <= fitting) {
+        k = A;
+        m.y0 = 0;
+    } else {
+        k = (m.sliderTop + m.lh - 1) / m.lh;
+        if (k > A) {  // close to the start of the file: the slider stays on its rows
+            k = A;
+            m.sliderTop = A * m.lh;
+        }
+        m.y0 = m.sliderTop - k * m.lh;
+    }
+    for (int i = k - 1; i >= 0; i--) m.rows.push_back(above[(size_t)i]);
+    m.topI = k;
+    for (const Row& x : below) {
+        if (m.y0 + (int)m.rows.size() * m.lh >= m.h) break;
+        m.rows.push_back(x);
+    }
+}
+
+inline u32 mmPx(COLORREF c) { return ((u32)GetRValue(c) << 16) | ((u32)GetGValue(c) << 8) | GetBValue(c); }
+
+// `src` over `dst` at strength a (0..255).
+inline u32 mmMix(u32 dst, u32 src, int a) {
+    const int r = (int)((dst >> 16) & 0xFF), gg = (int)((dst >> 8) & 0xFF), b = (int)(dst & 0xFF);
+    const int R = (int)((src >> 16) & 0xFF), G = (int)((src >> 8) & 0xFF), Bb = (int)(src & 0xFF);
+    return ((u32)(r + (R - r) * a / 255) << 16) | ((u32)(gg + (G - gg) * a / 255) << 8) | (u32)(b + (Bb - b) * a / 255);
+}
+
+void mmFill(std::vector<u32>& p, int W, int H, int x0, int y0, int x1, int y1, u32 c, int a = 255) {
+    x0 = std::max(0, x0);
+    y0 = std::max(0, y0);
+    x1 = std::min(W, x1);
+    y1 = std::min(H, y1);
+    for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++) {
+            u32& d = p[(size_t)y * W + x];
+            d = a >= 255 ? c : mmMix(d, c, a);
+        }
+}
+
+void mmRender() {
+    Minimap& m = g_mm;
+    const Doc& d = g.d->doc;
+    const LayoutCfg c = cfg();
+    const bool linesOk = d.linesKnown();
+    std::vector<std::pair<u64, u64>> sels = multi() ? selRanges() : std::vector<std::pair<u64, u64>>{{selMin(), selMax()}};
+    const bool findOn = findBarOpen();
+    const std::string nd = findOn ? findNeedle() : std::string();
+    bool shadow = false;  // text runs on under the minimap
+    if (!g.wrap) {
+        SCROLLINFO si = {};
+        si.cbSize = sizeof(si);
+        si.fMask = SIF_ALL;
+        if (GetScrollInfo(g.view, SB_HORZ, &si)) shadow = si.nPos + (int)si.nPage < si.nMax;
+    }
+    if (g_mmAtlas.s != m.s || g_mmAtlas.face != g.fontFace) mmBuildAtlas();
+
+    std::string key;
+    auto put = [&](const auto& v) { key.append((const char*)&v, sizeof(v)); };
+    put(g.d);
+    put(d.version());
+    put(m.w);
+    put(m.h);
+    put(m.y0);
+    put(m.rows.empty() ? NPOS : m.rows.front().start);
+    put(m.rows.size());
+    put(g.pal.bg);
+    put(g.pal.fg);
+    put(g.pal.selection);
+    put(hlOn());
+    put(g.d->hl.states.size());  // colours far into a big file firm up over a few paints
+    put(g.d->hl.version);
+    put(linesOk);
+    put(c.wrapCols);
+    put(g.d->enc);
+    put(g.mmChars);
+    put(g.diffOn);
+    put(shadow);
+    put(g_mmAtlas.gen);
+    for (const auto& se : sels) put(se);
+    put(findOn);
+    if (findOn) {
+        key += nd;
+        put(g.findCase);
+        put(g.findWord);
+    }
+    put(g.d->diffDocVersion);
+    for (const Hunk& h : g.d->hunks) put(h);
+    if (key == m.key && m.pic.size() == (size_t)m.w * m.h) return;
+    m.key.swap(key);
+
+    const int W = m.w, H = m.h, s = m.s, lh = m.lh;
+    std::vector<u32>& p = m.pic;
+    p.assign((size_t)W * H, mmPx(g.pal.bg));
+    const int gut = mmGutter(), textX = gut;
+    const int maxCols = std::max(0, (W - textX) / s);
+    HlPainter hp;
+    if (hlOn() && linesOk) {
+        hlSync(d, g.d->hl);
+        hp.d = &d;
+        hp.lang = g.d->lang;
+        hp.cache = &g.d->hl;
+    }
+    const u32 fgPx = mmPx(g.pal.fg), selPx = mmPx(g.pal.selection), findPx = mmPx(RGB(209, 134, 22));
+    static std::vector<u8> bytes;
+    for (size_t i = 0; i < m.rows.size(); i++) {
+        const Row& r = m.rows[i];
+        const int y = m.y0 + (int)i * lh;
+        if (y + lh <= 0) continue;
+        if (y >= H) break;
+        const u64 line = linesOk ? d.lineOf(r.start) : 0;
+        const bool startsLine = r.start == 0 || d.at(r.start - 1) == '\n';
+        // Changes against version control: a bar in the gutter (the whole row in the diff).
+        if (linesOk && !g.d->hunks.empty()) {
+            const int hi = hunkAtB(g.d->hunks, (u32)line);
+            if (hi >= 0) {
+                const Hunk& h = g.d->hunks[(size_t)hi];
+                const int bw = std::max(2, MulDiv(3, g.dpi, 96));
+                if (h.bCount == 0) {
+                    if (startsLine) mmFill(p, W, H, 0, y - s, bw, y + s, mmPx(g.pal.removed));
+                } else {
+                    const COLORREF col = changeColor(h.aCount, h.bCount);
+                    if (g.diffOn) mmFill(p, W, H, 0, y, W, y + lh, mmPx(tintOf(col)));
+                    mmFill(p, W, H, 0, y, bw, y + lh, mmPx(col));
+                }
+            }
+        }
+        // Selections and find matches, behind the text.
+        auto span = [&](u64 a, u64 b, u32 col, bool pastEnd) {
+            const int c0 = a <= r.start ? 0 : colOf(d, r, a, c);
+            const int c1 = pastEnd ? colOf(d, r, r.end, c) + 1 : colOf(d, r, b, c);
+            if (c1 > c0) mmFill(p, W, H, textX + c0 * s, y, textX + std::min(c1, maxCols) * s, y + lh, col);
+        };
+        for (const auto& se : sels)
+            if (se.first < se.second && se.second > r.start && se.first < r.next) span(se.first, se.second, selPx, se.second > r.end);
+        if (!nd.empty() && nd.size() <= 255 && r.end > r.start && r.end - r.start <= (1u << 16)) {
+            const u64 from = r.start > nd.size() ? r.start - nd.size() + 1 : 0;
+            const u64 to = std::min(d.size(), r.end + nd.size() - 1);
+            u64 pos = from;
+            while (pos < to) {
+                const u64 hpos = d.searchFwd(nd, pos, to, g.findCase);
+                if (hpos == NPOS) break;
+                pos = hpos + 1;
+                if (g.findWord && !wholeWordAt(hpos, nd.size())) continue;
+                const u64 a = std::max(hpos, r.start), b = std::min(hpos + nd.size(), r.end);
+                if (b > a) span(a, b, findPx, false);
+            }
+        }
+        // The text.
+        const u64 n = std::min<u64>(r.end - r.start, 8192);
+        if (n == 0) continue;
+        if (bytes.size() < n + 8) bytes.resize((size_t)n + 8);
+        d.copy(r.start, bytes.data(), n);
+        const u8* kinds = hlOn() && linesOk ? hp.row(line, r.start, r.end) : nullptr;
+        int col = 0;
+        u64 bi = 0;
+        while (bi < n && col < maxCols) {
+            u32 cp;
+            const int len = decodeChar(bytes.data() + bi, n - bi, c.ansi, cp);
+            const int w = cellsFor(cp, col, c.tabw);
+            const u8 kind = kinds ? kinds[bi] : (u8)HL_TEXT;
+            bi += (u64)std::max(1, len);
+            if (cp > ' ' && cp != 0x7F && !(cp >= 0x80 && cp < 0xA0) && cp != 0x3000 && cp != 0xA0) {
+                const u32 fc = kind == HL_TEXT ? fgPx : mmPx(hlColor(kind));
+                const u8* gl = mmGlyph(cp);
+                for (int k = 0; k < w && col + k < maxCols; k++) {
+                    const int x = textX + (col + k) * s;
+                    if (g.mmChars) {
+                        for (int gy = 0; gy < 2 * s; gy++) {
+                            const int yy = y + gy;
+                            if (yy < 0 || yy >= H) continue;
+                            for (int gx = 0; gx < s; gx++) {
+                                const int a = gl[gy * s + gx];
+                                if (a) {
+                                    u32& px = p[(size_t)yy * W + x + gx];
+                                    px = mmMix(px, fc, a);
+                                }
+                            }
+                        }
+                    } else {
+                        mmFill(p, W, H, x, y, x + s, y + std::max(1, lh / 2), fc, 140);  // blocks, a gap between rows
+                    }
+                }
+            }
+            col += w;
+        }
+    }
+    // A soft shadow on the left edge when the text goes on under the minimap.
+    if (shadow) {
+        const int sw = MulDiv(6, g.dpi, 96);
+        const u32 sc = g.pal.dark ? 0x000000 : 0xDDDDDD;
+        for (int x = 0; x < sw && x < W; x++) mmFill(p, W, H, x, 0, x + 1, H, sc, (sw - x) * (g.pal.dark ? 150 : 255) / sw);
+    }
+}
+
+void paintMinimap(HDC dc) {
+    mmLayout();
+    Minimap& m = g_mm;
+    if (!m.shown) return;
+    if (!m.dc || m.bw != m.w || m.bh != m.h) {
+        if (m.dc) {
+            SelectObject(m.dc, m.old);
+            DeleteObject(m.bmp);
+            DeleteDC(m.dc);
+        }
+        BITMAPINFO bi = {};
+        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+        bi.bmiHeader.biWidth = m.w;
+        bi.bmiHeader.biHeight = -m.h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        m.dc = CreateCompatibleDC(dc);
+        void* bits = nullptr;
+        m.bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        m.bits = (u32*)bits;
+        m.old = SelectObject(m.dc, m.bmp);
+        m.bw = m.w;
+        m.bh = m.h;
+        m.key.clear();
+    }
+    if (!m.bits) return;
+    mmRender();
+    GdiFlush();
+    memcpy(m.bits, m.pic.data(), m.pic.size() * sizeof(u32));
+    // The slider: shown while the mouse is over the minimap (or always, if
+    // chosen), and only when there is something to scroll.
+    if (m.maxSliderTop > 0 && (m.hover || m.drag || g.mmSliderAlways)) {
+        u32 col;
+        int a;
+        if (m.drag) {
+            col = g.pal.dark ? 0xBFBFBF : 0x000000;
+            a = g.pal.dark ? 51 : 77;
+        } else if (m.overSlider) {
+            col = 0x646464;
+            a = 89;
+        } else {
+            col = g.pal.dark ? 0x797979 : 0x646464;
+            a = 51;
+        }
+        const int y0 = std::max(0, m.sliderTop), y1 = std::min(m.h, m.sliderTop + m.sliderH);
+        for (int y = y0; y < y1; y++)
+            for (int x = 0; x < m.w; x++) {
+                u32& px = m.bits[(size_t)y * m.w + x];
+                px = mmMix(px, col, a);
+            }
+    }
+    BitBlt(dc, m.x, 0, m.w, m.h, m.dc, 0, 0, SRCCOPY);
+}
+
+bool mmHit(int x, int y) { return g_mm.shown && x >= g_mm.x && x < g_mm.x + g_mm.w && y >= 0 && y < g_mm.h; }
+bool mmOnSlider(int y) { return g_mm.maxSliderTop > 0 && y >= g_mm.sliderTop && y < g_mm.sliderTop + g_mm.sliderH; }
+
+void mmInvalidate() {
+    if (!g_mm.shown) return;
+    RECT r = {g_mm.x, 0, g_mm.x + g_mm.w, g_mm.h};
+    InvalidateRect(g.view, &r, FALSE);
+}
+
+// A press on the slider starts dragging it; anywhere else brings the line
+// there to the middle of the editor.
+void mmMouseDown(HWND hwnd, int x, int y) {
+    Minimap& m = g_mm;
+    if (m.rows.empty()) return;
+    if (mmOnSlider(y)) {
+        m.drag = true;
+        m.dragX = x;
+        m.dragY = y;
+        m.dragTop = g.d->top;
+        m.dragFill = g.d->topFill;
+        m.dragExact = m.exact;
+        m.dragFrac = m.frac;
+        m.dragMax = m.maxSliderTop;
+        m.dragPxPerRow = m.exact && m.total > 1 ? (double)m.maxSliderTop / (m.total - 1) : 0;
+        SetCapture(hwnd);
+        mmInvalidate();
+        return;
+    }
+    int i = (y - m.y0) / m.lh;
+    i = std::clamp(i, 0, (int)m.rows.size() - 1);
+    const int delta = (i - m.topI) - (g.visRows - 1) / 2;
+    if (delta) {
+        scrollRows(delta);
+        refresh(false);
+    }
+}
+
+void mmDragTo(int x, int y) {
+    Minimap& m = g_mm;
+    g.d->top = m.dragTop;
+    g.d->topFill = m.dragFill;
+    // As in VS Code on Windows: wandering far off to the side puts it back.
+    if (std::abs(x - m.dragX) <= MulDiv(140, g.dpi, 96)) {
+        const int dy = y - m.dragY;
+        if (m.dragExact) {
+            if (m.dragPxPerRow > 0) scrollRows((int)std::lround(dy / m.dragPxPerRow));
+        } else if (m.dragMax > 0) {
+            mmSetFraction(m.dragFrac + (double)dy / m.dragMax);
+        }
+    }
+    refresh(false);
+}
+
+void mmEndDrag(bool release) {
+    if (!g_mm.drag) return;
+    g_mm.drag = false;
+    if (release) ReleaseCapture();
+    mmInvalidate();
+}
+
+// The mouse moved over the view: the slider shows while it is over the minimap.
+void mmTrackHover(HWND hwnd, int x, int y) {
+    const bool h = mmHit(x, y), os = h && mmOnSlider(y);
+    if (h != g_mm.hover || os != g_mm.overSlider) {
+        g_mm.hover = h;
+        g_mm.overSlider = os;
+        mmInvalidate();
+    }
+    if (h) {
+        TRACKMOUSEEVENT tme = {};
+        tme.cbSize = sizeof(tme);
+        tme.dwFlags = TME_LEAVE;
+        tme.hwndTrack = hwnd;
+        TrackMouseEvent(&tme);
+    }
+}
+
+// Right click on the minimap: its options, as in VS Code.
+void showMinimapMenu(POINT screen) {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING | MF_CHECKED, IDM_MINIMAP, L"&Minimap");
+    AppendMenuW(m, MF_STRING | (g.mmChars ? MF_CHECKED : 0), IDM_MINIMAP_CHARS, L"Render &Characters");
+    HMENU sl = CreatePopupMenu();
+    AppendMenuW(sl, MF_STRING | (!g.mmSliderAlways ? MF_CHECKED : 0), IDM_MINIMAP_SLIDER_HOVER, L"&Mouse Over");
+    AppendMenuW(sl, MF_STRING | (g.mmSliderAlways ? MF_CHECKED : 0), IDM_MINIMAP_SLIDER_ALWAYS, L"&Always");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)sl, L"&Vertical Slider");
+    themeOwnerDrawPopup(m);
+    themePopupColors(m, g.pal);
+    UINT cmd = (UINT)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, screen.x, screen.y, g.frame, nullptr);
+    themeReleasePopup(m);
+    DestroyMenu(m);
+    if (cmd) onCommand((int)cmd);
+}
+
+
 // View > Show Whitespace: a dot for each space, an arrow for each tab.
 void paintWhitespace(HDC dc, const Row& r, int y, const LayoutCfg& c) {
     const u64 n = std::min<u64>(r.end - r.start, 16384);
@@ -1534,6 +2097,7 @@ void paintView(HWND hwnd) {
         if (endsLine) lineNo++;
     }
     SelectObject(dc, oldFont);
+    paintMinimap(dc);
     BitBlt(wdc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
            ps.rcPaint.bottom - ps.rcPaint.top, dc, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
     EndPaint(hwnd, &ps);
@@ -2151,6 +2715,9 @@ void onVcsResult(unsigned gen, VcsInfo* raw) {
     g.d = active;
     if (t == active) refresh(false);
     else invalidateTabs();
+    // Its repository or workspace is indexed from now on; the folder view shows it if this file is in front.
+    if (t == active) fvFollow(false);
+    else projectOf(t, true);
 }
 
 bool loadBacking(const std::wstring& path, Backing& b, u64& size, bool forceMap, DWORD& err) {
@@ -7322,6 +7889,9 @@ void loadSettings() {
     g.highlight = GetPrivateProfileIntW(L"view", L"highlight", 1, f) != 0;
     g.sideOn = GetPrivateProfileIntW(L"view", L"sidePane", 1, f) != 0;
     g.showWs = GetPrivateProfileIntW(L"view", L"whitespace", 0, f) != 0;
+    g.minimap = GetPrivateProfileIntW(L"view", L"minimap", 1, f) != 0;
+    g.mmChars = GetPrivateProfileIntW(L"view", L"minimapCharacters", 1, f) != 0;
+    g.mmSliderAlways = GetPrivateProfileIntW(L"view", L"minimapSlider", 0, f) != 0;
     g_fv.split = std::clamp((int)GetPrivateProfileIntW(L"view", L"folderSplit", 200, f), 80, 600) / 1000.0;
     g_fvStartOn = GetPrivateProfileIntW(L"view", L"folderView", 0, f) != 0;
     loadDockSettings(f);
@@ -7381,6 +7951,9 @@ void saveSettings() {
     putInt(L"view", L"highlight", g.highlight ? 1 : 0, f);
     putInt(L"view", L"sidePane", g.sideOn ? 1 : 0, f);
     putInt(L"view", L"whitespace", g.showWs ? 1 : 0, f);
+    putInt(L"view", L"minimap", g.minimap ? 1 : 0, f);
+    putInt(L"view", L"minimapCharacters", g.mmChars ? 1 : 0, f);
+    putInt(L"view", L"minimapSlider", g.mmSliderAlways ? 1 : 0, f);
     putInt(L"view", L"terminalSplit", (int)(g.termSplit * 1000 + 0.5), f);
     putInt(L"view", L"folderView", g_fv.on ? 1 : 0, f);
     saveDock();
@@ -10874,6 +11447,7 @@ HMENU buildMenu() {
     AppendMenuW(view, MF_STRING, IDM_LINENUMBERS, L"&Line Numbers");
     AppendMenuW(view, MF_STRING, IDM_HIGHLIGHT, L"Syntax &Highlighting");
     AppendMenuW(view, MF_STRING, IDM_SHOWWS, L"Show White&space");
+    AppendMenuW(view, MF_STRING, IDM_MINIMAP, L"&Minimap");
     AppendMenuW(view, MF_STRING, IDM_SIDEVIEW, L"Data &View / Preview\tCtrl+Shift+V");
     AppendMenuW(view, MF_STRING, IDM_HEXVIEW, L"Show as He&x");
     AppendMenuW(view, MF_STRING, IDM_TERMINAL_SHOW, L"&Terminal\tF5");
@@ -11897,7 +12471,7 @@ LRESULT CALLBACK dockFloatProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ENABLE: enableOurWindows(hwnd, wp != 0); break;
     case WM_NCDESTROY: RemovePropW(hwnd, kScFocusProp); break;
     case WM_SIZE:
-        if (gr && gr->wnd && GetParent(gr->wnd) == hwnd) MoveWindow(gr->wnd, 0, 0, LOWORD(lp), HIWORD(lp), TRUE);
+        if (wp != SIZE_MINIMIZED && gr && gr->wnd && GetParent(gr->wnd) == hwnd) MoveWindow(gr->wnd, 0, 0, LOWORD(lp), HIWORD(lp), TRUE);
         return 0;
     case WM_EXITSIZEMOVE:
         if (gr) {
@@ -12805,9 +13379,24 @@ std::wstring leafName(const std::wstring& p) {
 }
 
 int shellIcon(const std::wstring& p, bool dir, bool open) {
+    // Asked by attributes only, so the answer depends on nothing but the
+    // extension: kept, which makes long lists (search results) quick to fill.
+    // Drives ("C:\") have icons of their own and are always asked.
+    static std::unordered_map<std::wstring, int> cache;
+    std::wstring key;
+    if (!(p.size() <= 3 && p.size() >= 2 && p[1] == L':')) {
+        const size_t slash = p.find_last_of(L"\\/"), dot = p.find_last_of(L'.');
+        if (dir) key = open ? L"<open>" : L"<dir>";
+        else if (dot != std::wstring::npos && (slash == std::wstring::npos || dot > slash)) key = p.substr(dot);
+        else key = L"<none>";
+        CharLowerBuffW(&key[0], (DWORD)key.size());
+        const auto it = cache.find(key);
+        if (it != cache.end()) return it->second;
+    }
     SHFILEINFOW sfi = {};
     SHGetFileInfoW(p.c_str(), dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
                    SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES | (open ? SHGFI_OPENICON : 0));
+    if (!key.empty()) cache[key] = sfi.iIcon;
     return sfi.iIcon;
 }
 
@@ -12827,6 +13416,7 @@ HTREEITEM fvAdd(HTREEITEM parent, const std::wstring& label, const std::wstring&
 
 // Folders first, then files, each by name; hidden and system ones left out.
 void fvFill(HTREEITEM item, size_t node) {
+    if (fvFillProject(item, node)) return;  // a project: its own list, not the disk
     g_fv.nodes[node].filled = true;
     const std::wstring dir = g_fv.nodes[node].path;
     struct E { std::wstring name; bool dir; u64 size; };
@@ -12880,6 +13470,14 @@ void fvOpen(HTREEITEM item) {
 // `root`, which is opened down to it. `root` is the folder searches look in;
 // it shows in bold.
 void fvSetRoot(const std::wstring& root) {
+    if (g_fv.proj) {
+        if (_wcsicmp(root.c_str(), projRoot(g_fv.proj).c_str()) == 0) {
+            fvShowProject();
+            return;
+        }
+        g_fv.proj = nullptr;  // somewhere else: folders on disk
+        g_fvBar.placeholder = L"Search files (Enter)";
+    }
     g_fv.root = root;
     SendMessageW(g_fv.tree, WM_SETREDRAW, FALSE, 0);
     g_fv.revealing = true;
@@ -12983,6 +13581,13 @@ void fvActivate(size_t n, bool open) {
             }
         g_fv.revealing = false;
         if (g_fv.searching) fvStartSearch();
+    } else if (node.kind == 1 && g_fv.proj) {
+        // A project's folders open and close in place: the project stays the root.
+        HTREEITEM it = TreeView_GetSelection(g_fv.tree);
+        if (open && it && fvNodeOf(it) == n) {
+            if (!g_fv.nodes[n].filled) fvFill(it, n);
+            TreeView_Expand(g_fv.tree, it, TVE_TOGGLE);
+        }
     } else if (node.kind == 1) {
         if (open) fvSetRoot(node.path);  // into that folder
         if (open && g_fv.searching) fvStartSearch();
@@ -13293,11 +13898,15 @@ void fvIndexReady(FileIndex* r) {
     if (_wcsicmp(r->root.c_str(), g_fvIndexingRoot.c_str()) == 0) fvIndexingDone();
     // Keep it if it is for this folder (or one above it).
     if (indexCovers(r, g_fv.root) || !indexCovers(g_fvIndex.get(), g_fv.root)) g_fvIndex = std::move(idx);
-    if (g_fv.searching) fvFilter();
+    if (g_fv.searching && !g_fv.proj) fvFilter();
 }
 
 // The box changed: filter, or back to the folder tree.
 void fvStartSearch() {
+    if (g_fv.proj) {
+        fvProjectSearch();
+        return;
+    }
     std::wstring q = editText(g_fvBar.edit);
     while (!q.empty() && q.back() == L' ') q.pop_back();
     while (!q.empty() && q[0] == L' ') q.erase(0, 1);
@@ -13331,6 +13940,14 @@ void onFvBarAction(int id) {
         SetFocus(g_fv.tree);
         return;
     }
+    if ((id == BAR_ENTER || id == BAR_SHIFTENTER) && g_fv.proj) {
+        // A project is searched while typing: Enter opens the selected result.
+        if (!g_fv.searching) fvProjectSearch();
+        HTREEITEM it = g_fv.searching ? TreeView_GetSelection(g_fv.tree) : nullptr;
+        if (!it && g_fv.searching) it = TreeView_GetRoot(g_fv.tree);
+        if (it) PostMessageW(g.frame, WM_APP_FOLDER, (WPARAM)fvNodeOf(it), 1);
+        return;
+    }
     if (id == BAR_ENTER || id == BAR_SHIFTENTER) {
         // Enter searches; Enter again (same text) opens the selected result.
         std::wstring q = lowerW(editText(g_fvBar.edit));
@@ -13346,6 +13963,694 @@ void onFvBarAction(int id) {
     }
 }
 
+// ---- the project view
+//
+// When the file in front belongs to a Git repository or a Perforce workspace,
+// the folder view shows that project: its root folder, holding only the files
+// the project has (Git: tracked files and untracked ones that are not ignored;
+// Perforce: what the workspace has, and files opened for add). The list is
+// read in the background as soon as a file of the project is opened, whether
+// the view is showing or not, and is then kept current: a watcher on the root
+// folder notices files that are added, deleted or renamed. The search runs on
+// every keystroke over the index in memory.
+
+const UINT WM_APP_PROJLIST = WM_APP + 52, WM_APP_PROJROOT = WM_APP + 53, WM_APP_PROJCHANGED = WM_APP + 54;
+const UINT_PTR kTimerProj = 20;
+const ULONGLONG kProjMinGap = 2000;          // ms between two reads of the same list
+const ULONGLONG kProjP4Stale = 10 * 60000;   // Perforce: read again on coming back after this long
+const size_t kProjMax = 8;                   // projects kept indexed at once
+
+// The watcher thread's findings, handed over under the mutex.
+struct ProjWatch {
+    unsigned id = 0;
+    std::wstring root;
+    HWND frame = nullptr;
+    HANDLE stop = nullptr;
+    std::mutex mu;
+    std::vector<std::pair<DWORD, std::wstring>> changes;  // FILE_ACTION_*, path below the root
+    bool overflow = false, posted = false;
+    ~ProjWatch() {
+        if (stop) CloseHandle(stop);
+    }
+};
+
+struct Project {
+    unsigned id = 0;
+    VcsKind kind = VcsKind::None;
+    std::wstring root;    // no slash at the end (unless a drive: "C:\")
+    std::wstring tool;    // "git ..." / "p4 -p ..." as configured
+    std::wstring cwd;     // where to run it (Perforce finds its settings from there)
+    std::wstring client;  // Perforce: the workspace
+    std::wstring label;   // the top of the tree
+    std::shared_ptr<const ProjectIndex> idx;
+    unsigned gen = 0;     // the latest read; older answers are dropped
+    bool loading = false, again = false;
+    ULONGLONG loadedAt = 0;
+    std::wstring note;
+    std::shared_ptr<ProjWatch> watch;
+};
+
+const std::wstring& projRoot(const Project* p) { return p->root; }
+
+std::vector<std::unique_ptr<Project>> g_projects;
+unsigned g_projIds = 0;
+std::vector<std::wstring> g_projAsked;  // folders Perforce was asked about (lower case)
+
+struct ProjList {  // a list read (or changed) in the background
+    unsigned id = 0, gen = 0;
+    bool full = true;
+    std::shared_ptr<const ProjectIndex> idx;
+    std::wstring note;
+};
+
+struct ProjRoot {  // `p4 info` for a folder
+    std::wstring dir, root, client, tool;
+};
+
+// "sub\file" for a path below the root ("" otherwise). `rootKey`: the root in
+// lower case, UTF-8, with a backslash at the end.
+std::string projBelow(std::string local, const std::string& rootKey) {
+    for (char& ch : local)
+        if (ch == '/') ch = '\\';
+    if (local.size() <= rootKey.size() || wsLower(local.substr(0, rootKey.size())) != rootKey) return std::string();
+    return local.substr(rootKey.size());
+}
+
+std::string projRootKey(const std::wstring& root) {
+    std::string k = wsLower(toUtf8(root));
+    if (k.empty() || k.back() != '\\') k += '\\';
+    return k;
+}
+
+// Git, on a worker thread: tracked files that are still on disk, and untracked ones that are not ignored.
+void projReadGit(const std::wstring& git, const std::wstring& root, std::vector<std::string>& paths, std::wstring& note) {
+    const RunResult r = runProcess(git + L" -c core.quotepath=off ls-files -z -t --cached --others --exclude-standard --deleted", root,
+                                   300000, false, (size_t)768 << 20);
+    if (!r.started) {
+        note = L"git could not be started.";
+        return;
+    }
+    if (r.timedOut || r.truncated) note = L"The list of files is not complete.";
+    std::unordered_map<std::string, int> gone;  // deleted on disk ("R"), listed as tracked ("H") too
+    const std::string& o = r.out;
+    size_t pos = 0;
+    while (pos < o.size()) {
+        size_t e = o.find('\0', pos);
+        if (e == std::string::npos) e = o.size();
+        if (e - pos > 2 && o[pos + 1] == ' ') {
+            std::string p = o.substr(pos + 2, e - pos - 2);
+            if (o[pos] == 'R') gone[p] = 1;
+            else paths.push_back(std::move(p));
+        }
+        pos = e + 1;
+    }
+    if (!gone.empty()) paths.erase(std::remove_if(paths.begin(), paths.end(), [&](const std::string& p) { return gone.count(p) != 0; }), paths.end());
+}
+
+// Perforce, on a worker thread: what the workspace has below the root, and
+// what is opened for add; files opened for delete are left out.
+void projReadP4(const std::wstring& p4, const std::wstring& cwd, const std::wstring& root, const std::wstring& client,
+                std::vector<std::string>& paths, std::wstring& note) {
+    const std::wstring spec = L" \"" + joinPath(root, L"...") + L"\"";
+    const std::string rootKey = projRootKey(root);
+    const RunResult have = runProcess(p4 + L" have" + spec, cwd, 900000, false, (size_t)768 << 20);
+    if (!have.started) {
+        note = L"p4 could not be started.";
+        return;
+    }
+    if (have.timedOut || have.truncated) note = L"The list of files is not complete.";
+    const std::string& o = have.out;
+    size_t pos = 0;
+    while (pos < o.size()) {  // "//depot/a.txt#3 - C:\ws\a.txt"
+        size_t eol = o.find('\n', pos);
+        if (eol == std::string::npos) eol = o.size();
+        size_t end = eol;
+        if (end > pos && o[end - 1] == '\r') end--;
+        const size_t hash = o.find('#', pos);
+        const size_t sep = hash == std::string::npos || hash >= end ? std::string::npos : o.find(" - ", hash);
+        if (sep != std::string::npos && sep + 3 < end) {
+            std::string rel = projBelow(o.substr(sep + 3, end - sep - 3), rootKey);
+            if (!rel.empty()) paths.push_back(std::move(rel));
+        }
+        pos = eol + 1;
+    }
+    // Opened files are named in workspace syntax: //client/sub/file.
+    const RunResult op = runProcess(p4 + L" -ztag opened" + spec, cwd, 120000, false, 64u << 20);
+    const std::string prefix = "//" + wsLower(toUtf8(client)) + "/";
+    std::unordered_map<std::string, int> gone;
+    for (const ZRec& rec : ztagRecords(op.out)) {
+        const std::string cf = zget(rec, "clientFile"), action = zget(rec, "action");
+        if (cf.size() <= prefix.size() || wsLower(cf.substr(0, prefix.size())) != prefix) continue;
+        std::string rel = cf.substr(prefix.size());
+        for (char& ch : rel)
+            if (ch == '/') ch = '\\';
+        if (action.find("delete") != std::string::npos) gone[wsLower(rel)] = 1;
+        else paths.push_back(rel);  // added, branched, moved here (already listed ones drop out as repeats)
+    }
+    if (!gone.empty())
+        paths.erase(std::remove_if(paths.begin(), paths.end(), [&](const std::string& p) { return gone.count(wsLower(p)) != 0; }), paths.end());
+}
+
+// Perforce, on a worker thread: the list with files and folders that went
+// away taken out, and new files that Perforce has (synced, opened for add)
+// put in. False when there are too many new files to ask about one by one.
+bool projApplyP4(const ProjectIndex& old, const std::vector<std::wstring>& removed, const std::vector<std::wstring>& added,
+                 const std::wstring& p4, const std::wstring& cwd, const std::wstring& root, std::vector<std::string>& paths) {
+    // What is on disk now among the new names; folders that appeared (moved or copied in) are walked.
+    std::vector<std::wstring> cand;
+    const size_t kAskMax = 5000;
+    std::function<void(const std::wstring&)> walk = [&](const std::wstring& dir) {
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileExW(joinPath(dir, L"*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (h == INVALID_HANDLE_VALUE) return;
+        do {
+            const wchar_t* n = fd.cFileName;
+            if (n[0] == L'.' && (!n[1] || (n[1] == L'.' && !n[2]))) continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) walk(joinPath(dir, n));
+            } else {
+                cand.push_back(joinPath(dir, n));
+            }
+        } while (cand.size() <= kAskMax && FindNextFileW(h, &fd));
+        FindClose(h);
+    };
+    for (const std::wstring& a : added) {
+        const std::wstring full = joinPath(root, a);
+        const DWORD at = GetFileAttributesW(full.c_str());
+        if (at == INVALID_FILE_ATTRIBUTES) continue;
+        if (at & FILE_ATTRIBUTE_DIRECTORY) walk(full);
+        else cand.push_back(full);
+        if (cand.size() > kAskMax) return false;
+    }
+    paths = old.paths();
+    // Gone: the path itself, or a folder above it.
+    if (!removed.empty()) {
+        std::unordered_map<std::string, int> keys;
+        for (const std::wstring& r : removed) keys[wsLower(toUtf8(r))] = 1;
+        paths.erase(std::remove_if(paths.begin(), paths.end(),
+                                   [&](const std::string& p) {
+                                       const std::string l = wsLower(p);
+                                       for (size_t k = l.find('\\'); k != std::string::npos; k = l.find('\\', k + 1))
+                                           if (keys.count(l.substr(0, k))) return true;
+                                       return keys.count(l) != 0;
+                                   }),
+                    paths.end());
+    }
+    const std::string rootKey = projRootKey(root);
+    for (size_t i = 0; i < cand.size();) {
+        std::wstring cmd = p4 + L" -ztag fstat -T clientFile,haveRev,action";
+        size_t k = i;
+        while (k < cand.size() && (k == i || cmd.size() + cand[k].size() < 7000)) cmd += L" \"" + cand[k++] + L"\"";
+        const RunResult r = runProcess(cmd, cwd, 120000, false, 16u << 20);
+        for (const ZRec& rec : ztagRecords(r.out)) {
+            const std::string action = zget(rec, "action");
+            if (zget(rec, "haveRev").empty() && (action.empty() || action.find("delete") != std::string::npos)) continue;
+            std::string rel = projBelow(zget(rec, "clientFile"), rootKey);
+            if (!rel.empty()) paths.push_back(std::move(rel));
+        }
+        i = k;
+    }
+    return true;
+}
+
+// Watches the root folder for files and folders added, removed and renamed
+// (not for edits: they do not change the list).
+void projWatchThread(std::shared_ptr<ProjWatch> w) {
+    HANDLE dir = CreateFileW(w->root.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+    if (dir == INVALID_HANDLE_VALUE) return;
+    OVERLAPPED ov = {};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::vector<DWORD> buf(16384);  // 64 KB, DWORD-aligned as the API wants
+    for (;;) {
+        ResetEvent(ov.hEvent);
+        if (!ReadDirectoryChangesW(dir, buf.data(), (DWORD)(buf.size() * sizeof(DWORD)), TRUE,
+                                   FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME, nullptr, &ov, nullptr))
+            break;
+        HANDLE hs[2] = {ov.hEvent, w->stop};
+        if (WaitForMultipleObjects(2, hs, FALSE, INFINITE) != WAIT_OBJECT_0) {
+            CancelIoEx(dir, &ov);
+            DWORD dummy = 0;
+            GetOverlappedResult(dir, &ov, &dummy, TRUE);
+            break;
+        }
+        DWORD got = 0;
+        bool over = false;
+        if (!GetOverlappedResult(dir, &ov, &got, FALSE)) {
+            if (GetLastError() != ERROR_NOTIFY_ENUM_DIR) break;
+            over = true;
+        }
+        bool post = false;
+        {
+            std::lock_guard<std::mutex> lk(w->mu);
+            if (over || got == 0) {
+                w->overflow = true;  // too much at once: the whole list is read again
+                w->changes.clear();
+            } else {
+                const BYTE* p = (const BYTE*)buf.data();
+                for (;;) {
+                    const auto* fi = (const FILE_NOTIFY_INFORMATION*)p;
+                    if (fi->Action != FILE_ACTION_MODIFIED)
+                        w->changes.push_back({fi->Action, std::wstring(fi->FileName, fi->FileNameLength / sizeof(wchar_t))});
+                    if (!fi->NextEntryOffset) break;
+                    p += fi->NextEntryOffset;
+                }
+                if (w->changes.size() > 20000) {
+                    w->overflow = true;
+                    w->changes.clear();
+                }
+            }
+            if (!w->posted && (w->overflow || !w->changes.empty())) post = w->posted = true;
+        }
+        if (post) PostMessageW(w->frame, WM_APP_PROJCHANGED, w->id, 0);
+    }
+    CloseHandle(ov.hEvent);
+    CloseHandle(dir);
+}
+
+void projStart(Project* p, bool full, std::vector<std::wstring> removed = {}, std::vector<std::wstring> added = {});
+
+// Reads the list again (at most every kProjMinGap; a read asked for meanwhile follows the current one).
+void projLoad(Project* p) {
+    if (p->loading || (p->loadedAt && GetTickCount64() - p->loadedAt < kProjMinGap)) {
+        p->again = true;
+        SetTimer(g.frame, kTimerProj, (UINT)kProjMinGap, nullptr);
+        return;
+    }
+    projStart(p, true);
+}
+
+void projStart(Project* p, bool full, std::vector<std::wstring> removed, std::vector<std::wstring> added) {
+    p->loading = true;
+    p->again = false;
+    const unsigned gen = ++p->gen;
+    std::thread([id = p->id, gen, full, kind = p->kind, tool = p->tool, root = p->root, cwd = p->cwd, client = p->client, old = p->idx,
+                 removed = std::move(removed), added = std::move(added), frame = g.frame]() {
+        auto* r = new ProjList();
+        r->id = id;
+        r->gen = gen;
+        r->full = full;
+        std::vector<std::string> paths;
+        if (!full && old && kind == VcsKind::Perforce && projApplyP4(*old, removed, added, tool, cwd, root, paths)) {
+            // changed in place
+        } else {
+            r->full = true;
+            paths.clear();
+            if (kind == VcsKind::Git) projReadGit(tool, root, paths, r->note);
+            else projReadP4(tool, cwd, root, client, paths, r->note);
+        }
+        auto idx = std::make_shared<ProjectIndex>();
+        idx->build(std::move(paths));
+        r->idx = std::move(idx);
+        if (!PostMessageW(frame, WM_APP_PROJLIST, 0, (LPARAM)r)) delete r;
+    }).detach();
+}
+
+Project* projFind(const std::wstring& path) {
+    for (auto& p : g_projects)
+        if (isUnder(path, p->root) || _wcsicmp(path.c_str(), p->root.c_str()) == 0) return p.get();
+    return nullptr;
+}
+
+Project* projById(unsigned id) {
+    for (auto& p : g_projects)
+        if (p->id == id) return p.get();
+    return nullptr;
+}
+
+Project* projAdd(VcsKind kind, const std::wstring& root, const std::wstring& tool, const std::wstring& cwd, const std::wstring& client) {
+    auto np = std::make_unique<Project>();
+    Project* p = np.get();
+    p->id = ++g_projIds;
+    p->kind = kind;
+    p->root = root;
+    p->tool = tool;
+    p->cwd = cwd;
+    p->client = client;
+    p->label = leafName(root) + (kind == VcsKind::Git ? std::wstring(L"  \x00B7  Git") : L"  \x00B7  Perforce: " + client);
+    auto w = std::make_shared<ProjWatch>();
+    w->id = p->id;
+    w->root = root;
+    w->frame = g.frame;
+    w->stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    p->watch = w;
+    std::thread(projWatchThread, w).detach();
+    g_projects.push_back(std::move(np));
+    // Too many: the oldest that is neither shown nor holding an open file goes.
+    while (g_projects.size() > kProjMax) {
+        size_t drop = g_projects.size();
+        for (size_t i = 0; i < g_projects.size() && drop == g_projects.size(); i++) {
+            Project* q = g_projects[i].get();
+            if (q == p || q == g_fv.proj) continue;
+            bool used = false;
+            for (auto& t : g.tabs) used = used || isUnder(t->path, q->root);
+            if (!used) drop = i;
+        }
+        if (drop == g_projects.size()) break;
+        SetEvent(g_projects[drop]->watch->stop);
+        g_projects.erase(g_projects.begin() + (std::ptrdiff_t)drop);
+    }
+    projStart(p, true);
+    return p;
+}
+
+// The folder holding ".git" at or above `dir` ("" when none).
+std::wstring gitRootOf(std::wstring dir) {
+    while (!dir.empty()) {
+        if (GetFileAttributesW(joinPath(dir, L".git").c_str()) != INVALID_FILE_ATTRIBUTES) return dir.size() == 2 && dir[1] == L':' ? dir + L"\\" : dir;
+        const std::wstring up = parentFolder(dir);
+        if (up.empty() || _wcsicmp(up.c_str(), dir.c_str()) == 0) break;
+        dir = up;
+    }
+    return std::wstring();
+}
+
+// The project a tab's file belongs to: one already indexed that holds it,
+// or (with `create`) a new one for the repository / workspace its version
+// control answer names. Perforce first has to say where the workspace's root
+// is; the project arrives with that answer.
+Project* projectOf(const DocState* d, bool create) {
+    if (!d || d->path.empty()) return nullptr;
+    if (Project* p = projFind(d->path)) return p;
+    if (!create || d->vcs.kind == VcsKind::None || d->vcs.toolMissing) return nullptr;
+    const std::wstring dir = dirOf(d->path);
+    if (d->vcs.kind == VcsKind::Git) {
+        const std::wstring root = gitRootOf(dir);
+        return root.empty() ? nullptr : projAdd(VcsKind::Git, root, gitCmd(), root, L"");
+    }
+    const std::wstring key = lowerW(dir);
+    if (std::find(g_projAsked.begin(), g_projAsked.end(), key) != g_projAsked.end()) return nullptr;
+    g_projAsked.push_back(key);
+    std::thread([dir, tool = p4Cmd(), frame = g.frame]() {
+        auto* r = new ProjRoot{dir, L"", L"", tool};
+        const RunResult info = runProcess(tool + L" -ztag info", dir, 30000, false, 1u << 20);
+        if (info.started && !info.timedOut) {
+            const std::vector<std::string> root = ztagAll(info.out, "clientRoot"), client = ztagAll(info.out, "clientName");
+            if (!root.empty()) r->root = widenUtf8(root[0]);
+            if (!client.empty()) r->client = widenUtf8(client[0]);
+        }
+        if (!PostMessageW(frame, WM_APP_PROJROOT, 0, (LPARAM)r)) delete r;
+    }).detach();
+    return nullptr;
+}
+
+void fvRebuildKeep();
+void fvProjectSearch();
+
+void onProjRoot(ProjRoot* raw) {
+    std::unique_ptr<ProjRoot> r(raw);
+    std::wstring root = r->root;
+    for (wchar_t& c : root)
+        if (c == L'/') c = L'\\';
+    while (root.size() > 3 && root.back() == L'\\') root.pop_back();
+    if (root.size() == 2 && root[1] == L':') root += L'\\';
+    // No single root folder ("null"), no workspace, or the folder is not below
+    // the root (alternate roots): no project.
+    const bool drive = root.size() >= 3 && root[1] == L':', unc = root.size() > 2 && root[0] == L'\\' && root[1] == L'\\';
+    if ((!drive && !unc) || r->client.empty() || r->client == L"*unknown*") return;
+    if (!(isUnder(r->dir, root) || _wcsicmp(r->dir.c_str(), root.c_str()) == 0)) return;
+    if (!projFind(r->dir)) projAdd(VcsKind::Perforce, root, r->tool, r->dir, r->client);
+    fvFollow(false);
+}
+
+void onProjList(ProjList* raw) {
+    std::unique_ptr<ProjList> r(raw);
+    Project* p = projById(r->id);
+    if (!p || r->gen != p->gen) return;  // gone, or a newer read is on its way
+    p->loading = false;
+    p->note = r->note;
+    if (r->full) p->loadedAt = GetTickCount64();
+    if (p->again) SetTimer(g.frame, kTimerProj, 300, nullptr);
+    // Often nothing changed (a file saved, a build's output, which is ignored): the tree stays as it is.
+    const bool same = p->idx && r->idx && p->idx->sameFiles(*r->idx);
+    if (same) return;
+    p->idx = r->idx;
+    if (p == g_fv.proj && g_fv.on && g_fv.tree) {
+        if (g_fv.searching) fvProjectSearch();
+        else fvRebuildKeep();
+    }
+}
+
+// The watchers said something changed: wait for things to settle (a build or
+// a sync changes many files in a row), then bring the lists up to date.
+void onProjChanged() { SetTimer(g.frame, kTimerProj, 700, nullptr); }
+
+void onProjTimer() {
+    KillTimer(g.frame, kTimerProj);
+    for (auto& up : g_projects) {
+        Project* p = up.get();
+        std::vector<std::pair<DWORD, std::wstring>> ch;
+        bool over = false;
+        {
+            std::lock_guard<std::mutex> lk(p->watch->mu);
+            ch.swap(p->watch->changes);
+            over = p->watch->overflow;
+            p->watch->overflow = false;
+            p->watch->posted = false;
+        }
+        if (over) {
+            projLoad(p);
+        } else if (!ch.empty()) {
+            if (p->kind == VcsKind::Git) {
+                // Any file added, removed or renamed; inside .git only the index (git add, rm,
+                // checkout) and HEAD count. Git's own list says what is in the project.
+                bool relevant = false;
+                for (const auto& c : ch) {
+                    const std::wstring& n = c.second;
+                    if (n.size() >= 4 && _wcsnicmp(n.c_str(), L".git", 4) == 0 && (n.size() == 4 || n[4] == L'\\')) {
+                        relevant = relevant || !_wcsicmp(n.c_str(), L".git\\index") || !_wcsicmp(n.c_str(), L".git\\HEAD");
+                        continue;
+                    }
+                    relevant = true;
+                }
+                if (relevant) projLoad(p);
+            } else {
+                std::vector<std::wstring> removed, added;
+                for (const auto& c : ch) {
+                    if (c.first == FILE_ACTION_ADDED || c.first == FILE_ACTION_RENAMED_NEW_NAME) added.push_back(c.second);
+                    else if (c.first == FILE_ACTION_REMOVED || c.first == FILE_ACTION_RENAMED_OLD_NAME) removed.push_back(c.second);
+                }
+                if (removed.empty() && added.empty()) continue;
+                if (p->loading || !p->idx) {
+                    p->again = true;  // a whole new list is coming; read once more after it
+                    continue;
+                }
+                projStart(p, false, std::move(removed), std::move(added));
+            }
+        }
+        if (p->again && !p->loading) projLoad(p);
+    }
+}
+
+// Coming back to the app: Perforce lists change on the server too (sync,
+// submit from elsewhere), so an old one is read again.
+void projOnActivate() {
+    for (auto& p : g_projects)
+        if (p->kind == VcsKind::Perforce && !p->loading && p->loadedAt && GetTickCount64() - p->loadedAt > kProjP4Stale) projLoad(p.get());
+}
+
+// ---- the folder view in a project
+
+// The tree for the project: its root, open, listing from the index (from the
+// disk until the index is there).
+void fvShowProject() {
+    Project* p = g_fv.proj;
+    g_fv.root = p->root;
+    SendMessageW(g_fv.tree, WM_SETREDRAW, FALSE, 0);
+    g_fv.revealing = true;
+    TreeView_DeleteAllItems(g_fv.tree);
+    g_fv.nodes.clear();
+    HTREEITEM item = fvAdd(TVI_ROOT, p->label, p->root, 1);
+    g_fv.rootItem = item;
+    fvOpen(item);
+    TreeView_SetItemState(g_fv.tree, item, TVIS_BOLD, TVIS_BOLD);
+    g_fv.revealing = false;
+    SendMessageW(g_fv.tree, WM_SETREDRAW, TRUE, 0);
+    TreeView_SelectSetFirstVisible(g_fv.tree, item);
+    InvalidateRect(g_fv.tree, nullptr, TRUE);
+}
+
+// Lists a folder of the project from its index. False when there is no index yet
+// (or the folder is not in the project): the disk is listed instead.
+bool fvFillProject(HTREEITEM item, size_t node) {
+    Project* p = g_fv.proj;
+    if (!p || !p->idx) return false;
+    const std::wstring dir = g_fv.nodes[node].path;
+    std::wstring rel;
+    if (_wcsicmp(dir.c_str(), p->root.c_str()) != 0) {
+        if (!isUnder(dir, p->root)) return false;
+        rel = dir.substr(p->root.size());
+        while (!rel.empty() && rel[0] == L'\\') rel.erase(0, 1);
+    }
+    std::shared_ptr<const ProjectIndex> x = p->idx;  // stays alive while the tree is filled
+    g_fv.nodes[node].filled = true;
+    const u32 f = x->findFolder(toUtf8(rel));
+    if (f == ProjectIndex::NONE || (x->folder(f).folders.empty() && x->folder(f).files.empty())) {
+        TVITEMW it = {};
+        it.mask = TVIF_CHILDREN;
+        it.hItem = item;
+        it.cChildren = 0;
+        TreeView_SetItem(g_fv.tree, &it);
+        return true;
+    }
+    const ProjectIndex::Folder fo = x->folder(f);  // a copy: adding items can move the nodes
+    for (u32 c : fo.folders) {
+        const std::wstring name = widenUtf8(x->folder(c).name);
+        fvAdd(item, name, joinPath(dir, name), 1);
+    }
+    const bool sizes = fo.files.size() <= 3000;  // the size of each file, unless there are very many
+    for (u32 i : fo.files) {
+        const std::wstring name = widenUtf8(std::string(x->name(i)));
+        const std::wstring full = joinPath(dir, name);
+        std::wstring label = name;
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        if (sizes && GetFileAttributesExW(full.c_str(), GetFileExInfoStandard, &fa)) {
+            const u64 sz = ((u64)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+            label += L"  (" + (sz < 1024 ? std::to_wstring(sz) + L" B" : humanSize(sz)) + L")";
+        }
+        fvAdd(item, label, full, 0);
+    }
+    return true;
+}
+
+// Opens the folders down to `path` and returns its item (nullptr when it is not in the tree).
+HTREEITEM fvWalkTo(const std::wstring& path) {
+    HTREEITEM item = g_fv.rootItem;
+    if (!item) return nullptr;
+    if (_wcsicmp(path.c_str(), g_fv.root.c_str()) == 0) return item;
+    if (!isUnder(path, g_fv.root)) return nullptr;
+    std::wstring rest = path.substr(g_fv.root.size());
+    while (!rest.empty() && (rest[0] == L'\\' || rest[0] == L'/')) rest.erase(0, 1);
+    while (item && !rest.empty()) {
+        const size_t k = rest.find_first_of(L"\\/");
+        const std::wstring part = rest.substr(0, k);
+        rest = k == std::wstring::npos ? L"" : rest.substr(k + 1);
+        fvOpen(item);
+        HTREEITEM c = TreeView_GetChild(g_fv.tree, item), found = nullptr;
+        for (; c; c = TreeView_GetNextSibling(g_fv.tree, c))
+            if (_wcsicmp(leafName(g_fv.nodes[fvNodeOf(c)].path).c_str(), part.c_str()) == 0) {
+                found = c;
+                break;
+            }
+        item = found;
+    }
+    return item;
+}
+
+// The project's list changed: the tree again, with the same folders open,
+// the same item selected and the same part scrolled into view.
+void fvRebuildKeep() {
+    std::vector<std::wstring> open;
+    std::function<void(HTREEITEM)> walk = [&](HTREEITEM it) {
+        for (; it; it = TreeView_GetNextSibling(g_fv.tree, it))
+            if (TreeView_GetItemState(g_fv.tree, it, TVIS_EXPANDED) & TVIS_EXPANDED) {
+                open.push_back(g_fv.nodes[fvNodeOf(it)].path);
+                walk(TreeView_GetChild(g_fv.tree, it));
+            }
+    };
+    walk(TreeView_GetRoot(g_fv.tree));
+    std::wstring sel, top;
+    if (HTREEITEM s = TreeView_GetSelection(g_fv.tree)) sel = g_fv.nodes[fvNodeOf(s)].path;
+    if (HTREEITEM t = TreeView_GetFirstVisible(g_fv.tree)) top = g_fv.nodes[fvNodeOf(t)].path;
+    fvSetRoot(g_fv.root);
+    SendMessageW(g_fv.tree, WM_SETREDRAW, FALSE, 0);
+    g_fv.revealing = true;
+    for (const std::wstring& f : open)
+        if (HTREEITEM it = fvWalkTo(f)) fvOpen(it);
+    if (!sel.empty())
+        if (HTREEITEM it = fvWalkTo(sel)) TreeView_SelectItem(g_fv.tree, it);
+    if (!top.empty())
+        if (HTREEITEM it = fvWalkTo(top)) TreeView_SelectSetFirstVisible(g_fv.tree, it);
+    g_fv.revealing = false;
+    SendMessageW(g_fv.tree, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g_fv.tree, nullptr, TRUE);
+}
+
+// The search over the project, on every keystroke. Typing on narrows the
+// last matches instead of going through the whole project again.
+struct FvProjQuery {
+    std::shared_ptr<const ProjectIndex> idx;
+    std::string q;
+    std::vector<u32> all;
+} g_fvPq;
+
+void fvProjectSearch() {
+    Project* p = g_fv.proj;
+    std::wstring q = editText(g_fvBar.edit);
+    while (!q.empty() && q.back() == L' ') q.pop_back();
+    while (!q.empty() && q[0] == L' ') q.erase(0, 1);
+    g_fvBar.noMatch = false;
+    if (q.empty()) {
+        g_fvPq = FvProjQuery();
+        g_fvBar.status.clear();
+        InvalidateRect(g_fvBar.wnd, nullptr, FALSE);
+        InvalidateRect(g_fvBar.edit, nullptr, TRUE);
+        if (g_fv.searching) {
+            g_fv.searching = false;
+            fvSetRoot(g_fv.root);
+            fvReveal(g.d->path);
+        }
+        return;
+    }
+    g_fv.searching = true;
+    g_fvQuery = lowerW(q);
+    if (!p->idx) {
+        g_fvBar.status = p->note.empty() ? L"Indexing\x2026" : p->note;
+        InvalidateRect(g_fvBar.wnd, nullptr, FALSE);
+        return;  // searched when the list arrives
+    }
+    const std::string qq = toUtf8(q);
+    const bool narrow = g_fvPq.idx == p->idx && !g_fvPq.q.empty() && qq.size() > g_fvPq.q.size() && qq.compare(0, g_fvPq.q.size(), g_fvPq.q) == 0;
+    std::vector<u32> all;
+    size_t total = 0;
+    const std::vector<ProjectIndex::Hit> hits = p->idx->search(qq, 1000, &total, narrow ? &g_fvPq.all : nullptr, &all);
+    g_fvPq.idx = p->idx;
+    g_fvPq.q = qq;
+    g_fvPq.all.swap(all);
+
+    SendMessageW(g_fv.tree, WM_SETREDRAW, FALSE, 0);
+    g_fv.revealing = true;
+    TreeView_DeleteAllItems(g_fv.tree);
+    g_fv.nodes.clear();
+    g_fv.rootItem = nullptr;
+    for (const ProjectIndex::Hit& h : hits) {
+        // "main.cpp    src\win": the name first, where it is after it.
+        const std::wstring name = widenUtf8(std::string(p->idx->name(h.file)));
+        const std::wstring dir = widenUtf8(std::string(p->idx->dir(h.file)));
+        fvAdd(TVI_ROOT, dir.empty() ? name : name + L"    " + dir, joinPath(p->root, widenUtf8(std::string(p->idx->path(h.file)))), 0);
+    }
+    if (!hits.empty()) TreeView_SelectItem(g_fv.tree, TreeView_GetRoot(g_fv.tree));
+    g_fv.revealing = false;
+    SendMessageW(g_fv.tree, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g_fv.tree, nullptr, TRUE);
+    g_fvBar.noMatch = total == 0;
+    g_fvBar.status = total == 0 ? L"No files" : total == 1 ? L"1 file" : std::to_wstring(total) + L" files";
+    if (p->loading) g_fvBar.status += L" \x2026";
+    InvalidateRect(g_fvBar.wnd, nullptr, FALSE);
+}
+
+// The file in front changed (another tab, a file opened, its version control
+// answered): show its project, or its folder when it has none. Untitled tabs
+// leave the view as it is. `force`: build the tree again even if the project
+// is the one shown (the view was hidden while its list changed).
+void fvFollow(bool force) {
+    Project* p = projectOf(g.d, true);  // indexed whether or not the view shows
+    if (!g_fv.on || !g_fv.tree || g_fv.revealing || g.d->path.empty()) return;
+    if (p != g_fv.proj || force) {
+        g_fv.proj = p;
+        g_fvBar.placeholder = p ? L"Search project files" : L"Search files (Enter)";
+        InvalidateRect(g_fvBar.edit, nullptr, TRUE);
+        g_fvPq = FvProjQuery();
+        if (p) fvSetRoot(p->root);
+        else fvSetRoot(parentFolder(g.d->path));
+        if (g_fv.searching) {
+            fvStartSearch();  // the same words, in the new place
+            return;
+        }
+    }
+    if (!g_fv.searching) fvReveal(g.d->path);
+}
+
 void setupFvBar() {
     createBar(g_fvBar, g.frame, false);
     g_fvBar.compact = true;
@@ -13353,7 +14658,12 @@ void setupFvBar() {
     g_fvBar.action = onFvBarAction;
     g_fvBar.changed = []() {
         InvalidateRect(g_fvBar.edit, nullptr, TRUE);  // the placeholder goes or comes back
-        // Searching waits for Enter; an emptied box goes back to the folder tree at once.
+        // A project's index is in memory: it is searched on every keystroke.
+        if (g_fv.proj) {
+            fvProjectSearch();
+            return;
+        }
+        // Folders on disk: searching waits for Enter; an emptied box goes back to the folder tree at once.
         if (GetWindowTextLengthW(g_fvBar.edit) == 0) fvStartSearch();
     };
 }
@@ -13371,18 +14681,16 @@ void toggleFolderView() {
         g_fv.splitter = CreateWindowExW(0, kSplitClass, L"", WS_CHILD, 0, 0, 0, 0, g.frame, nullptr, g.inst, nullptr);
         SetWindowLongPtrW(g_fv.splitter, GWLP_USERDATA, 1);  // the folder view's divider
         setupFvBar();
+        g_fvBar.tabTo = g_fv.tree;  // Down (and Tab) from the search box go to the results
         fvTheme();
     dockTheme();
     }
     g_fv.on = !g_fv.on;
-    if (g_fv.on) {
-        std::wstring folder = parentFolder(g.d->path);
-        if (folder.empty()) {
-            wchar_t home[MAX_PATH];
-            if (GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH)) folder = home;
-        }
-        if (g_fv.root.empty() || !(g.d->path.empty() || isUnder(g.d->path, g_fv.root))) fvSetRoot(folder);
-        fvReveal(g.d->path);
+    if (g_fv.on && !g.d->path.empty()) {
+        fvFollow(true);  // the file's project, or its folder
+    } else if (g_fv.on && g_fv.root.empty()) {
+        wchar_t home[MAX_PATH];
+        if (GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH)) fvSetRoot(home);
     }
     layoutFrame();
     SetFocus(g_fv.on ? g_fv.tree : g.view);
@@ -13408,7 +14716,7 @@ void termFollowFile() {
         }
         termSelect((UINT_PTR)g.d, folder);
     }
-    if (g_fv.on && !g_fv.revealing && !g_fv.searching) fvReveal(g.d->path);
+    fvFollow(false);
 }
 
 // Ctrl+`: shows the terminal of the file in front (starting PowerShell in
@@ -13607,6 +14915,10 @@ void onCommand(int id) {
     case IDM_BOX_LEFT:
     case IDM_BOX_RIGHT:
     case IDM_SHOWWS:
+    case IDM_MINIMAP:
+    case IDM_MINIMAP_CHARS:
+    case IDM_MINIMAP_SLIDER_HOVER:
+    case IDM_MINIMAP_SLIDER_ALWAYS:
     case IDM_ZOOMIN:
     case IDM_ZOOMOUT:
     case IDM_ZOOMRESET: break;
@@ -13825,6 +15137,23 @@ void onCommand(int id) {
         saveSettings();
         InvalidateRect(g.view, nullptr, FALSE);
         break;
+    case IDM_MINIMAP:
+        g.minimap = !g.minimap;
+        g_mm.hover = g_mm.overSlider = false;
+        saveSettings();
+        refresh(false);
+        break;
+    case IDM_MINIMAP_CHARS:
+        g.mmChars = !g.mmChars;
+        saveSettings();
+        InvalidateRect(g.view, nullptr, FALSE);
+        break;
+    case IDM_MINIMAP_SLIDER_HOVER:
+    case IDM_MINIMAP_SLIDER_ALWAYS:
+        g.mmSliderAlways = id == IDM_MINIMAP_SLIDER_ALWAYS;
+        saveSettings();
+        InvalidateRect(g.view, nullptr, FALSE);
+        break;
     }
 }
 
@@ -13838,6 +15167,7 @@ void updateMenu() {
     en(IDM_PASTE, IsClipboardFormatAvailable(CF_UNICODETEXT) != 0);
     CheckMenuItem(g.menu, IDM_WRAP, MF_BYCOMMAND | (g.wrap ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(g.menu, IDM_LINENUMBERS, MF_BYCOMMAND | (g.lineNumbers ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(g.menu, IDM_MINIMAP, MF_BYCOMMAND | (g.minimap ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(g.menu, IDM_HIGHLIGHT, MF_BYCOMMAND | (g.highlight ? MF_CHECKED : MF_UNCHECKED));
     {
         const int k = sideKind();
@@ -14032,8 +15362,12 @@ LRESULT CALLBACK viewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN: onKeyDown(wp); return 0;
     case WM_CHAR: onChar((wchar_t)wp); return 0;
     case WM_LBUTTONDOWN: {
-        SetFocus(hwnd);
         const int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
+        if (mmHit(mx, my)) {  // the minimap scrolls; the caret and the focus stay where they are
+            mmMouseDown(hwnd, mx, my);
+            return 0;
+        }
+        SetFocus(hwnd);
         const bool alt = GetKeyState(VK_MENU) < 0;
         u64 p = posFromPoint(mx, my);
         if (alt && (wp & MK_CONTROL)) {  // Ctrl+Alt+click: one more caret
@@ -14063,6 +15397,7 @@ LRESULT CALLBACK viewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_RBUTTONDOWN: {
+        if (mmHit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp))) return 0;
         // A right click outside the selection moves the caret there first.
         SetFocus(hwnd);
         u64 p = posFromPoint(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
@@ -14074,11 +15409,39 @@ LRESULT CALLBACK viewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (pt.x == -1 && pt.y == -1) {  // Shift+F10 / menu key: at the caret
             pt = caretPoint();
             ClientToScreen(hwnd, &pt);
+        } else {
+            POINT cp = pt;
+            ScreenToClient(hwnd, &cp);
+            if (mmHit(cp.x, cp.y)) {
+                showMinimapMenu(pt);
+                return 0;
+            }
         }
         showEditorMenu(pt);
         return 0;
     }
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) {
+            POINT pt;
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            if (g_mm.drag || mmHit(pt.x, pt.y)) {
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                return TRUE;
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    case WM_MOUSELEAVE:
+        if (g_mm.hover) {
+            g_mm.hover = g_mm.overSlider = false;
+            mmInvalidate();
+        }
+        return 0;
     case WM_LBUTTONDBLCLK: {
+        if (mmHit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp))) {  // the second click of a double click is just a click
+            mmMouseDown(hwnd, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            return 0;
+        }
         clearExtras();
         u64 p = posFromPoint(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         u64 a, b;
@@ -14090,6 +15453,11 @@ LRESULT CALLBACK viewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_MOUSEMOVE:
+        if (g_mm.drag) {
+            mmDragTo(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            return 0;
+        }
+        mmTrackHover(hwnd, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         if (g.boxDrag && (wp & MK_LBUTTON)) {
             u64 line;
             int col;
@@ -14120,6 +15488,10 @@ LRESULT CALLBACK viewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_LBUTTONUP:
     case WM_CAPTURECHANGED:
+        if (g_mm.drag) {
+            mmEndDrag(msg == WM_LBUTTONUP);
+            return 0;
+        }
         if (g.boxDrag) {
             g.boxDrag = false;
             if (msg == WM_LBUTTONUP) ReleaseCapture();
@@ -14619,7 +15991,9 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: paintStatus(hwnd); return 0;
     case WM_SIZE:
-        if (g.view) layoutFrame();
+        // Minimized, the client area is 0 x 0: the panels keep their sizes
+        // (squeezing the terminal to nothing would make its shell reflow).
+        if (g.view && wp != SIZE_MINIMIZED) layoutFrame();
         return 0;
     case WM_ACTIVATE:  // where the keys were (a docked panel, the terminal, a search box): they go back there
         if (LOWORD(wp) == WA_INACTIVE) {
@@ -14883,6 +16257,9 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_DISKCHECK: checkDisk(IsWindowEnabled(hwnd) != 0); return 0;
     case WM_APP_FOLDER: fvActivate((size_t)wp, lp != 0); return 0;
     case WM_APP_FVINDEX: fvIndexReady((FileIndex*)lp); return 0;
+    case WM_APP_PROJLIST: onProjList((ProjList*)lp); return 0;
+    case WM_APP_PROJROOT: onProjRoot((ProjRoot*)lp); return 0;
+    case WM_APP_PROJCHANGED: onProjChanged(); return 0;
     case WM_APP_TERM:
         if (wp == TERM_BUSY) {  // a command started or finished in some file's terminal: its tab shows it
             invalidateTabs();
@@ -14905,6 +16282,7 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_ACTIVATEAPP:
         if (wp) PostMessageW(hwnd, WM_APP_DISKCHECK, 0, 0);
+        if (wp) projOnActivate();
         return 0;
     case WM_APP_P4EDITED:
         onP4Edited((unsigned)wp, (RunResult*)lp);
@@ -14940,7 +16318,11 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (wp == kTimerFvProgress) {
-            if (g_fv.searching && !indexCovers(g_fvIndex.get(), g_fv.root)) fvFilter();  // the count so far
+            if (g_fv.searching && !g_fv.proj && !indexCovers(g_fvIndex.get(), g_fv.root)) fvFilter();  // the count so far
+            return 0;
+        }
+        if (wp == kTimerProj) {
+            onProjTimer();
             return 0;
         }
         if (wp == kTimerFvSearch) {

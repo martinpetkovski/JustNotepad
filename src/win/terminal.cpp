@@ -895,6 +895,13 @@ void resizeScreen(Screen& s, int cols, int rows) {
 }
 
 void applySize() {
+    // A minimized window (or a panel laid out with no room) has an empty
+    // client area. Shrinking to the minimum size then would make the pseudo
+    // console reflow everything to 10 columns and come back full of blank
+    // lines when restored, so the size stays as it was until there is room.
+    RECT rc;
+    GetClientRect(W.wnd, &rc);
+    if (IsIconic(GetAncestor(W.wnd, GA_ROOT)) || rc.right <= W.cw || rc.bottom <= W.headerH + W.ch) return;
     int cols, rows;
     computeSize(cols, rows);
     if (cols == S->cols && rows == S->rows) return;
