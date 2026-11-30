@@ -87,6 +87,19 @@
 #define IDC_MESSAGE_ICON 161
 #define IDC_MESSAGE_TEXT 162
 #define IDD_INPUT 170
+#define IDD_LAYOUTS 230
+#define IDC_LAY_LIST 231
+#define IDC_LAY_LOAD 232
+#define IDC_LAY_SAVE 233
+#define IDC_LAY_SAVEAS 234
+#define IDC_LAY_RENAME 235
+#define IDC_LAY_DELETE 236
+#define IDC_LAY_RESET 237
+#define IDC_LAY_HINT 238
+#define IDD_PICKCL 220
+#define IDC_PICK_LABEL 221
+#define IDC_PICK_FIND 222
+#define IDC_PICK_LIST 223
 #define IDC_INPUT_LABEL 171
 #define IDC_INPUT_TEXT 172
 #define IDD_CHANGES 180
@@ -173,6 +186,7 @@
 #define IDM_PALETTE 1230
 #define IDM_LAYOUT_SAVE 1240
 #define IDM_LAYOUT_RESET 1241
+#define IDM_LAYOUTS 1242
 #define IDM_LAYOUT0 1250      // .. +19: the saved layouts (View > Layout)
 #define IDM_LAYOUT_DEL0 1270  // .. +19: delete one of them
 #define IDM_SCRIPTS 1231

@@ -525,9 +525,11 @@ void drawGlyph(HDC dc, const RECT& rc, Glyph gl, COLORREF c1, COLORREF c2, bool 
 
 // ---------------------------------------------------------------- status icons
 
-void drawStatusIcon(HDC dc, const RECT& rc, StatusIcon icon, const Palette& p) {
+// `markOnly`: just the mark of the state, for over an icon that is drawn already.
+static void statusIconDraw(HDC dc, const RECT& rc, StatusIcon icon, const Palette& p, bool markOnly) {
     using namespace Gdiplus;
     if (!g_gdiplusToken || icon == ICON_NONE) return;
+    if (markOnly && (icon == ICON_FILE || icon == ICON_FILES || icon == ICON_CHANGELIST || icon == ICON_FOLDED || icon == ICON_UNFOLDED)) return;
     Graphics gr(dc);
     gr.SetSmoothingMode(SmoothingModeAntiAlias);
     gr.SetPixelOffsetMode(PixelOffsetModeHalf);
@@ -577,7 +579,7 @@ void drawStatusIcon(HDC dc, const RECT& rc, StatusIcon icon, const Palette& p) {
         sheet(1.5f * u, 1.0f * u);
         return;
     }
-    sheet(0, 0);
+    if (!markOnly) sheet(0, 0);
     if (icon == ICON_FILE) return;
 
     // The mark: a disc at the bottom right, in the colour of the state, with a sign in it.
@@ -640,6 +642,9 @@ void drawStatusIcon(HDC dc, const RECT& rc, StatusIcon icon, const Palette& p) {
     default: break;
     }
 }
+
+void drawStatusIcon(HDC dc, const RECT& rc, StatusIcon icon, const Palette& p) { statusIconDraw(dc, rc, icon, p, false); }
+void drawStatusMark(HDC dc, const RECT& rc, StatusIcon icon, const Palette& p) { statusIconDraw(dc, rc, icon, p, true); }
 
 // ---------------------------------------------------------------- menus
 

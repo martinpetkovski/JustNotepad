@@ -1833,6 +1833,16 @@ void termRun(const std::wstring& line) {
     invalidate();
 }
 
+void termType(const std::wstring& text) {
+    if (!S || !S->running || text.empty()) return;
+    S->viewOff = 0;
+    if (!S->typedKnown) typedLost();
+    else S->typed += text;
+    send(utf8(text));
+    sugUpdate();
+    invalidate();
+}
+
 bool termBusy(UINT_PTR key) {
     for (auto& p : g_terms)
         if (p->key == key) return p->running && p->busy;

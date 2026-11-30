@@ -91,6 +91,8 @@ enum StatusIcon {
 };
 // Drawn anti-aliased into the square in the middle of `r` (16 px at 100%).
 void drawStatusIcon(HDC dc, const RECT& r, StatusIcon icon, const Palette& p);
+// Only the mark of the state (the disc at the bottom right), over an icon drawn already in the same square.
+void drawStatusMark(HDC dc, const RECT& r, StatusIcon icon, const Palette& p);
 
 // ---- menus: drawn by us, square, full-width hover fill, padded text
 // Turns every item below the menu bar into an owner-drawn one (keeps its text).

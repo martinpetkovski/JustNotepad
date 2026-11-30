@@ -496,7 +496,16 @@ void docPlace(DocState* d);
 void docToFront(DocState* d);
 void dockRestoreDone();
 void rebuildLayoutMenu();
+std::wstring pickChangelist(HWND owner, const std::wstring& cwd, const std::wstring& label);
+std::wstring p4Into(const std::wstring& change);
+void marksRefreshSoon();
+void marksReset();
+void fileDragStart(HWND from, const std::vector<std::wstring>& paths, const std::vector<std::pair<int, int>>& clFiles, bool folder);
+bool fileDragging();
 void cmdLayoutSave();
+void cmdLayouts();
+void dockApplyOpen(bool starting);
+void dockOpenLater();
 void cmdLayoutLoad(size_t i);
 void cmdLayoutDelete(size_t i);
 void cmdLayoutReset();
@@ -3852,11 +3861,22 @@ bool vcsReady(bool mustBeSaved) {
     return true;
 }
 
-// Git: stage the file. Perforce: check it out.
+// Git: stage the file. Perforce: check it out, into the changelist that is
+// picked (a file checked out already moves to it).
 void vcsPrepare() {
     const bool git = g.d->vcs.kind == VcsKind::Git;
     if (!vcsReady(git)) return;
-    bool ok = git ? runVcs(gitCmd() + L" add -- " + quoted(nameOf(g.d->path))) : runVcs(p4Cmd() + L" edit " + quoted(g.d->path));
+    bool ok = false;
+    if (git) {
+        ok = runVcs(gitCmd() + L" add -- " + quoted(nameOf(g.d->path)));
+    } else {
+        DocState* t = g.d;
+        const std::wstring path = t->path;
+        const bool opened = t->vcs.opened;
+        const std::wstring cl = pickChangelist(g.frame, dirOf(path), (opened ? L"Move " : L"Check out ") + fileNameOf(path) + (opened ? L" to:" : L" into:"));
+        if (cl.empty() || g.d != t) return;
+        ok = runVcs(p4Cmd() + (opened ? L" reopen -c " + cl : L" edit" + p4Into(cl)) + L" " + quoted(path));
+    }
     if (ok) startVcsQuery(true);
 }
 
@@ -4441,11 +4461,12 @@ std::string specWithoutFiles(const std::string& spec) {
 }
 
 // Perforce: a new, empty pending changelist. Returns its number, "" on failure.
-std::wstring clNewChangelist(HWND owner, const std::wstring& desc) {
+// (`cwd`: a folder of the workspace; empty for the one the Changelists panel shows.)
+std::wstring clNewChangelist(HWND owner, const std::wstring& desc, const std::wstring& cwd = std::wstring()) {
     std::string spec;
-    if (!clRun(owner, p4Cmd() + L" change -o", L"", std::string(), &spec)) return L"";
+    if (!clRun(owner, p4Cmd() + L" change -o", cwd, std::string(), &spec)) return L"";
     std::string out;
-    if (!clRun(owner, p4Cmd() + L" change -i", L"", specWithDescription(specWithoutFiles(spec), desc), &out)) return L"";
+    if (!clRun(owner, p4Cmd() + L" change -i", cwd, specWithDescription(specWithoutFiles(spec), desc), &out)) return L"";
     std::wstring num;  // "Change 1234 created."
     const size_t p = out.find("Change ");
     for (size_t i = p == std::string::npos ? out.size() : p + 7; i < out.size() && isdigit((unsigned char)out[i]); i++)
@@ -4545,6 +4566,25 @@ ClData clRead(bool git, const std::wstring& top, const std::wstring& cwd) {
             d.lists[into].files.push_back(f);
         }
     }
+    // Each list by file type first, then by the folder the file is in, then by name.
+    for (ClList& l : d.lists)
+        std::stable_sort(l.files.begin(), l.files.end(), [](const ClFile& a, const ClFile& b) {
+            auto split = [](const std::wstring& p, std::wstring& ext, std::wstring& dir, std::wstring& leaf) {
+                const size_t sl = p.find_last_of(L"\\/");
+                dir = sl == std::wstring::npos ? L"" : p.substr(0, sl);
+                leaf = sl == std::wstring::npos ? p : p.substr(sl + 1);
+                const size_t dot = leaf.find_last_of(L'.');
+                ext = dot == std::wstring::npos || dot == 0 ? L"" : leaf.substr(dot + 1);
+            };
+            std::wstring ea, da, la, eb, db, lb;
+            split(a.name, ea, da, la);
+            split(b.name, eb, db, lb);
+            auto cmp = [](const std::wstring& x, const std::wstring& y) { return CompareStringOrdinal(x.c_str(), -1, y.c_str(), -1, TRUE); };
+            int c = cmp(ea, eb);
+            if (c == CSTR_EQUAL) c = cmp(da, db);
+            if (c == CSTR_EQUAL) c = cmp(la, lb);
+            return c == CSTR_LESS_THAN;
+        });
     return d;
 }
 
@@ -5095,17 +5135,19 @@ void vcsRevertFile() {
 
 void onP4Ask() {
     if (g.d->vcs.kind != VcsKind::Perforce || g.d->vcs.opened || g.d->vcs.toolMissing || g.d->checkingOut) return;
+    // Which changelist it goes into is always asked; Cancel leaves the file not checked out.
+    DocState* t = g.d;
+    const std::wstring cl = pickChangelist(g.frame, dirOf(t->path), L"Check out " + fileNameOf(t->path) + L" into:");
+    if (cl.empty() || g.d != t || t->vcs.opened || t->checkingOut) return;
     if (!vcsConnection().autoCheckout) {
-        int r = msgBox(g.frame, L"This file is not checked out from Perforce.\n\nCheck it out now?", kAppName,
-                       MB_YESNO | MB_ICONQUESTION);
-        if (r == IDYES && runVcs(p4Cmd() + L" edit " + quoted(g.d->path))) startVcsQuery(true);
+        if (runVcs(p4Cmd() + L" edit" + p4Into(cl) + L" " + quoted(g.d->path))) startVcsQuery(true);
         return;
     }
     // Automatic: `p4 edit` runs in the background so typing never waits for
     // the server. The answer arrives as WM_APP_P4EDITED.
     g.d->checkingOut = true;
     updateStatus();
-    std::wstring cmd = p4Cmd() + L" edit " + quoted(g.d->path), dir = dirOf(g.d->path);
+    std::wstring cmd = p4Cmd() + L" edit" + p4Into(cl) + L" " + quoted(g.d->path), dir = dirOf(g.d->path);
     unsigned gen = g.d->vcsGen;
     HWND frame = g.frame;
     std::thread([cmd, dir, gen, frame]() {
@@ -5216,6 +5258,7 @@ INT_PTR CALLBACK connectProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_VCS_TEST: testConnection(dlg); return TRUE;
         case IDOK:
             setVcsConnection(readConnectDialog(dlg));
+            marksReset();
             EndDialog(dlg, 1);
             return TRUE;
         case IDCANCEL: EndDialog(dlg, 0); return TRUE;
@@ -6006,6 +6049,558 @@ std::wstring scGitState(const std::wstring& xy) {
     return L"modified";
 }
 
+// ---------------------------------------------------------------- files: one icon, one mark
+//
+// Wherever a file is listed (the folder view, the tabs, Changelists, Workspace
+// Files, File History, the palette) it has the same icon: the one Windows has
+// for its type, with a mark at the bottom right for its state in source
+// control (see StatusIcon). The lists that asked source control themselves
+// know the state; the others look it up in g_marks, which is read in the
+// background: `git status` for a repository, `p4 opened` for a workspace.
+
+int shellIcon(const std::wstring& p, bool dir, bool open);
+void clRefreshSoon();
+
+HIMAGELIST fileIconList() {
+    static HIMAGELIST il = nullptr;
+    if (!il) {
+        SHFILEINFOW sfi = {};
+        il = (HIMAGELIST)SHGetFileInfoW(L"C:\\", 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
+    }
+    return il;
+}
+
+// The icon of the file's type in the square `box`, then its mark.
+void drawFileIcon(HDC dc, const RECT& box, const std::wstring& path, StatusIcon mark) {
+    const int s = (int)(box.right - box.left);
+    HIMAGELIST il = fileIconList();
+    if (il && s > 0) {
+        const int idx = shellIcon(path, false, false);
+        int iw = 0, ih = 0;
+        ImageList_GetIconSize(il, &iw, &ih);
+        if (iw == s && ih == s) {
+            ImageList_Draw(il, idx, dc, box.left, box.top, ILD_TRANSPARENT);
+        } else {  // another size than Windows keeps them in: scaled, and kept for the next time
+            static std::unordered_map<int, HICON> icons;
+            HICON& h = icons[idx];
+            if (!h) h = ImageList_GetIcon(il, idx, ILD_TRANSPARENT);
+            if (h) DrawIconEx(dc, box.left, box.top, h, s, s, 0, nullptr, DI_NORMAL);
+        }
+    }
+    if (mark != ICON_NONE && mark != ICON_FILE) drawStatusMark(dc, box, mark, g.pal);
+}
+
+struct MarkRepo {
+    bool git = false;
+    std::wstring root;  // lower case, no slash at the end: the repository's folder / the workspace's root
+    std::wstring cwd;   // where git / p4 are run for it
+    std::unordered_map<std::wstring, unsigned char> marks;  // file (full path, lower case) -> StatusIcon
+    std::vector<std::wstring> newDirs;  // Git: folders untracked as a whole (lower case, ending in a backslash)
+};
+
+struct Marks {
+    std::vector<MarkRepo> repos;
+    std::unordered_map<std::wstring, int> dirs;  // folder (lower case) -> its repository; -1: none; -2: being found out
+    std::vector<std::wstring> ask;               // folders to find out about
+    bool reading = false, again = false;
+    unsigned gen = 0;  // goes up when all of it is dropped: an answer from before is not taken
+};
+Marks g_marks;
+
+struct MarksDone {
+    unsigned gen = 0;
+    std::vector<MarkRepo> repos;                     // every repository, read afresh
+    std::vector<std::pair<std::wstring, int>> dirs;  // the folders asked about: index into repos, or -1
+};
+
+const UINT WM_APP_FILEMARKS = WM_APP + 64;
+const UINT_PTR kTimerMarks = 26;
+
+std::wstring markKey(std::wstring p) {
+    for (wchar_t& ch : p)
+        if (ch == L'/') ch = L'\\';
+    if (!p.empty()) CharLowerBuffW(&p[0], (DWORD)p.size());
+    return p;
+}
+
+// Whether folder `dir` is `root` or below it (both as markKey makes them).
+bool marksBelow(const std::wstring& dir, const std::wstring& root) {
+    if (root.empty() || dir.size() < root.size() || dir.compare(0, root.size(), root) != 0) return false;
+    return dir.size() == root.size() || dir[root.size()] == L'\\';
+}
+
+// Off the UI thread: what is open or changed in one repository.
+void marksRead(MarkRepo& r) {
+    r.marks.clear();
+    r.newDirs.clear();
+    if (r.git) {
+        // "XY path" per changed file (a rename is "XY old -> new"); a folder that is new as a whole ends in a slash.
+        // --no-optional-locks: reading in the background must not hold up a git command the user runs meanwhile.
+        const std::wstring tail = L" -c core.quotepath=off status --porcelain";
+        RunResult st = runProcess(gitCmd() + L" --no-optional-locks" + tail, r.cwd, 30000, false, 8u << 20);
+        if (st.started && !st.timedOut && st.exitCode != 0) st = runProcess(gitCmd() + tail, r.cwd, 30000, false, 8u << 20);  // a Git from before 2.15
+        if (!st.started || st.timedOut || st.exitCode != 0) return;
+        size_t pos = 0;
+        while (pos < st.out.size()) {
+            size_t e = st.out.find('\n', pos);
+            if (e == std::string::npos) e = st.out.size();
+            std::string line = st.out.substr(pos, e - pos);
+            pos = e + 1;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.size() < 4) continue;
+            std::string path = line.substr(3);
+            const size_t arrow = path.find(" -> ");
+            if (arrow != std::string::npos) path = path.substr(arrow + 4);
+            if (path.size() >= 2 && path.front() == '"' && path.back() == '"') path = path.substr(1, path.size() - 2);
+            const std::wstring k = markKey(r.cwd + L"\\" + widenUtf8(path));
+            if (k.back() == L'\\') r.newDirs.push_back(k);
+            else r.marks[k] = (unsigned char)scActionIcon(widenUtf8(line.substr(0, 2)), true);
+        }
+        return;
+    }
+    const RunResult o = runProcess(p4Cmd() + L" -ztag opened", r.cwd, 30000, false, 8u << 20);
+    if (!o.started || o.timedOut) return;
+    for (const ZRec& rec : ztagRecords(o.out)) {
+        // "//workspace/folder/file" is folder\file below the workspace's root.
+        const std::wstring cf = widenUtf8(zget(rec, "clientFile"));
+        const size_t cut = cf.size() > 2 ? cf.find(L'/', 2) : std::wstring::npos;
+        if (cut == std::wstring::npos) continue;
+        r.marks[markKey(r.root + L"\\" + cf.substr(cut + 1))] = (unsigned char)scActionIcon(widenUtf8(zget(rec, "action")), false);
+    }
+}
+
+// Off the UI thread: the repository or workspace folder `dir` is in. False
+// when there is none. `p4Away` is set once Perforce does not answer, and it
+// is not asked again while it is.
+bool marksFind(const std::wstring& dir, MarkRepo& r, bool& p4Away) {
+    const VcsKind only = vcsConnection().only;
+    if (only != VcsKind::Perforce) {
+        for (std::wstring d = dir;;) {
+            if (GetFileAttributesW((d + L"\\.git").c_str()) != INVALID_FILE_ATTRIBUTES) {
+                r.git = true;
+                r.cwd = d;
+                r.root = markKey(d);
+                return true;
+            }
+            const size_t i = d.find_last_of(L"\\/");
+            if (i == std::wstring::npos || i < 2) break;
+            d.resize(i);
+        }
+    }
+    if (only == VcsKind::Git || p4Away || findP4().empty()) return false;
+    const RunResult info = runProcess(p4Cmd() + L" -ztag info", dir, 6000, false, 1u << 16);
+    const std::vector<std::string> name = ztagAll(info.out, "clientName"), root = ztagAll(info.out, "clientRoot");
+    if (!info.started || info.timedOut || name.empty()) {
+        p4Away = true;
+        return false;
+    }
+    if (root.empty() || name[0] == "*unknown*") return false;
+    std::wstring top = markKey(widenUtf8(root[0]));
+    while (!top.empty() && top.back() == L'\\') top.pop_back();
+    if (top.size() < 2 || !marksBelow(markKey(dir), top)) return false;
+    r.git = false;
+    r.root = top;
+    r.cwd = dir;
+    return true;
+}
+
+// Off the UI thread: finds out about the folders asked for, then reads every
+// repository afresh. The answer goes to the editor's window.
+void marksWork(HWND frame, unsigned gen, std::vector<MarkRepo> repos, const std::vector<std::wstring>& ask) {
+    MarksDone* done = new MarksDone;
+    done->gen = gen;
+    bool p4Away = false;
+    for (const std::wstring& dir : ask) {
+        const std::wstring at = markKey(dir);
+        int found = -1;
+        for (size_t i = 0; i < repos.size() && found < 0; i++)
+            if (marksBelow(at, repos[i].root)) found = (int)i;
+        if (found < 0) {
+            MarkRepo r;
+            if (marksFind(dir, r, p4Away)) {
+                for (size_t i = 0; i < repos.size() && found < 0; i++)
+                    if (repos[i].git == r.git && repos[i].root == r.root) found = (int)i;
+                if (found < 0) {
+                    repos.push_back(r);
+                    found = (int)repos.size() - 1;
+                }
+            }
+        }
+        done->dirs.push_back({at, found});
+    }
+    for (MarkRepo& r : repos) marksRead(r);
+    done->repos = std::move(repos);
+    if (!PostMessageW(frame, WM_APP_FILEMARKS, 0, (LPARAM)done)) delete done;
+}
+
+// The marks are read again, shortly: several reasons at once make one reading.
+void marksRefreshSoon() {
+    if (g.frame) SetTimer(g.frame, kTimerMarks, 400, nullptr);
+}
+
+// (kTimerMarks.) Starts a reading, unless one is under way: then another follows it.
+void marksStart() {
+    Marks& m = g_marks;
+    if (m.reading) {
+        m.again = true;
+        return;
+    }
+    if (m.repos.empty() && m.ask.empty()) return;
+    std::vector<MarkRepo> repos;
+    for (const MarkRepo& r : m.repos) {
+        MarkRepo c;
+        c.git = r.git;
+        c.root = r.root;
+        c.cwd = r.cwd;
+        repos.push_back(c);
+    }
+    std::vector<std::wstring> ask;
+    ask.swap(m.ask);
+    m.reading = true;
+    m.again = false;
+    const unsigned gen = m.gen;
+    const HWND frame = g.frame;
+    std::thread([frame, gen, repos, ask]() { marksWork(frame, gen, repos, ask); }).detach();
+}
+
+// (WM_APP_FILEMARKS.) A reading is in: the lists that show marks are drawn again.
+void onFileMarks(MarksDone* raw) {
+    std::unique_ptr<MarksDone> d(raw);
+    Marks& m = g_marks;
+    m.reading = false;
+    if (d->gen == m.gen) {
+        m.repos = std::move(d->repos);
+        for (const auto& kv : d->dirs) m.dirs[kv.first] = kv.second;
+        if (g_fv.tree) InvalidateRect(g_fv.tree, nullptr, FALSE);
+        if (g_scriptsTree()) InvalidateRect(g_scriptsTree(), nullptr, FALSE);
+        dockInvalidate();
+    }
+    if (m.again || !m.ask.empty()) marksRefreshSoon();
+}
+
+// Source control is reached differently now: nothing known holds any more.
+void marksReset() {
+    Marks& m = g_marks;
+    m.gen++;
+    m.repos.clear();
+    m.dirs.clear();
+    m.ask.clear();
+    m.again = false;
+    if (g_fv.tree) InvalidateRect(g_fv.tree, nullptr, FALSE);
+    dockInvalidate();
+}
+
+// The repository a file on disk is in, as far as is known now (null: none, or not found out yet).
+const MarkRepo* marksRepoOf(const std::wstring& path) {
+    const Marks& m = g_marks;
+    const std::wstring key = markKey(path);
+    const size_t slash = key.find_last_of(L'\\');
+    if (slash == std::wstring::npos) return nullptr;
+    const std::wstring dir = key.substr(0, slash);
+    for (const MarkRepo& r : m.repos)
+        if (marksBelow(dir, r.root)) return &r;
+    return nullptr;
+}
+
+// What a file on disk is under, as far as is known now. 1: Git; 2: Perforce; 0: neither; -1: not found out yet.
+int marksKindOf(const std::wstring& path) {
+    const Marks& m = g_marks;
+    if (const MarkRepo* r = marksRepoOf(path)) return r->git ? 1 : 2;
+    const std::wstring key = markKey(path);
+    const size_t slash = key.find_last_of(L'\\');
+    if (slash == std::wstring::npos) return 0;
+    const auto it = m.dirs.find(key.substr(0, slash));
+    return it != m.dirs.end() && it->second == -1 ? 0 : -1;
+}
+
+// The mark for a file anywhere on disk, from what is known now. A folder not
+// seen before is found out about in the background, and the lists are drawn
+// again when the answer is in.
+StatusIcon fileMark(const std::wstring& path) {
+    Marks& m = g_marks;
+    if (path.size() < 4 || path[1] != L':') return ICON_NONE;
+    const std::wstring key = markKey(path);
+    const size_t slash = key.find_last_of(L'\\');
+    if (slash == std::wstring::npos || slash < 2) return ICON_NONE;
+    const std::wstring dir = key.substr(0, slash);
+    auto it = m.dirs.find(dir);
+    if (it == m.dirs.end()) {
+        int found = -2;
+        for (size_t i = 0; i < m.repos.size() && found < 0; i++)
+            if (marksBelow(dir, m.repos[i].root)) found = (int)i;
+        if (found < 0) {
+            m.ask.push_back(path.substr(0, slash));
+            marksRefreshSoon();
+        }
+        it = m.dirs.emplace(dir, found).first;
+    }
+    if (it->second < 0 || (size_t)it->second >= m.repos.size()) return ICON_NONE;
+    const MarkRepo& r = m.repos[(size_t)it->second];
+    const auto f = r.marks.find(key);
+    if (f != r.marks.end()) return (StatusIcon)f->second;
+    if (r.git) {
+        for (const std::wstring& d : r.newDirs)
+            if (key.compare(0, d.size(), d) == 0) return ICON_UNTRACKED;
+        return ICON_NONE;
+    }
+    // Perforce, not checked out: read-only is how it should be; writable, it was changed (or made) behind Perforce's back.
+    const DWORD a = GetFileAttributesW(path.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && !(a & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY)) ? ICON_WRITABLE : ICON_NONE;
+}
+
+// The mark of an open file: its own query knows a check-out before the reading does.
+StatusIcon docMark(const DocState* d) {
+    if (!d || d->path.empty()) return ICON_NONE;
+    if (d->vcs.kind == VcsKind::Perforce && d->vcs.opened) return scActionIcon(d->vcs.action, false);
+    return fileMark(d->path);
+}
+
+// A tree that draws its own icons (the folder view, the scripts): the mark goes over the icon of the row just drawn.
+void treeDrawMark(HWND tree, const NMTVCUSTOMDRAW* cd, const std::wstring& path) {
+    const StatusIcon mark = fileMark(path);
+    if (mark == ICON_NONE || mark == ICON_FILE) return;
+    RECT tr;  // the text: the icon ends a little to the left of it
+    if (!TreeView_GetItemRect(tree, (HTREEITEM)cd->nmcd.dwItemSpec, &tr, TRUE)) return;
+    HIMAGELIST il = TreeView_GetImageList(tree, TVSIL_NORMAL);
+    int iw = 0, ih = 0;
+    if (!il || !ImageList_GetIconSize(il, &iw, &ih)) return;
+    const int right = tr.left - scPx(3), top = (tr.top + tr.bottom - ih) / 2;
+    const RECT box = {right - iw, top, right, top + ih};
+    drawStatusMark(cd->nmcd.hdc, box, mark, g.pal);
+}
+
+// What a tree answers to NM_CUSTOMDRAW so that treeDrawMark gets its turn
+// after each row (`path`: the file of the row, empty when it is not a file).
+LRESULT treeMarksDraw(HWND tree, NMHDR* h, const std::wstring& path) {
+    const NMTVCUSTOMDRAW* cd = (const NMTVCUSTOMDRAW*)h;
+    if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+    if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYPOSTPAINT;
+    if (cd->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT && !path.empty()) treeDrawMark(tree, cd, path);
+    return CDRF_DODEFAULT;
+}
+
+// ---------------------------------------------------------------- Perforce: which changelist
+//
+// Checking a file out always asks where to: a box to type in over the list of
+// the workspace's pending changelists (the default one first), which shows
+// the ones that match what is typed. Up / Down choose, Enter takes, and the
+// last line makes a new changelist (what was typed starts its description).
+
+struct PickCl {
+    std::wstring label;
+    std::vector<ClList> lists;  // the default changelist first
+    std::vector<int> shown;     // the rows: index into lists, -1 for "New changelist..."
+    std::wstring picked;        // the answer: "default" or a number
+    std::wstring typed;         // or a new one is wanted: what was in the box
+    bool makeNew = false;
+};
+
+std::wstring g_lastChange;  // what was picked last: the list starts there the next time
+
+std::wstring pickClText(HWND dlg) {
+    HWND e = GetDlgItem(dlg, IDC_PICK_FIND);
+    const int len = GetWindowTextLengthW(e);
+    std::wstring text((size_t)len + 1, L'\0');
+    GetWindowTextW(e, &text[0], len + 1);
+    text.resize((size_t)len);
+    return text;
+}
+
+// Fills the list with the changelists that match the box, best first.
+// `select`: the id to start on ("" for the first row).
+void pickClFill(HWND dlg, PickCl* d, const std::wstring& select) {
+    HWND lb = GetDlgItem(dlg, IDC_PICK_LIST);
+    const std::vector<std::wstring> words = scWords(lowerText(pickClText(dlg)));
+    std::vector<std::pair<int, int>> hits;  // (how well it matches, which)
+    for (size_t i = 0; i < d->lists.size(); i++) {
+        const std::wstring t = lowerText(d->lists[i].title);
+        int score = 0;
+        bool ok = true;
+        for (const std::wstring& w : words) {
+            if (findNoCase(t, 0, w) != std::wstring::npos) {
+                score += 1000;
+                continue;
+            }
+            const int s = fuzzyScore(t, 0, w);
+            if (s < 0) {
+                ok = false;
+                break;
+            }
+            score += s;
+        }
+        if (ok) hits.push_back({score, (int)i});
+    }
+    if (!words.empty())
+        std::stable_sort(hits.begin(), hits.end(),
+                         [](const std::pair<int, int>& a, const std::pair<int, int>& b) { return a.first > b.first; });
+    d->shown.clear();
+    for (const auto& h : hits) d->shown.push_back(h.second);
+    d->shown.push_back(-1);
+    SendMessageW(lb, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+    int sel = 0;
+    for (size_t i = 0; i < d->shown.size(); i++) {
+        const int li = d->shown[i];
+        const std::wstring row = li < 0 ? std::wstring(L"New changelist...") : d->lists[(size_t)li].title;
+        SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)row.c_str());
+        if (li >= 0 && !select.empty() && d->lists[(size_t)li].id == select) sel = (int)i;
+    }
+    SendMessageW(lb, LB_SETCURSEL, (WPARAM)sel, 0);
+    SendMessageW(lb, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(lb, nullptr, TRUE);
+}
+
+// The box: the arrow keys move through the list below it.
+LRESULT CALLBACK pickClEditProc(HWND e, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_KEYDOWN && (wp == VK_UP || wp == VK_DOWN || wp == VK_PRIOR || wp == VK_NEXT)) {
+        HWND lb = GetDlgItem(GetParent(e), IDC_PICK_LIST);
+        const int n = (int)SendMessageW(lb, LB_GETCOUNT, 0, 0), page = 8;
+        int at = (int)SendMessageW(lb, LB_GETCURSEL, 0, 0);
+        at += wp == VK_UP ? -1 : wp == VK_DOWN ? 1 : wp == VK_PRIOR ? -page : page;
+        if (n > 0) SendMessageW(lb, LB_SETCURSEL, (WPARAM)std::clamp(at, 0, n - 1), 0);
+        return 0;
+    }
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(e, pickClEditProc, 1);
+    return DefSubclassProc(e, msg, wp, lp);
+}
+
+INT_PTR CALLBACK pickClProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_MEASUREITEM) {  // (asked while the list is being made, before WM_INITDIALOG)
+        ((MEASUREITEMSTRUCT*)lp)->itemHeight = (UINT)scRowH();
+        return TRUE;
+    }
+    if (msg == WM_DRAWITEM && ((const DRAWITEMSTRUCT*)lp)->CtlType == ODT_LISTBOX) {
+        const DRAWITEMSTRUCT* di = (const DRAWITEMSTRUCT*)lp;
+        const PickCl* d = (const PickCl*)GetWindowLongPtrW(dlg, DWLP_USER);
+        HDC dc = di->hDC;
+        const RECT rc = di->rcItem;
+        const bool sel = (di->itemState & ODS_SELECTED) != 0;
+        fillRect(dc, rc.left, rc.top, rc.right, rc.bottom, sel ? g.pal.selection : g.pal.bg);
+        if (!d || di->itemID >= d->shown.size()) return TRUE;
+        const int li = d->shown[di->itemID];
+        HGDIOBJ of = SelectObject(dc, g.uiFont);
+        SetBkMode(dc, TRANSPARENT);
+        drawStatusIcon(dc, scIconBox(rc, scPx(6)), li < 0 ? ICON_ADD : ICON_CHANGELIST, g.pal);
+        RECT r = {rc.left + scPx(28), rc.top, rc.right - scPx(8), rc.bottom};
+        if (li < 0) {
+            scText(dc, r, L"New changelist...", g.pal.fg);
+        } else {
+            const ClList& l = d->lists[(size_t)li];
+            const std::wstring count = std::to_wstring(l.files.size()) + (l.files.size() == 1 ? L" file" : L" files");
+            r.right -= scText(dc, r, count, g.pal.dim, DT_RIGHT) + scPx(8);
+            scText(dc, r, l.title, g.pal.fg);
+        }
+        SelectObject(dc, of);
+        return TRUE;
+    }
+    if (INT_PTR br = dialogTheme(dlg, msg, wp, lp)) return br;
+    switch (msg) {
+    case WM_INITDIALOG: {
+        SetWindowLongPtrW(dlg, DWLP_USER, lp);
+        PickCl* d = (PickCl*)lp;
+        SetDlgItemTextW(dlg, IDC_PICK_LABEL, d->label.c_str());
+        SetWindowSubclass(GetDlgItem(dlg, IDC_PICK_FIND), pickClEditProc, 1, 0);
+        pickClFill(dlg, d, g_lastChange);
+        return TRUE;  // the keys start in the box
+    }
+    case WM_COMMAND: {
+        PickCl* d = (PickCl*)GetWindowLongPtrW(dlg, DWLP_USER);
+        if (!d) break;
+        if (LOWORD(wp) == IDC_PICK_FIND && HIWORD(wp) == EN_CHANGE) {
+            pickClFill(dlg, d, std::wstring());
+            return TRUE;
+        }
+        if (LOWORD(wp) == IDOK || (LOWORD(wp) == IDC_PICK_LIST && HIWORD(wp) == LBN_DBLCLK)) {
+            const int at = (int)SendDlgItemMessageW(dlg, IDC_PICK_LIST, LB_GETCURSEL, 0, 0);
+            if (at < 0 || at >= (int)d->shown.size()) return TRUE;
+            const int li = d->shown[(size_t)at];
+            if (li < 0) {
+                d->makeNew = true;
+                d->typed = pickClText(dlg);
+            } else {
+                d->picked = d->lists[(size_t)li].id;
+            }
+            EndDialog(dlg, 1);
+            return TRUE;
+        }
+        if (LOWORD(wp) == IDCANCEL) {
+            EndDialog(dlg, 0);
+            return TRUE;
+        }
+        break;
+    }
+    }
+    return FALSE;
+}
+
+// Asks which pending changelist of the workspace `cwd` is in: "default", a
+// number, or "" when the question was cancelled. `label` says what for.
+std::wstring pickChangelist(HWND owner, const std::wstring& cwd, const std::wstring& label) {
+    PickCl d;
+    d.label = label;
+    {
+        ClData data = awaitWork(L"Waiting for Perforce", [&]() { return clRead(false, std::wstring(), cwd); });
+        d.lists = std::move(data.lists);
+    }
+    if (DialogBoxParamW(g.inst, MAKEINTRESOURCEW(IDD_PICKCL), owner, pickClProc, (LPARAM)&d) != 1) return std::wstring();
+    if (d.makeNew) {
+        std::wstring desc = d.typed;
+        if (!inputBox(owner, L"New Changelist", L"Description:", desc) || desc.empty()) return std::wstring();
+        d.picked = clNewChangelist(owner, desc, cwd);
+        if (d.picked.empty()) return std::wstring();
+        clRefreshSoon();  // the Changelists panel has one more to show
+    }
+    g_lastChange = d.picked;
+    return d.picked;
+}
+
+// " -c 1234" for a command that opens files; nothing for the default changelist (where they go anyway).
+std::wstring p4Into(const std::wstring& change) {
+    return change.empty() || change == L"default" ? std::wstring() : L" -c " + change;
+}
+
+// Perforce: puts files on disk into changelist `change`, whatever state they
+// are in: the depot's files are checked out into it, files open in another
+// changelist move to it, and files the depot does not have are added to it.
+bool p4OpenInto(HWND owner, const std::vector<std::wstring>& paths, const std::wstring& change, const std::wstring& cwd) {
+    std::vector<std::wstring> edit, add, reopen;
+    for (size_t i = 0; i < paths.size(); i += 40) {
+        std::wstring cmd = p4Cmd() + L" -ztag fstat";
+        std::vector<std::wstring> batch;
+        for (size_t k = i; k < paths.size() && k < i + 40; k++) {
+            const DWORD a = GetFileAttributesW(paths[k].c_str());
+            if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            batch.push_back(paths[k]);
+            cmd += L" " + quoted(paths[k]);
+        }
+        if (batch.empty()) continue;
+        const RunResult r = runAwait(cmd, cwd, 30000, false, 4u << 20);
+        if (!r.started || r.timedOut) {
+            msgBox(owner, L"Perforce did not answer.\n\nMake sure p4 is installed and the server can be reached.", kAppName,
+                   MB_OK | MB_ICONERROR);
+            return false;
+        }
+        std::unordered_map<std::wstring, int> state;  // 1: in the workspace, not open; 2: open in `change`; 3: open elsewhere
+        for (const ZRec& rec : ztagRecords(r.out)) {
+            const std::wstring local = markKey(widenUtf8(zget(rec, "clientFile")));
+            if (local.empty()) continue;
+            if (!zget(rec, "action").empty()) state[local] = widenUtf8(zget(rec, "change")) == change ? 2 : 3;
+            else if (!zget(rec, "haveRev").empty()) state[local] = 1;
+        }
+        for (const std::wstring& p : batch) {
+            const auto it = state.find(markKey(p));
+            if (it == state.end()) add.push_back(p);
+            else if (it->second == 1) edit.push_back(p);
+            else if (it->second == 3) reopen.push_back(p);
+        }
+    }
+    bool ok = true;
+    if (!reopen.empty()) ok = clRunOn(owner, p4Cmd() + L" reopen -c " + change, reopen, cwd) && ok;
+    if (!edit.empty()) ok = clRunOn(owner, p4Cmd() + L" edit" + p4Into(change), edit, cwd) && ok;
+    if (!add.empty()) ok = clRunOn(owner, p4Cmd() + L" add" + p4Into(change), add, cwd) && ok;
+    return ok;
+}
+
 // Opens the files a source-control window asked for, as tabs; the first of
 // them comes to the front.
 void openPicked(std::vector<std::wstring>& paths) {
@@ -6057,6 +6652,7 @@ void scCopyPaths(const std::vector<std::wstring>& paths) {
 // Files were checked out, reverted, submitted ...: the tabs take a fresh look.
 void scTabsChanged() {
     refreshAllTabsVcs();
+    marksRefreshSoon();
     PostMessageW(g.frame, WM_APP_DISKCHECK, 0, 0);
 }
 
@@ -6344,6 +6940,19 @@ void clMoveTo(HWND w, const std::vector<std::pair<int, int>>& files, const std::
     clReload(w, target);  // and show where they went
 }
 
+// Files from another panel (as paths on disk) go into changelist `target`:
+// Perforce checks out the depot's files into it, adds the new ones to it and
+// moves there the ones open elsewhere. Git stages them.
+void clTakeFiles(HWND w, const std::vector<std::wstring>& paths, const std::wstring& target) {
+    ClState& c = g_cl;
+    if (paths.empty()) return;
+    const ClBusy busy;
+    if (c.git) clRunOn(w, gitCmd() + L" add --", paths, c.top);
+    else p4OpenInto(w, paths, target, dirOf(paths[0]));
+    scTabsChanged();
+    clReload(w, target);  // and show where they went
+}
+
 // Where the picked files are on disk. Perforce has to be asked, a batch at a time.
 std::vector<std::wstring> clLocalPaths(const std::vector<std::pair<int, int>>& picked) {
     ClState& c = g_cl;
@@ -6464,12 +7073,16 @@ void clDelete(HWND w) {
 // The list tells us a drag has started; from then on the window has the
 // mouse. The changelist under it lights up when the files can go there, and
 // releasing the button moves them. Esc, or letting go anywhere else, does nothing.
+// The drag itself is the one every list of files has (see fileDragRun): the
+// files can as well be dropped on the editor, the terminal or a folder, and
+// files from the other panels can be dropped on a changelist here.
 
 // Whether any of the dragged files could move into changelist `list`.
 bool clCanDrop(int list) {
     const ClState& c = g_cl;
     if (list < 0 || list >= (int)c.lists.size()) return false;
     if (c.git && c.lists[(size_t)list].id != L"changes") return false;
+    if (c.dragged.empty()) return fileDragging();  // files from another panel: any changelist takes them
     for (const auto& f : c.dragged) {
         if (f.first == list) continue;  // already there
         if (c.git && c.lists[(size_t)f.first].id != L"untracked") continue;
@@ -6487,43 +7100,23 @@ void clDropMark(HWND w, int list) {
     UpdateWindow(clTree(w));
 }
 
-void clDragMove(HWND w, POINT pt) {
-    ClState& c = g_cl;
+// The changelist under a point of the screen (-1: none). Near the top or
+// bottom edge the tree scrolls, so any changelist can be reached.
+int clListAt(HWND w, POINT screen) {
+    const ClState& c = g_cl;
     HWND t = clTree(w);
-    POINT p = pt;
-    MapWindowPoints(w, t, &p, 1);
+    POINT p = screen;
+    ScreenToClient(t, &p);
     RECT tr;
     GetClientRect(t, &tr);
-    // Near the top or bottom edge the tree scrolls, so any changelist can be reached.
+    if (!PtInRect(&tr, p)) return -1;
     const int edge = scPx(18);
-    if (p.x >= 0 && p.x < tr.right) {
-        if (p.y < edge) SendMessageW(t, WM_VSCROLL, SB_LINEUP, 0);
-        else if (p.y > tr.bottom - edge) SendMessageW(t, WM_VSCROLL, SB_LINEDOWN, 0);
-    }
+    if (p.y < edge) SendMessageW(t, WM_VSCROLL, SB_LINEUP, 0);
+    else if (p.y > tr.bottom - edge) SendMessageW(t, WM_VSCROLL, SB_LINEDOWN, 0);
     LVHITTESTINFO ht = {};
     ht.pt = p;
-    const int row = PtInRect(&tr, p) ? ListView_HitTest(t, &ht) : -1;
-    const int list = row >= 0 && row < (int)c.rows.size() ? c.rows[(size_t)row].list : -1;
-    const bool ok = clCanDrop(list);
-    clDropMark(w, ok ? list : -1);
-    SetCursor(LoadCursorW(nullptr, ok ? IDC_ARROW : IDC_NO));
-}
-
-void clDragEnd(HWND w, bool drop) {
-    ClState& c = g_cl;
-    if (!c.dragging) return;
-    c.dragging = false;  // first: releasing the mouse below comes back here
-    const int target = c.dropList;
-    clDropMark(w, -1);
-    if (GetCapture() == w) ReleaseCapture();
-    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-    const std::vector<std::pair<int, int>> files = c.dragged;
-    c.dragged.clear();
-    InvalidateRect(clTree(w), nullptr, FALSE);
-    if (drop && target >= 0 && target < (int)c.lists.size()) {
-        const std::wstring id = c.lists[(size_t)target].id;
-        clMoveTo(w, files, id);
-    }
+    const int row = ListView_HitTest(t, &ht);
+    return row >= 0 && row < (int)c.rows.size() ? c.rows[(size_t)row].list : -1;
 }
 
 // A row of the tree. A changelist: fold mark, triangle, title, how many files.
@@ -6562,7 +7155,7 @@ void clDrawRow(const DRAWITEMSTRUCT* di) {
     }
     if (row.file >= (int)l.files.size()) return;
     const ClFile& f = l.files[(size_t)row.file];
-    drawStatusIcon(dc, scIconBox(rc, scPx(40)), scActionIcon(f.action, c.git), g.pal);
+    drawFileIcon(dc, scIconBox(rc, scPx(40)), f.name, scActionIcon(f.action, c.git));
     HGDIOBJ of = SelectObject(dc, g.uiFont);
     RECT r = {rc.left + scPx(64), rc.top, rc.right - pad, rc.bottom};
     r.right -= scText(dc, r, c.git ? scGitState(f.action) : f.action, g.pal.dim, DT_RIGHT) + 2 * pad;
@@ -6730,12 +7323,7 @@ LRESULT CALLBACK clProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         const NMHDR* nm = (const NMHDR*)lp;
         if (nm->idFrom != IDC_CL_FILES || g_clFilling) break;
         if (nm->code == LVN_BEGINDRAG) {
-            c.dragged = clPickedFiles(w);
-            if (!c.dragged.empty()) {
-                c.dragging = true;
-                c.dropList = -1;
-                SetCapture(w);
-            }
+            fileDragStart(w, std::vector<std::wstring>(), clPickedFiles(w), false);
         } else if (nm->code == NM_DBLCLK || nm->code == NM_CLICK) {
             // A changelist folds and unfolds (a click on its mark is enough); a file opens.
             const NMITEMACTIVATE* ia = (const NMITEMACTIVATE*)lp;
@@ -6761,8 +7349,7 @@ LRESULT CALLBACK clProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case SCK_ESC:
-            if (c.dragging) clDragEnd(w, false);  // Esc during a drag only ends the drag
-            else scToEditor();
+            scToEditor();
             return 0;
         case SCK_TAB:
         case SCK_FIND: SetFocus(g_clBar.edit); return 0;
@@ -6776,22 +7363,6 @@ LRESULT CALLBACK clProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CONTEXTMENU:
         if (!c.dragging) clMenu(w, scMenuPoint(clTree(w), lp));
         return 0;
-    case WM_MOUSEMOVE:
-        if (c.dragging) {
-            POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            clDragMove(w, pt);
-            return 0;
-        }
-        break;
-    case WM_LBUTTONUP:
-        if (c.dragging) {
-            clDragEnd(w, true);
-            return 0;
-        }
-        break;
-    case WM_CAPTURECHANGED:
-        if (c.dragging) clDragEnd(w, false);
-        break;
     case WM_DESTROY:
         KillTimer(w, 1);
         ++g_clGen;  // what is still being read is no longer wanted
@@ -6984,7 +7555,7 @@ void wsOpen(HWND w) {
     scOpenFiles(w, paths);
 }
 
-// Check Out: p4 edit, into the default changelist.
+// Check Out: p4 edit, into the changelist that is picked.
 void wsCheckOut(HWND w) {
     WsState& s = g_ws;
     std::vector<int> pick;
@@ -6996,9 +7567,13 @@ void wsCheckOut(HWND w) {
         names.push_back(wsLocal(f));
     }
     if (names.empty() || wsTooMany(w, names.size())) return;
-    if (!clRunOn(w, s.tool + L" edit", names, s.cwd)) return;
-    s.extras.push_back({L"edit", L"default"});
+    const std::wstring cl = pickChangelist(
+        w, s.cwd, L"Check out " + (names.size() == 1 ? fileNameOf(names[0]) : std::to_wstring(names.size()) + L" files") + L" into:");
+    if (cl.empty()) return;
+    if (!clRunOn(w, s.tool + L" edit" + p4Into(cl), names, s.cwd)) return;
+    s.extras.push_back({L"edit", cl});
     for (int i : pick) {
+        if (i < 0 || (size_t)i >= s.files.size()) continue;  // (the list was read again meanwhile)
         WsFile& f = s.files[(size_t)i];
         f.flags = (unsigned char)((f.flags | kWsOpened | kWsWritable) & ~(kWsModified | kWsUnchecked));
         f.extra = (int)s.extras.size() - 1;
@@ -7009,7 +7584,7 @@ void wsCheckOut(HWND w) {
 }
 
 // Reconcile: files changed or deleted outside Perforce are opened for edit or
-// delete in the default changelist (p4 reconcile -e -d).
+// delete in the changelist that is picked (p4 reconcile -e -d).
 void wsReconcile(HWND w) {
     WsState& s = g_ws;
     std::vector<int> pick;
@@ -7025,12 +7600,16 @@ void wsReconcile(HWND w) {
         return;
     }
     if (wsTooMany(w, names.size())) return;
-    if (!clRunOn(w, s.tool + L" reconcile -e -d", names, s.cwd)) return;
-    s.extras.push_back({L"edit", L"default"});
+    const std::wstring cl = pickChangelist(
+        w, s.cwd, L"Reconcile " + (names.size() == 1 ? fileNameOf(names[0]) : std::to_wstring(names.size()) + L" files") + L" into:");
+    if (cl.empty()) return;
+    if (!clRunOn(w, s.tool + L" reconcile -e -d" + p4Into(cl), names, s.cwd)) return;
+    s.extras.push_back({L"edit", cl});
     const int asEdit = (int)s.extras.size() - 1;
-    s.extras.push_back({L"delete", L"default"});
+    s.extras.push_back({L"delete", cl});
     const int asDelete = (int)s.extras.size() - 1;
     for (int i : pick) {
+        if (i < 0 || (size_t)i >= s.files.size()) continue;  // (the list was read again meanwhile)
         WsFile& f = s.files[(size_t)i];
         if (f.flags & kWsMissing) {
             f.flags |= kWsOpened;
@@ -7109,7 +7688,7 @@ void wsDrawFile(const DRAWITEMSTRUCT* di) {
     HDC dc = di->hDC;
     const RECT rc = di->rcItem;
     scRowBack(di, g.pal.bg);
-    drawStatusIcon(dc, scIconBox(rc, scPx(8)), wsIcon(f), g.pal);
+    drawFileIcon(dc, scIconBox(rc, scPx(8)), widenUtf8(f.rel), wsIcon(f));
     HGDIOBJ of = SelectObject(dc, g.uiFont);
     SetBkMode(dc, TRANSPARENT);
     const int pad = scPx(8);
@@ -7334,6 +7913,10 @@ LRESULT CALLBACK wsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             }
         } else if (nm->idFrom == IDC_WS_FILES && nm->code == NM_DBLCLK) {
             wsOpen(w);
+        } else if (nm->idFrom == IDC_WS_FILES && nm->code == LVN_BEGINDRAG) {
+            // The selected files can be dropped on a changelist, the editor, the terminal or a folder.
+            if (ListView_GetSelectedCount(nm->hwndFrom) <= kWsActionMax)
+                fileDragStart(w, wsSelectedPaths(w, true), std::vector<std::pair<int, int>>(), false);
         }
         break;
     }
@@ -7546,7 +8129,7 @@ void hiDrawRow(const DRAWITEMSTRUCT* di) {
     scRowBack(di, g.pal.bg);
     const HiCols c = hiCols();
     const int pad = scPx(8);
-    drawStatusIcon(dc, scIconBox(rc, scPx(8)), scActionIcon(r.action, !p4), g.pal);
+    drawFileIcon(dc, scIconBox(rc, scPx(8)), g_hi.path, scActionIcon(r.action, !p4));
     SetBkMode(dc, TRANSPARENT);
     const auto cell = [&](int from, int to, const std::wstring& t, COLORREF col) {
         RECT cr = {rc.left + from, rc.top, std::min((int)rc.right, (int)rc.left + to) - pad, rc.bottom};
@@ -11747,7 +12330,7 @@ HMENU buildMenu() {
     AppendMenuW(theme, MF_STRING, IDM_THEME_DARK, L"&Dark");
     AppendMenuW(view, MF_POPUP, (UINT_PTR)theme, L"The&me");
     g.layoutMenu = CreatePopupMenu();
-    AppendMenuW(g.layoutMenu, MF_STRING, IDM_LAYOUT_SAVE, L"&Save Layout As...");  // filled when it opens
+    AppendMenuW(g.layoutMenu, MF_STRING, IDM_LAYOUTS, L"&Manage Layouts...");  // filled when it opens
     AppendMenuW(view, MF_POPUP, (UINT_PTR)g.layoutMenu, L"La&yout");
     HMENU sc = CreatePopupMenu();
     // This file: compare, look back, go back. Then everything checked out, in one window.
@@ -11789,6 +12372,8 @@ HACCEL buildAccelerators() {
         {FVIRTKEY | FCONTROL, 'S', IDM_SAVE},
         {FVIRTKEY | FCONTROL | FSHIFT, 'S', IDM_SAVEAS},
         {FVIRTKEY | FCONTROL, 'Z', IDM_UNDO},
+        {FVIRTKEY | FALT, VK_BACK, IDM_UNDO},
+        {FVIRTKEY | FALT | FSHIFT, VK_BACK, IDM_REDO},
         {FVIRTKEY | FCONTROL, 'Y', IDM_REDO},
         {FVIRTKEY | FCONTROL | FSHIFT, 'Z', IDM_REDO},
         {FVIRTKEY | FCONTROL, 'X', IDM_CUT},
@@ -11946,6 +12531,12 @@ struct Dock {
     std::vector<std::wstring> savedFloats;
     HWND back = nullptr;                           // fills the editor's window when nothing is docked in it
     bool ready = false;
+    // What the layout last built from text says of each built-in panel: open
+    // (1), closed (0), or nothing (-1: it was saved before this was kept);
+    // and the panels it had in front of their groups.
+    int readOpen[DP_COUNT] = {};
+    std::vector<int> readFront;
+    int openLater = 0;  // source-control panels to open once the file in front is known to source control (bits by panel number)
     std::vector<DockSplit> splits;
     int dragSplit = -1;
 };
@@ -11986,6 +12577,10 @@ void enableOurWindows(HWND from, bool enable) {
 int dockPx(int n) { return MulDiv(n, g.dpi, 96); }
 
 bool panelWanted(const DockPanel* p) { return p->wanted && p->wanted(); }
+
+// Whether a built-in panel is open, as a layout keeps it. (The side view goes
+// by its switch: whether it shows depends on the file in front too.)
+bool dockPanelOpen(int id) { return id == DP_SIDE ? g.sideOn : panelWanted(&D.panels[id]); }
 
 std::vector<DockPanel*> wantedPanels(const DockGroup* gr) {
     std::vector<DockPanel*> v;
@@ -12623,6 +13218,7 @@ void paintGroup(DockGroup* gr) {
     HGDIOBJ of = SelectObject(dc, g.uiFont);
     SetBkMode(dc, TRANSPARENT);
     const int pad = dockPx(12), gap = dockPx(1), xpad = dockPx(4), xw = std::min(dockPx(20), H - dockPx(4));
+    const int fic = dockPx(16), ficGap = dockPx(6);  // a file's icon before its name
     HWND f = GetFocus();
     const bool focused = f && (f == gr->wnd || IsChild(gr->wnd, f));
     // The row is part of the chrome; a line closes it at the bottom, and the tab in front breaks that line.
@@ -12650,7 +13246,7 @@ void paintGroup(DockGroup* gr) {
         SIZE sz = {};
         GetTextExtentPoint32W(dc, titles[(size_t)i].c_str(), (int)titles[(size_t)i].size(), &sz);
         busyTab[(size_t)i] = p->doc && g.term && termBusy((UINT_PTR)p->doc) ? 1 : 0;
-        w[(size_t)i] = std::clamp((int)sz.cx + 2 * pad + xw + (busyTab[(size_t)i] ? dockPx(16) : 0), minW, maxW);
+        w[(size_t)i] = std::clamp((int)sz.cx + 2 * pad + xw + (busyTab[(size_t)i] ? dockPx(16) : 0) + (p->doc ? fic + ficGap : 0), minW, maxW);
         total += w[(size_t)i] + gap;
     }
     int avail = rc.right;
@@ -12696,6 +13292,11 @@ void paintGroup(DockGroup* gr) {
         RECT tr = {r.left + pad, 0, r.right - xpad - xw, H};
         const int iw = dockPx(12), igap = dockPx(5);
         if (busyTab[(size_t)i]) tr.right -= iw + igap;
+        if (p->doc && tr.right - tr.left > fic + ficGap) {  // a file: the icon it has everywhere, with its state in source control
+            const RECT ib = {tr.left, (H - fic) / 2, tr.left + fic, (H - fic) / 2 + fic};
+            drawFileIcon(dc, ib, p->doc->path, docMark(p->doc));
+            tr.left += fic + ficGap;
+        }
         const std::wstring& title = titles[(size_t)i];
         SetTextColor(dc, active ? g.pal.fg : g.pal.faceDim);
         DrawTextW(dc, title.c_str(), (int)title.size(), &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -13793,10 +14394,13 @@ void dockFront(int id) {
 // ---- the layout, kept in the settings
 //
 // A tree is written as text: G(...) is a group with its panels (their
-// numbers; "d" stands for the files, which all open in the first group that
-// has it; "*" marks the tab in front), H[...] and V[...] are splits, side by
-// side or one above the other, each part with its share in front:
-//   H[190:G(0*),590:V[680:G(d),320:G(2*,4,5)],220:G(1*,3)]
+// numbers, each with "+" when it is open and "-" when it is closed; "d" stands
+// for the files, which all open in the first group that has it; "*" marks the
+// tab in front), H[...] and V[...] are splits, side by side or one above the
+// other, each part with its share in front:
+//   H[190:G(0+*),590:V[680:G(d),320:G(2+*,4-,5-)],220:G(1+*,3-)]
+// So a layout is all of it: which panels are open, where each one is, how the
+// space is shared, what floats and where.
 // "tree" is the editor's window; "float0" ... are the floating windows, each
 // with where it is in front ("x y w h|tree").
 
@@ -13817,6 +14421,7 @@ void dockWrite(DockNode* n, std::wstring& out) {
                 out += L'd';
             } else {
                 out += std::to_wstring(p->id);
+                out += dockPanelOpen(p->id) ? L'+' : L'-';
                 if (p == front) out += L'*';
             }
         }
@@ -13851,9 +14456,15 @@ std::unique_ptr<DockNode> dockRead(const wchar_t*& s, HWND host, int depth = 0) 
             } else if (*s >= L'0' && *s <= L'9') {
                 int id = 0;
                 while (*s >= L'0' && *s <= L'9') id = id * 10 + (*s++ - L'0');
+                int open = -1;  // not said
+                if (*s == L'+' || *s == L'-') open = *s++ == L'+' ? 1 : 0;
                 if (id < DP_COUNT && !D.panels[id].group) {
                     attachPanel(&D.panels[id], gr);
-                    if (*s == L'*') gr->active = (int)gr->panels.size() - 1;
+                    D.readOpen[id] = open;
+                    if (*s == L'*') {
+                        gr->active = (int)gr->panels.size() - 1;
+                        D.readFront.push_back(id);
+                    }
                 }
                 if (*s == L'*') s++;
             } else if (*s == L',') {
@@ -13957,11 +14568,16 @@ void saveDock() {
 struct SavedLayout {
     std::wstring name, tree;
     std::vector<std::wstring> floats;
+    // Which files were in each group for files (in the order the groups are
+    // written), as full paths in the order of their tabs; the one in front
+    // has "*" before it. Loading puts the files that are open back there.
+    std::vector<std::vector<std::wstring>> files;
 };
 std::vector<SavedLayout> g_layouts;
 const size_t kLayoutMax = 20;
 
-// One layout is one line in the settings: name;tree;floating window;floating window ...
+// One layout is one line in the settings: name;tree;floating window;... and
+// then, for each group for files, "f|path|path|..." (see SavedLayout::files).
 void saveLayouts() {
     std::wstring p = settingsPath(true);
     if (p.empty()) return;
@@ -13971,6 +14587,11 @@ void saveLayouts() {
     for (size_t i = 0; i < g_layouts.size(); i++) {
         std::wstring v = g_layouts[i].name + L";" + g_layouts[i].tree;
         for (const std::wstring& fl : g_layouts[i].floats) v += L";" + fl;
+        for (const std::vector<std::wstring>& group : g_layouts[i].files) {
+            v += L";f";
+            for (const std::wstring& path : group) v += L"|" + path;
+            if (group.empty()) v += L"|";
+        }
         wchar_t key[16];
         swprintf(key, 16, L"layout%d", (int)i);
         WritePrivateProfileStringW(L"layouts", key, v.c_str(), f);
@@ -13978,7 +14599,7 @@ void saveLayouts() {
 }
 
 void loadDockSettings(const wchar_t* f) {
-    std::vector<wchar_t> buf(8192);
+    std::vector<wchar_t> buf(32760);
     GetPrivateProfileStringW(L"dock", L"tree", L"", buf.data(), (DWORD)buf.size(), f);
     D.savedTree = buf.data();
     D.savedFloats.clear();
@@ -14008,8 +14629,23 @@ void loadDockSettings(const wchar_t* f) {
         SavedLayout l;
         l.name = parts[0];
         l.tree = parts[1];
-        for (size_t k = 2; k < parts.size(); k++)
-            if (!parts[k].empty()) l.floats.push_back(parts[k]);
+        for (size_t k = 2; k < parts.size(); k++) {
+            const std::wstring& part = parts[k];
+            if (part.empty()) continue;
+            if (part.compare(0, 2, L"f|") != 0) {
+                l.floats.push_back(part);
+                continue;
+            }
+            std::vector<std::wstring> group;  // the files of one group
+            size_t at = 2;
+            while (at < part.size()) {
+                size_t e = part.find(L'|', at);
+                if (e == std::wstring::npos) e = part.size();
+                if (e > at) group.push_back(part.substr(at, e - at));
+                at = e + 1;
+            }
+            l.files.push_back(group);
+        }
         g_layouts.push_back(l);
     }
 }
@@ -14020,7 +14656,7 @@ bool dockValidNode(const wchar_t*& s, int depth) {
     if (*s == L'G' && s[1] == L'(') {
         s += 2;
         while (*s && *s != L')') {
-            if (*s != L'd' && *s != L'*' && *s != L',' && !(*s >= L'0' && *s <= L'9')) return false;
+            if (*s != L'd' && *s != L'*' && *s != L',' && *s != L'+' && *s != L'-' && !(*s >= L'0' && *s <= L'9')) return false;
             s++;
         }
         if (*s != L')') return false;
@@ -14057,6 +14693,8 @@ bool dockBuild(const std::wstring& tree, const std::vector<std::wstring>& floats
     D.docGroups.clear();
     D.lastDocs = nullptr;
     D.openIn = nullptr;
+    for (int& o : D.readOpen) o = -1;
+    D.readFront.clear();
     const wchar_t* s = tree.c_str();
     D.main.node = *s ? dockRead(s, g.frame) : nullptr;
     if (!D.main.node) {
@@ -14069,7 +14707,7 @@ bool dockBuild(const std::wstring& tree, const std::vector<std::wstring>& floats
     for (const std::wstring& fl : floats) {
         int x = 0, y = 0, w = 0, h = 0;
         const size_t bar = fl.find(L'|');
-        if (bar == std::wstring::npos || swscanf(fl.c_str(), L"%d %d %d %d", &x, &y, &w, &h) != 4) continue;
+        if (bar == std::wstring::npos || swscanf_s(fl.c_str(), L"%d %d %d %d", &x, &y, &w, &h) != 4) continue;
         RECT r = {x, y, x + std::max(260, w), y + std::max(160, h)};
         // Back on screen if the monitor it was on is gone.
         if (!MonitorFromRect(&r, MONITOR_DEFAULTTONULL)) OffsetRect(&r, 100 - x, 100 - y);
@@ -14259,12 +14897,115 @@ void dockRestoreDone() {
     D.noted = dockSignature();
 }
 
+// Which files are in which group for files right now, for a layout saved under a name (see SavedLayout::files).
+void layoutCaptureFiles(std::vector<std::vector<std::wstring>>& out) {
+    out.clear();
+    for (DockGroup* gr : fileGroups()) {
+        std::vector<std::wstring> group;
+        DockPanel* front = activePanel(gr);
+        for (DockPanel* p : gr->panels) {
+            if (!p->doc || p->doc->path.empty()) continue;
+            if (p->doc->path.find_first_of(L";|") != std::wstring::npos) continue;  // (what the line in the settings is split at)
+            group.push_back((p == front ? L"*" : L"") + p->doc->path);
+        }
+        out.push_back(group);
+    }
+}
+
+// ---- which panels are open is part of a layout
+//
+// The text of a layout says of every built-in panel whether it is open ("+")
+// or closed ("-"), and dockRead keeps that in D.readOpen. Once the layout is
+// built, the panels are opened and closed to match. The source-control panels
+// need to know the file in front: when source control has not answered for it
+// yet (always so as the program starts), they are opened when it has.
+
+// Puts the panels a layout had in front of their groups in front again
+// (opening a panel brings it to the front of its group).
+void dockRefront() {
+    for (int id : D.readFront) {
+        if (id < 0 || id >= DP_COUNT) continue;
+        DockPanel* p = &D.panels[id];
+        DockGroup* gr = p->group;
+        if (!gr || !panelWanted(p)) continue;
+        if (g.d && g.d->panel && g.d->panel->group == gr) continue;  // the file being edited stays in front of its group
+        for (size_t i = 0; i < gr->panels.size(); i++)
+            if (gr->panels[i] == p) gr->active = (int)i;
+    }
+    layoutFrame();
+}
+
+// Opens the source-control panels in `mask` (bits by panel number) for the file in front, if it is under source control.
+void dockOpenScPanels(int mask) {
+    if (!g.d || g.d->path.empty() || g.d->vcs.kind == VcsKind::None || g.d->vcs.toolMissing) return;
+    if ((mask & (1 << DP_CHANGES)) && !g_clWnd) cmdChangelistFiles();
+    if ((mask & (1 << DP_WORKSPACE)) && !g_wsWnd) cmdWorkspaceFiles();
+    if ((mask & (1 << DP_HISTORY)) && !g_hiWnd && g.d->vcs.tracked) cmdHistory();  // (a file without history would only bring a message)
+}
+
+// The layout that was just built: its panels are opened and closed as it says.
+// `starting`: the program is starting (source control has not been asked yet).
+void dockApplyOpen(bool starting) {
+    if (!D.ready) return;
+    HWND keys = GetFocus();
+    int later = 0;
+    for (int id = 0; id < DP_COUNT; id++) {
+        const int want = D.readOpen[id];
+        if (want < 0 || (want != 0) == dockPanelOpen(id)) continue;  // not said, or so already
+        const bool open = want != 0;
+        switch (id) {
+        case DP_FOLDER: toggleFolderView(); break;
+        case DP_SCRIPTS: toggleScripts(); break;
+        case DP_SIDE:
+            g.sideOn = open;
+            layoutFrame();
+            updateSidePane();
+            break;
+        case DP_TERMINAL:
+            if (open && !g.term) {
+                g.term = termCreate(g.frame, g.inst);
+                termSetStyle(g.font, g.uiFont, g.cw, g.ch, 0, g.pal);
+            }
+            g.termOn = open;
+            layoutFrame();
+            if (open) termFollowFile();
+            break;
+        default:  // the source-control panels
+            if (open) later |= 1 << id;
+            else if (D.panels[id].close) D.panels[id].close();
+            break;
+        }
+    }
+    D.openLater = 0;
+    if (later) {
+        if (starting || (g.d && g.d->vcsPending)) D.openLater = later;  // see dockOpenLater
+        else dockOpenScPanels(later);
+    }
+    dockRefront();
+    if (g.view) refresh(false);
+    if (keys && IsWindow(keys) && IsWindowVisible(keys) && GetFocus() != keys) SetFocus(keys);
+}
+
+// (After every answer from source control.) The panels that waited for the file in front to be known are opened.
+void dockOpenLater() {
+    if (!D.openLater || !D.ready || D.restoring || !g.d || g.d->vcsPending) return;
+    const int mask = D.openLater;
+    D.openLater = 0;  // first: opening them waits for git / p4, and more answers arrive meanwhile
+    HWND keys = GetFocus();
+    dockOpenScPanels(mask);
+    dockRefront();
+    if (keys && IsWindow(keys) && IsWindowVisible(keys) && GetFocus() != keys) SetFocus(keys);
+}
+
 // Takes the layout in use apart and builds another from text, with the same
-// panels and files in it. The files of the first group that holds files go to
+// files in it, and its panels open or closed as it says. The files of the first group that holds files go to
 // the first such group of the new layout, those of the second to the second,
 // and so on (to the last one when the new layout has fewer). False when the
 // text is not a layout; nothing changes then.
-bool dockApply(const std::wstring& tree, const std::vector<std::wstring>& floats) {
+// `files`, when given (a layout saved under a name): where each file was; the
+// ones that are open go back to their group, in the order they had.
+bool dockApply(const std::wstring& tree, const std::vector<std::wstring>& floats,
+               const std::vector<std::vector<std::wstring>>* files = nullptr) {
     if (!D.ready || D.restoring || g_dd.active || !dockValid(tree)) return false;
     const bool hadKeys = GetFocus() && GetFocus() == g.view;
     const std::vector<DocState*> docs = dockTabOrder();  // as they are on screen: they keep that order
@@ -14283,18 +15024,44 @@ bool dockApply(const std::wstring& tree, const std::vector<std::wstring>& floats
     D.restoring = true;  // from here until the files are in: nothing is saved, no group goes for being empty
     if (!dockBuild(tree, floats)) dockBuild(kDefaultTree, std::vector<std::wstring>());
     dockFinishBuild();
-    for (size_t i = 0; i < docs.size(); i++) {
-        DocState* d = docs[i];
-        if (!d->panel) continue;
-        D.openIn = D.docGroups.empty() ? nullptr : D.docGroups[std::min((size_t)ord[i], D.docGroups.size() - 1)];
-        attachPanel(d->panel, docGroupFor());
+    // Which files go into which of the new groups for files: first the ones
+    // the layout knows, where and in the order it had them; then the others,
+    // by the number of the group they were in.
+    const size_t groups = std::max<size_t>(1, D.docGroups.size());
+    std::vector<std::vector<DocState*>> into(groups);
+    std::vector<char> placed(docs.size(), 0);
+    std::vector<DocState*> savedFronts;
+    if (files) {
+        for (size_t gi = 0; gi < files->size(); gi++)
+            for (const std::wstring& entry : (*files)[gi]) {
+                const bool front = !entry.empty() && entry[0] == L'*';
+                const std::wstring path = front ? entry.substr(1) : entry;
+                for (size_t i = 0; i < docs.size(); i++) {
+                    if (placed[i] || !docs[i]->panel || docs[i]->path.empty() || _wcsicmp(docs[i]->path.c_str(), path.c_str()) != 0) continue;
+                    placed[i] = 1;
+                    into[std::min(gi, groups - 1)].push_back(docs[i]);
+                    if (front) savedFronts.push_back(docs[i]);
+                    break;
+                }
+            }
     }
+    for (size_t i = 0; i < docs.size(); i++)
+        if (!placed[i] && docs[i]->panel) into[std::min((size_t)ord[i], groups - 1)].push_back(docs[i]);
+    for (size_t gi = 0; gi < groups; gi++)
+        for (DocState* d : into[gi]) {
+            D.openIn = gi < D.docGroups.size() ? D.docGroups[gi] : nullptr;
+            attachPanel(d->panel, docGroupFor());
+        }
     D.openIn = nullptr;
     for (DocState* d : fronts) docToFront(d);
+    for (DocState* d : savedFronts) docToFront(d);  // (as the layout had them, where it says)
     dockSettle();
     D.restoring = false;
     if (g.d) docCurrent(nullptr);  // the file being edited is in front of its group
     layoutFrame();
+    dockApplyOpen(false);  // the panels it has open are opened, the others closed
+    // Asked for from a dialog of ours (the Layouts window): the floating windows made just now wait like the others.
+    if (!IsWindowEnabled(g.frame)) enableOurWindows(g.frame, false);
     if (hadKeys) docFocus();
     else if (!GetFocus()) SetFocus(g.view);
     dockNoteChange();
@@ -14310,62 +15077,67 @@ std::wstring menuSafe(const std::wstring& s) {
     return out;
 }
 
-// View > Layout, filled each time it opens: save, the saved ones (a click loads), delete, reset.
+// View > Layout, filled each time it opens: the saved layouts (a click loads
+// one), and the window where they are saved, renamed and deleted.
 void rebuildLayoutMenu() {
     HMENU m = g.layoutMenu;
     if (!m) return;
     themeReleasePopup(m);
     while (GetMenuItemCount(m) > 0) DeleteMenu(m, 0, MF_BYPOSITION);
-    AppendMenuW(m, MF_STRING, IDM_LAYOUT_SAVE, L"&Save Layout As...");
-    if (!g_layouts.empty()) {
-        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        HMENU del = CreatePopupMenu();
-        for (size_t i = 0; i < g_layouts.size(); i++) {
-            const std::wstring name = menuSafe(g_layouts[i].name);
-            AppendMenuW(m, MF_STRING, IDM_LAYOUT0 + (UINT)i, ((i < 9 ? L"&" + std::to_wstring(i + 1) : std::to_wstring(i + 1)) + L"  " + name).c_str());
-            AppendMenuW(del, MF_STRING, IDM_LAYOUT_DEL0 + (UINT)i, name.c_str());
-        }
-        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(m, MF_POPUP, (UINT_PTR)del, L"&Delete Layout");
+    for (size_t i = 0; i < g_layouts.size(); i++) {
+        const std::wstring name = menuSafe(g_layouts[i].name);
+        AppendMenuW(m, MF_STRING, IDM_LAYOUT0 + (UINT)i, ((i < 9 ? L"&" + std::to_wstring(i + 1) : std::to_wstring(i + 1)) + L"  " + name).c_str());
     }
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, IDM_LAYOUT_RESET, L"&Reset to Default");
+    if (!g_layouts.empty()) AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_LAYOUTS, L"&Manage Layouts...");
     themeOwnerDrawPopup(m);
     themePopupColors(m, g.pal);
 }
 
-// Save Layout As: the layout in use under a name; an existing name is replaced after a question.
-void cmdLayoutSave() {
-    std::wstring name = L"Layout " + std::to_wstring(g_layouts.size() + 1);
-    if (!inputBox(g.frame, L"Save Layout", L"Name:", name)) return;
+// A name for a layout: one line, no ";" (a layout is one line in the settings, its parts split at ";").
+void layoutCleanName(std::wstring& name) {
     for (wchar_t& c : name)
-        if (c == L';' || c < 32) c = L' ';  // (a layout is one line in the settings, its parts split at ";")
+        if (c == L';' || c < 32) c = L' ';
     while (!name.empty() && name.back() == L' ') name.pop_back();
     while (!name.empty() && name.front() == L' ') name.erase(0, 1);
-    if (name.empty()) return;
+}
+
+// Save As: the layout in use (which panels are open, where everything is,
+// the floating windows) under a name; an existing name is replaced after a
+// question. Returns which layout that is, -1 when nothing was saved.
+int layoutSaveAs(HWND owner) {
+    std::wstring name = L"Layout " + std::to_wstring(g_layouts.size() + 1);
+    if (!inputBox(owner, L"Save Layout", L"Name:", name)) return -1;
+    layoutCleanName(name);
+    if (name.empty()) return -1;
     SavedLayout l;
     l.name = name;
     dockCapture(l.tree, l.floats);
-    for (SavedLayout& old : g_layouts)
-        if (lstrcmpiW(old.name.c_str(), name.c_str()) == 0) {
-            if (msgBox(g.frame, (L"Replace the layout \"" + old.name + L"\"?").c_str(), kAppName, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
-            old = l;
+    layoutCaptureFiles(l.files);
+    for (size_t i = 0; i < g_layouts.size(); i++)
+        if (lstrcmpiW(g_layouts[i].name.c_str(), name.c_str()) == 0) {
+            if (msgBox(owner, (L"Replace the layout \"" + g_layouts[i].name + L"\"?").c_str(), kAppName, MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
+                return -1;
+            g_layouts[i] = l;
             saveLayouts();
-            return;
+            return (int)i;
         }
     if (g_layouts.size() >= kLayoutMax) {
-        msgBox(g.frame, (L"There are " + std::to_wstring(kLayoutMax) + L" saved layouts already. Delete one first (View > Layout > Delete Layout).").c_str(),
-               kAppName, MB_OK | MB_ICONINFORMATION);
-        return;
+        msgBox(owner, (L"There are " + std::to_wstring(kLayoutMax) + L" saved layouts already. Delete one first.").c_str(), kAppName,
+               MB_OK | MB_ICONINFORMATION);
+        return -1;
     }
     g_layouts.push_back(l);
     saveLayouts();
+    return (int)g_layouts.size() - 1;
 }
+
+void cmdLayoutSave() { layoutSaveAs(g.frame); }
 
 void cmdLayoutLoad(size_t i) {
     if (i >= g_layouts.size()) return;
     const SavedLayout l = g_layouts[i];  // (a copy: applying it may run messages)
-    if (!dockApply(l.tree, l.floats))
+    if (!dockApply(l.tree, l.floats, &l.files))
         msgBox(g.frame, (L"The layout \"" + l.name + L"\" could not be applied.").c_str(), kAppName, MB_OK | MB_ICONWARNING);
 }
 
@@ -14377,6 +15149,154 @@ void cmdLayoutDelete(size_t i) {
 }
 
 void cmdLayoutReset() { dockApply(kDefaultTree, std::vector<std::wstring>()); }
+
+// ---- the Layouts window (View > Layout > Manage Layouts)
+//
+// The saved layouts in a list, and what can be done with them: Load puts the
+// selected one in use (the window stays, so several can be tried), Save
+// keeps the layout in use in the selected one, Save As New under a new name.
+
+// What a saved layout holds, for its row: how many panels it opens, how many windows float.
+std::wstring layoutSummary(const SavedLayout& l) {
+    int open = 0;
+    bool known = false;
+    const auto count = [&](const std::wstring& t, size_t from) {
+        for (size_t i = from; i < t.size(); i++) {
+            if (t[i] == L'+') open++;
+            if (t[i] == L'+' || t[i] == L'-') known = true;
+        }
+    };
+    count(l.tree, 0);
+    for (const std::wstring& f : l.floats) {
+        const size_t bar = f.find(L'|');  // (before it: where the window is, which may have a minus)
+        if (bar != std::wstring::npos) count(f, bar + 1);
+    }
+    std::wstring s = known ? std::to_wstring(open) + (open == 1 ? L" panel open" : L" panels open") : std::wstring(L"places only");
+    if (!l.floats.empty()) s += L", " + std::to_wstring(l.floats.size()) + L" floating";
+    return s;
+}
+
+// Load, Save, Rename and Delete need a layout to be selected.
+void layoutsButtons(HWND dlg) {
+    const bool has = SendDlgItemMessageW(dlg, IDC_LAY_LIST, LB_GETCURSEL, 0, 0) != LB_ERR;
+    for (int id : {IDC_LAY_LOAD, IDC_LAY_SAVE, IDC_LAY_RENAME, IDC_LAY_DELETE}) EnableWindow(GetDlgItem(dlg, id), has);
+}
+
+void layoutsFill(HWND dlg, int sel) {
+    HWND lb = GetDlgItem(dlg, IDC_LAY_LIST);
+    SendMessageW(lb, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+    for (const SavedLayout& l : g_layouts) SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)l.name.c_str());
+    if (!g_layouts.empty()) SendMessageW(lb, LB_SETCURSEL, (WPARAM)std::clamp(sel, 0, (int)g_layouts.size() - 1), 0);
+    SendMessageW(lb, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(lb, nullptr, TRUE);
+    layoutsButtons(dlg);
+}
+
+INT_PTR CALLBACK layoutsProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_MEASUREITEM) {  // (asked while the list is being made, before WM_INITDIALOG)
+        ((MEASUREITEMSTRUCT*)lp)->itemHeight = (UINT)scRowH();
+        return TRUE;
+    }
+    if (msg == WM_DRAWITEM && ((const DRAWITEMSTRUCT*)lp)->CtlType == ODT_LISTBOX) {
+        const DRAWITEMSTRUCT* di = (const DRAWITEMSTRUCT*)lp;
+        HDC dc = di->hDC;
+        const RECT rc = di->rcItem;
+        fillRect(dc, rc.left, rc.top, rc.right, rc.bottom, (di->itemState & ODS_SELECTED) ? g.pal.selection : g.pal.bg);
+        if (di->itemID >= g_layouts.size()) return TRUE;
+        const SavedLayout& l = g_layouts[di->itemID];
+        HGDIOBJ of = SelectObject(dc, g.uiFont);
+        SetBkMode(dc, TRANSPARENT);
+        RECT r = {rc.left + scPx(8), rc.top, rc.right - scPx(8), rc.bottom};
+        r.right -= scText(dc, r, layoutSummary(l), g.pal.dim, DT_RIGHT) + scPx(12);
+        scText(dc, r, l.name, g.pal.fg);
+        SelectObject(dc, of);
+        return TRUE;
+    }
+    if (INT_PTR br = dialogTheme(dlg, msg, wp, lp)) return br;
+    switch (msg) {
+    case WM_INITDIALOG:
+        layoutsFill(dlg, 0);
+        return TRUE;
+    case WM_COMMAND: {
+        HWND lb = GetDlgItem(dlg, IDC_LAY_LIST);
+        const int at = (int)SendMessageW(lb, LB_GETCURSEL, 0, 0);
+        const bool has = at >= 0 && at < (int)g_layouts.size();
+        UINT id = LOWORD(wp);
+        if (id == IDC_LAY_LIST) {
+            if (HIWORD(wp) == LBN_SELCHANGE) layoutsButtons(dlg);
+            if (HIWORD(wp) != LBN_DBLCLK) return TRUE;
+            id = IDC_LAY_LOAD;  // a double click loads
+        }
+        switch (id) {
+        case IDOK:
+        case IDC_LAY_LOAD: {
+            if (!has) return TRUE;
+            const SavedLayout l = g_layouts[(size_t)at];  // (a copy: applying it may run messages)
+            if (!dockApply(l.tree, l.floats, &l.files))
+                msgBox(dlg, (L"The layout \"" + l.name + L"\" could not be applied.").c_str(), kAppName, MB_OK | MB_ICONWARNING);
+            SetActiveWindow(dlg);  // the windows were made anew: this one stays in front, with the keys
+            SetFocus(lb);
+            return TRUE;
+        }
+        case IDC_LAY_SAVE: {
+            if (!has) return TRUE;
+            const std::wstring q = L"Save the layout in use as \"" + g_layouts[(size_t)at].name + L"\"?\n\nWhat it held is replaced.";
+            if (msgBox(dlg, q.c_str(), kAppName, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return TRUE;
+            dockCapture(g_layouts[(size_t)at].tree, g_layouts[(size_t)at].floats);
+            layoutCaptureFiles(g_layouts[(size_t)at].files);
+            saveLayouts();
+            layoutsFill(dlg, at);
+            return TRUE;
+        }
+        case IDC_LAY_SAVEAS: {
+            const int i = layoutSaveAs(dlg);
+            if (i >= 0) layoutsFill(dlg, i);
+            SetFocus(lb);
+            return TRUE;
+        }
+        case IDC_LAY_RENAME: {
+            if (!has) return TRUE;
+            std::wstring name = g_layouts[(size_t)at].name;
+            if (!inputBox(dlg, L"Rename Layout", L"Name:", name)) return TRUE;
+            layoutCleanName(name);
+            if (name.empty()) return TRUE;
+            for (size_t i = 0; i < g_layouts.size(); i++)
+                if ((int)i != at && lstrcmpiW(g_layouts[i].name.c_str(), name.c_str()) == 0) {
+                    msgBox(dlg, (L"There is a layout called \"" + g_layouts[i].name + L"\" already.").c_str(), kAppName, MB_OK | MB_ICONINFORMATION);
+                    return TRUE;
+                }
+            g_layouts[(size_t)at].name = name;
+            saveLayouts();
+            layoutsFill(dlg, at);
+            return TRUE;
+        }
+        case IDC_LAY_DELETE: {
+            if (!has) return TRUE;
+            if (msgBox(dlg, (L"Delete the layout \"" + g_layouts[(size_t)at].name + L"\"?").c_str(), kAppName, MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
+                return TRUE;
+            g_layouts.erase(g_layouts.begin() + (std::ptrdiff_t)at);
+            saveLayouts();
+            layoutsFill(dlg, at);
+            SetFocus(lb);  // (the button may be disabled now)
+            return TRUE;
+        }
+        case IDC_LAY_RESET:
+            dockApply(kDefaultTree, std::vector<std::wstring>());
+            SetActiveWindow(dlg);
+            SetFocus(lb);
+            return TRUE;
+        case IDCANCEL:
+            EndDialog(dlg, 0);
+            return TRUE;
+        }
+        break;
+    }
+    }
+    return FALSE;
+}
+
+void cmdLayouts() { DialogBoxParamW(g.inst, MAKEINTRESOURCEW(IDD_LAYOUTS), g.frame, layoutsProc, 0); }
 
 void dockTheme() {
     for (auto& r : D.floats)
@@ -15194,6 +16114,19 @@ bool shellMenuMessage(UINT msg, WPARAM wp, LPARAM lp, LRESULT& out) {
 
 LRESULT onFolderNotify(NMHDR* h) {
     switch (h->code) {
+    case NM_CUSTOMDRAW: {  // a file's state in source control, over its icon
+        const size_t n = (size_t)((const NMTVCUSTOMDRAW*)h)->nmcd.lItemlParam;
+        const bool file = ((const NMTVCUSTOMDRAW*)h)->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT && n < g_fv.nodes.size() && g_fv.nodes[n].kind == 0;
+        return treeMarksDraw(g_fv.tree, h, file ? g_fv.nodes[n].path : std::wstring());
+    }
+    case TVN_BEGINDRAGW: {  // a file (or a folder) is picked up: see fileDragRun for where it can go
+        const auto* nm = (const NMTREEVIEWW*)h;
+        const size_t n = (size_t)nm->itemNew.lParam;
+        if (n < g_fv.nodes.size() && g_fv.nodes[n].kind != 2 && !g_fv.nodes[n].path.empty())
+            fileDragStart(g_fv.tree, std::vector<std::wstring>(1, g_fv.nodes[n].path), std::vector<std::pair<int, int>>(),
+                          g_fv.nodes[n].kind == 1);
+        return 0;
+    }
     case TVN_ITEMEXPANDINGW: {
         auto* nm = (NMTREEVIEWW*)h;
         const size_t n = (size_t)nm->itemNew.lParam;
@@ -16592,6 +17525,17 @@ void scriptsRefresh(bool force) {
 }
 
 LRESULT onScriptsNotify(NMHDR* h) {
+    if (h->code == NM_CUSTOMDRAW) {  // a script's state in source control, over its icon
+        const LPARAM n = ((const NMTVCUSTOMDRAW*)h)->nmcd.lItemlParam;
+        const bool file = ((const NMTVCUSTOMDRAW*)h)->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT && n >= 0 && (size_t)n < g_scripts.paths.size();
+        return treeMarksDraw(g_scripts.tree, h, file ? g_scripts.paths[(size_t)n] : std::wstring());
+    }
+    if (h->code == TVN_BEGINDRAGW) {  // a script is picked up: it can be dropped on the editor, the terminal, a changelist
+        const LPARAM n = ((const NMTREEVIEWW*)h)->itemNew.lParam;
+        if (n >= 0 && (size_t)n < g_scripts.paths.size())
+            fileDragStart(g_scripts.tree, std::vector<std::wstring>(1, g_scripts.paths[(size_t)n]), std::vector<std::pair<int, int>>(), false);
+        return 0;
+    }
     if (h->code == TVN_GETINFOTIPW) {  // the full path of the script under the mouse
         auto* tip = (NMTVGETINFOTIPW*)h;
         if (tip->lParam >= 0 && (size_t)tip->lParam < g_scripts.paths.size() && tip->pszText && tip->cchTextMax > 0)
@@ -16831,6 +17775,346 @@ void switchHeaderSource() {
 // What can still be done during a wait: editing, finding, the view.
 bool allowedWhileBusy(int id) {
     return (id >= IDM_UNDO && id < IDM_SWITCHHEADER) || (id >= IDM_WRAP && id < 1300) || id == IDM_ABOUT;
+}
+
+// ====================================================================== dragging files between the panels
+//
+// A file can be picked up wherever files are listed (the folder view,
+// Changelists, Workspace Files, the scripts) and dropped wherever one is
+// expected:
+//   a changelist          it goes into it: checked out, added, or moved from the
+//                         changelist it was in (Git: staged)
+//   a file, or its tabs   it opens there
+//   the terminal          its path is typed at the prompt
+//   a folder of the folder view   it moves there, after a question
+// The cursor says no everywhere else. Esc, or the right button, calls it off.
+// The drag is a loop of its own (fileDragRun), started by a posted message:
+// by then the list the drag began in has finished with the mouse.
+
+enum FdTarget { FDROP_NONE, FDROP_CHANGELIST, FDROP_EDITOR, FDROP_TERMINAL, FDROP_FOLDER };
+
+struct FileDrag {
+    bool waiting = false, on = false;
+    HWND from = nullptr;
+    std::vector<std::wstring> paths;           // on disk
+    std::vector<std::pair<int, int>> clFiles;  // from Changelists: (list, file); where they are on disk is asked only when needed
+    bool folder = false;                       // a folder is dragged, not files
+    int target = FDROP_NONE;                      // what is under the mouse
+    int list = -1;                             // FDROP_CHANGELIST: which
+    DockGroup* group = nullptr;                // FDROP_EDITOR: the group of files there (null: where files open anyway)
+    HTREEITEM item = nullptr;                  // FDROP_FOLDER: its row in the folder view
+    std::wstring dest;                         // FDROP_FOLDER: the folder
+};
+FileDrag g_fd;
+const UINT WM_APP_FILEDRAG = WM_APP + 65;
+
+bool fileDragging() { return g_fd.on; }
+
+// A list calls this when files in it start being dragged.
+void fileDragStart(HWND from, const std::vector<std::wstring>& paths, const std::vector<std::pair<int, int>>& clFiles, bool folder) {
+    if (g_fd.waiting || g_fd.on || busy() || (paths.empty() && clFiles.empty())) return;
+    g_fd = FileDrag();
+    g_fd.waiting = true;
+    g_fd.from = from;
+    g_fd.paths = paths;
+    g_fd.clFiles = clFiles;
+    g_fd.folder = folder;
+    if (!clFiles.empty()) {  // the Changelists panel keeps its rows as they are until the drag is over
+        g_cl.dragging = true;
+        g_cl.dragged = clFiles;
+        g_cl.dropList = -1;
+    }
+    if (!PostMessageW(g.frame, WM_APP_FILEDRAG, 0, 0)) {
+        g_fd = FileDrag();
+        g_cl.dragging = false;
+        g_cl.dragged.clear();
+    }
+}
+
+// The group a window belongs to (itself, or one of its parents).
+DockGroup* fdGroupOf(HWND w) {
+    const std::vector<DockGroup*> all = allGroups();
+    for (; w; w = GetParent(w))
+        for (DockGroup* gr : all)
+            if (gr->wnd == w) return gr;
+    return nullptr;
+}
+
+bool fdGroupHasFiles(const DockGroup* gr) {
+    for (const DockPanel* p : gr->panels)
+        if (p->doc) return true;
+    return false;
+}
+
+// The folder a drop at this point of the folder view would go into: the one
+// under the mouse, or the one that holds the file under it.
+HTREEITEM fdFolderAt(POINT screen, std::wstring& path) {
+    if (!g_fv.tree || g_fv.proj || g_fv.searching) return nullptr;  // (a project's list and search results are not folders on disk)
+    TVHITTESTINFO ht = {};
+    ht.pt = screen;
+    ScreenToClient(g_fv.tree, &ht.pt);
+    HTREEITEM item = TreeView_HitTest(g_fv.tree, &ht);
+    if (!item || !(ht.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT | TVHT_ONITEMINDENT | TVHT_ONITEMBUTTON))) return nullptr;
+    size_t n = fvNodeOf(item);
+    if (n < g_fv.nodes.size() && g_fv.nodes[n].kind == 0) {
+        item = TreeView_GetParent(g_fv.tree, item);
+        if (!item) return nullptr;
+        n = fvNodeOf(item);
+    }
+    if (n >= g_fv.nodes.size() || g_fv.nodes[n].kind != 1 || g_fv.nodes[n].path.empty()) return nullptr;
+    path = g_fv.nodes[n].path;
+    return item;
+}
+
+// Whether any of the dragged files is not in `folder` already.
+bool fdCanMoveTo(const std::wstring& folder) {
+    const FileDrag& d = g_fd;
+    if (!d.clFiles.empty()) return true;  // where they are is not known yet
+    for (const std::wstring& p : d.paths)
+        if (_wcsicmp(dirOf(p).c_str(), folder.c_str()) != 0) return true;
+    return false;
+}
+
+// The mouse moved: what is under it, and the signs of where the files would land.
+void fdOver(POINT scr) {
+    FileDrag& d = g_fd;
+    int target = FDROP_NONE, list = -1;
+    DockGroup* group = nullptr;
+    HTREEITEM item = nullptr;
+    std::wstring dest;
+    HWND w = WindowFromPoint(scr);
+    if (w && GetWindowThreadProcessId(w, nullptr) != GetCurrentThreadId()) w = nullptr;  // not ours
+    if (w) {
+        if (g_clWnd && (w == g_clWnd || IsChild(g_clWnd, w))) {
+            if (!d.folder) list = clListAt(g_clWnd, scr);
+            if (list >= 0 && clCanDrop(list)) target = FDROP_CHANGELIST;
+            else list = -1;
+        } else if (g.term && (w == g.term || IsChild(g.term, w))) {
+            if (termRunning()) target = FDROP_TERMINAL;
+        } else if (g_fv.tree && w == g_fv.tree) {
+            if (!d.folder) item = fdFolderAt(scr, dest);
+            if (item && fdCanMoveTo(dest)) target = FDROP_FOLDER;
+            else item = nullptr;
+        } else if (!d.folder) {
+            group = fdGroupOf(w);
+            if (group && !fdGroupHasFiles(group)) group = nullptr;
+            if (group || w == D.back || isDocView(w)) target = FDROP_EDITOR;
+        }
+    }
+    if (g_clWnd) clDropMark(g_clWnd, list);
+    if (g_fv.tree && item != d.item) TreeView_SelectDropTarget(g_fv.tree, item);
+    d.target = target;
+    d.list = list;
+    d.group = group;
+    d.item = item;
+    d.dest = dest;
+    SetCursor(LoadCursorW(nullptr, target == FDROP_NONE ? IDC_NO : IDC_ARROW));
+}
+
+// Where the dragged files are on disk.
+std::vector<std::wstring> fdPaths(const FileDrag& d) {
+    if (d.clFiles.empty() || !g_clWnd) return d.paths;
+    std::vector<std::pair<int, int>> ok;  // (the lists as they are now)
+    for (const auto& f : d.clFiles)
+        if (f.first >= 0 && f.first < (int)g_cl.lists.size() && f.second >= 0 &&
+            f.second < (int)g_cl.lists[(size_t)f.first].files.size())
+            ok.push_back(f);
+    const ClBusy busy;
+    return clLocalPaths(ok);
+}
+
+// Files into a folder of the folder view. Perforce's files are moved by
+// Perforce (checked out first, into a changelist that is asked for), so the
+// depot follows; the others are moved on disk.
+void fdMoveFiles(const std::wstring& folder, const std::vector<std::wstring>& from) {
+    std::vector<std::pair<std::wstring, std::wstring>> moves;
+    std::wstring taken;
+    for (const std::wstring& p : from) {
+        const DWORD a = GetFileAttributesW(p.c_str());
+        if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (_wcsicmp(dirOf(p).c_str(), folder.c_str()) == 0) continue;  // there already
+        const std::wstring to = folder + L"\\" + fileNameOf(p);
+        if (GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            taken += L"\n" + fileNameOf(p);
+            continue;
+        }
+        moves.push_back({p, to});
+    }
+    if (!taken.empty())
+        msgBox(g.frame, (L"There is a file of the same name in\n" + folder + L"\n\nNot moved:" + taken).c_str(), kAppName,
+               MB_OK | MB_ICONINFORMATION);
+    if (moves.empty()) return;
+    const std::wstring what = moves.size() == 1 ? fileNameOf(moves[0].first) : std::to_wstring(moves.size()) + L" files";
+    if (msgBox(g.frame, (L"Move " + what + L" to\n" + folder + L"?").c_str(), kAppName, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+
+    // Which of them are Perforce's, and whether those are checked out.
+    std::vector<int> state(moves.size(), 0);  // 0: just a file; 1: Perforce's, not open; 2: Perforce's, open
+    // (Where that is not known yet, Perforce is asked: it knows its own.)
+    const int kind = marksKindOf(moves[0].first);
+    const bool p4 = kind == 2 || (kind < 0 && vcsConnection().only != VcsKind::Git && !findP4().empty());
+    const std::wstring cwd = dirOf(moves[0].first);
+    if (p4) {
+        for (size_t i = 0; i < moves.size(); i += 40) {
+            std::wstring cmd = p4Cmd() + L" -ztag fstat";
+            for (size_t k = i; k < moves.size() && k < i + 40; k++) cmd += L" " + quoted(moves[k].first);
+            const RunResult r = runAwait(cmd, cwd, 30000, false, 4u << 20);
+            if (!r.started || r.timedOut) {
+                msgBox(g.frame, L"Perforce did not answer: nothing was moved.", kAppName, MB_OK | MB_ICONERROR);
+                return;
+            }
+            for (const ZRec& rec : ztagRecords(r.out)) {
+                const std::wstring local = markKey(widenUtf8(zget(rec, "clientFile")));
+                const int st = !zget(rec, "action").empty() ? 2 : !zget(rec, "haveRev").empty() ? 1 : 0;
+                for (size_t k = i; k < moves.size() && k < i + 40; k++)
+                    if (markKey(moves[k].first) == local) state[k] = st;
+            }
+        }
+    }
+    std::wstring change;
+    for (size_t i = 0; i < moves.size(); i++)
+        if (state[i] == 1 && change.empty()) {
+            change = pickChangelist(g.frame, cwd, L"Check out " + what + L" (to move) into:");
+            if (change.empty()) return;
+        }
+    std::wstring failed;
+    std::wstring shown;
+    for (size_t i = 0; i < moves.size(); i++) {
+        const std::wstring& a = moves[i].first;
+        const std::wstring& b = moves[i].second;
+        bool ok = false;
+        if (state[i] == 0) {
+            ok = MoveFileExW(a.c_str(), b.c_str(), MOVEFILE_COPY_ALLOWED) != 0;
+            if (!ok) failed += L"\n" + fileNameOf(a);
+        } else {
+            ok = (state[i] == 2 || clRun(g.frame, p4Cmd() + L" edit" + p4Into(change) + L" " + quoted(a), cwd)) &&
+                 clRun(g.frame, p4Cmd() + L" move " + quoted(a) + L" " + quoted(b), cwd);
+            if (!ok) break;  // (Perforce said why)
+        }
+        if (ok && shown.empty()) shown = b;
+    }
+    if (!failed.empty()) msgBox(g.frame, (L"Could not move:" + failed).c_str(), kAppName, MB_OK | MB_ICONWARNING);
+    // The folder view shows where they are now; the tabs and the panels take a fresh look.
+    if (g_fv.tree && !g_fv.proj && !g_fv.root.empty()) {
+        fvSetRoot(g_fv.root);
+        if (!shown.empty()) fvReveal(shown);
+    }
+    scTabsChanged();
+    clRefreshSoon();
+}
+
+// The button was let go over something that takes files.
+void fileDrop(const FileDrag& d) {
+    switch (d.target) {
+    case FDROP_CHANGELIST: {
+        if (!g_clWnd || d.list < 0 || d.list >= (int)g_cl.lists.size()) return;
+        const std::wstring id = g_cl.lists[(size_t)d.list].id;
+        if (!d.clFiles.empty()) clMoveTo(g_clWnd, d.clFiles, id);
+        else clTakeFiles(g_clWnd, d.paths, id);
+        return;
+    }
+    case FDROP_EDITOR: {
+        const std::vector<std::wstring> paths = fdPaths(d);
+        if (paths.size() > 30 &&
+            msgBox(g.frame, (L"Open " + std::to_wstring(paths.size()) + L" files as tabs?").c_str(), kAppName,
+                   MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
+            return;
+        DocState* first = nullptr;
+        for (const std::wstring& p : paths) {
+            const DWORD a = GetFileAttributesW(p.c_str());
+            if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            DockGroup* into = nullptr;  // (looked up each time: opening a file can change the groups)
+            for (DockGroup* gr : allGroups())
+                if (gr == d.group) into = gr;
+            bool wasOpen = false;
+            for (auto& t : g.tabs)
+                if (_wcsicmp(t->path.c_str(), p.c_str()) == 0) wasOpen = true;
+            D.openIn = wasOpen ? nullptr : into;  // a new tab is made in the group it was dropped on
+            const bool ok = openInTab(p);
+            D.openIn = nullptr;
+            if (!ok) continue;
+            // (An empty Untitled tab that was used for it may be in another group.)
+            if (!wasOpen && into && g.d && g.d->panel && g.d->panel->group && g.d->panel->group != into) {
+                detachPanel(g.d->panel);
+                attachPanel(g.d->panel, into);
+                docCurrent(nullptr);
+                layoutFrame();
+            }
+            if (!first) first = g.d;
+        }
+        if (first && tabIndex(first) >= 0) {
+            activateTab(tabIndex(first));
+            docFocus();
+        }
+        return;
+    }
+    case FDROP_TERMINAL: {
+        std::wstring text;
+        for (const std::wstring& p : fdPaths(d)) {
+            if (!text.empty()) text += L' ';
+            text += p.find(L' ') == std::wstring::npos ? p : quoted(p);
+        }
+        if (text.empty() || !g.term) return;
+        termType(text);
+        SetFocus(g.term);
+        return;
+    }
+    case FDROP_FOLDER:
+        if (!d.dest.empty()) fdMoveFiles(d.dest, fdPaths(d));
+        return;
+    default: return;
+    }
+}
+
+// (WM_APP_FILEDRAG.) The drag itself: follows the mouse until the button is let go.
+void fileDragRun() {
+    FileDrag& d = g_fd;
+    if (!d.waiting) return;
+    d.waiting = false;
+    bool drop = false;
+    if (GetKeyState(VK_LBUTTON) < 0 && !busy()) {
+        d.on = true;
+        g_cl.dragging = true;
+        g_cl.dragged = d.clFiles;
+        g_cl.dropList = -1;
+        SetCapture(g.frame);
+        POINT at;
+        GetCursorPos(&at);
+        fdOver(at);
+        MSG m;
+        while (GetCapture() == g.frame) {
+            const BOOL got = GetMessageW(&m, nullptr, 0, 0);
+            if (got <= 0) {
+                if (got == 0) PostQuitMessage((int)m.wParam);  // the app is closing: the loop outside sees it too
+                break;
+            }
+            if (m.message == WM_LBUTTONUP) {
+                drop = true;
+                break;
+            }
+            if (m.message == WM_MOUSEMOVE) {
+                GetCursorPos(&at);
+                fdOver(at);
+                continue;
+            }
+            if (m.message == WM_RBUTTONDOWN) break;
+            if ((m.message == WM_KEYDOWN || m.message == WM_SYSKEYDOWN) && m.wParam == VK_ESCAPE) break;
+            if ((m.message >= WM_MOUSEFIRST && m.message <= WM_MOUSELAST) || (m.message >= WM_KEYFIRST && m.message <= WM_KEYLAST))
+                continue;  // nothing else is clicked or typed meanwhile
+            DispatchMessageW(&m);
+        }
+        if (GetCapture() == g.frame) ReleaseCapture();
+    }
+    // The signs of where it would land are put away, then it lands.
+    const FileDrag done = d;
+    if (g_clWnd) clDropMark(g_clWnd, -1);
+    // (A tree lights up the row a drag began on, and leaves putting that out to whoever runs the drag.)
+    if (g_fv.tree) TreeView_SelectDropTarget(g_fv.tree, nullptr);
+    if (g_scriptsTree()) TreeView_SelectDropTarget(g_scriptsTree(), nullptr);
+    g_cl.dragging = false;
+    g_cl.dragged.clear();
+    g_fd = FileDrag();
+    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+    if (drop && done.target != FDROP_NONE) fileDrop(done);
 }
 
 // ====================================================================== the palette (Ctrl+Shift+F)
@@ -17365,7 +18649,8 @@ void paintPalette(HWND hwnd) {
         else if (hot) fillRect(dc, x0, y, x1, y + rh, g.pal.hot);
         const int ix = x0 + gap, iy = y + (rh - isz) / 2;
         if (!it.command && g_pal.icons && it.icon >= 0) {
-            ImageList_Draw(g_pal.icons, it.icon, dc, ix, iy, ILD_TRANSPARENT);
+            const RECT ib = {ix, iy, ix + isz, iy + isz};
+            drawFileIcon(dc, ib, it.path, fileMark(it.path));
         } else {
             // A command: a chevron in the accent colour.
             const COLORREF ac = g.pal.accent;
@@ -17648,6 +18933,10 @@ void onCommand(int id) {
     }
     if (id >= IDM_RECENT0 && id < IDM_RECENT0 + 12) {
         openRecent((size_t)(id - IDM_RECENT0));
+        return;
+    }
+    if (id == IDM_LAYOUTS) {
+        cmdLayouts();
         return;
     }
     if (id == IDM_LAYOUT_SAVE || id == IDM_LAYOUT_RESET) {
@@ -19011,7 +20300,11 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_VCS:
         onVcsResult((unsigned)wp, (VcsInfo*)lp);
         clRefreshSoon();  // a file's state changed: the Changelists panel may be behind
+        marksRefreshSoon();  // and the marks on the icons
+        dockOpenLater();  // source-control panels of the layout that waited for this
         return 0;
+    case WM_APP_FILEMARKS: onFileMarks((MarksDone*)lp); return 0;
+    case WM_APP_FILEDRAG: fileDragRun(); return 0;
     case WM_APP_BLAME: onBlame((unsigned)wp, (Blame*)lp); return 0;
     case WM_COPYDATA:
         onOpenFromOtherCopy((const COPYDATASTRUCT*)lp);
@@ -19050,6 +20343,7 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_ACTIVATEAPP:
         if (wp) PostMessageW(hwnd, WM_APP_DISKCHECK, 0, 0);
+        if (wp) marksRefreshSoon();  // git / p4 may have been used elsewhere meanwhile
         if (wp) projOnActivate();
         return 0;
     case WM_APP_P4EDITED:
@@ -19078,6 +20372,12 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (wp == kTimerSession) {
             autosaveSession();
+            dockNoteChange();  // (a change of the layout that did not come by here is noticed now)
+            return 0;
+        }
+        if (wp == kTimerMarks) {
+            KillTimer(hwnd, kTimerMarks);
+            marksStart();
             return 0;
         }
         if (wp == kTimerDockSave) {
@@ -19238,9 +20538,64 @@ void onOpenFromOtherCopy(const COPYDATASTRUCT* cd) {
     SetFocus(g.view);
 }
 
+// Windows' text boxes type a box character on Ctrl+Backspace and do nothing
+// on Ctrl+Delete. In every one of ours both delete a word instead (as the
+// editor does): the selection if there is one, else up to the start of the
+// word on the left / the end of the word on the right.
+bool isTextBox(HWND h) {
+    wchar_t cls[32] = L"";
+    if (!h || !GetClassNameW(h, cls, 32)) return false;
+    return lstrcmpiW(cls, L"Edit") == 0 || (_wcsnicmp(cls, L"RichEdit", 8) == 0 || _wcsnicmp(cls, L"RICHEDIT", 8) == 0);
+}
+
+void textBoxDeleteWord(HWND h, bool left) {
+    if (GetWindowLongW(h, GWL_STYLE) & ES_READONLY) return;
+    DWORD a = 0, b = 0;
+    SendMessageW(h, EM_GETSEL, (WPARAM)&a, (LPARAM)&b);
+    if (a == b) {
+        const int n = GetWindowTextLengthW(h);
+        std::wstring t((size_t)n + 1, L'\0');
+        GetWindowTextW(h, &t[0], n + 1);
+        t.resize((size_t)n);
+        auto kind = [&](size_t i) {  // 0 space, 1 word, 2 punctuation
+            const wchar_t c = t[i];
+            if (c == L' ' || c == L'\t' || c == L'\r' || c == L'\n') return 0;
+            return (iswalnum(c) || c == L'_') ? 1 : 2;
+        };
+        size_t p = a;
+        if (left) {
+            while (p > 0 && kind(p - 1) == 0) p--;
+            if (p > 0) {
+                const int k = kind(p - 1);
+                while (p > 0 && kind(p - 1) == k) p--;
+            }
+            a = (DWORD)p;
+        } else {
+            p = b;
+            if (p < t.size()) {
+                const int k = kind(p);
+                while (p < t.size() && kind(p) == k) p++;
+            }
+            while (p < t.size() && kind(p) == 0) p++;
+            b = (DWORD)p;
+        }
+        if (a == b) return;
+        SendMessageW(h, EM_SETSEL, a, b);
+    }
+    SendMessageW(h, EM_REPLACESEL, TRUE, (LPARAM)L"");  // can be undone
+}
+
 // One message of the app's loop: shortcuts, the keys each kind of window
 // keeps for itself, then the window. Waits (see awaitWork) run it too.
 void dispatchAppMessage(MSG& msg) {
+    if ((msg.message == WM_KEYDOWN || msg.message == WM_CHAR) && isTextBox(msg.hwnd)) {
+        if (msg.message == WM_CHAR && msg.wParam == 0x7F) return;  // the box character of Ctrl+Backspace
+        if (msg.message == WM_KEYDOWN && (msg.wParam == VK_BACK || msg.wParam == VK_DELETE) && GetKeyState(VK_CONTROL) < 0 &&
+            GetKeyState(VK_MENU) >= 0) {
+            textBoxDeleteWord(msg.hwnd, msg.wParam == VK_BACK);
+            return;
+        }
+    }
     static HWND lastFocus = nullptr;
     if (HWND f = GetFocus(); f != lastFocus) {  // the focused panel's caption shows it
         lastFocus = f;
@@ -19412,6 +20767,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 
     applyTheme();
     if (g_fvStartOn) toggleFolderView();
+    dockApplyOpen(true);  // the panels the working layout had open are open again
     g_lastSessionStamp = sessionStamp();
     SetTimer(g.frame, kTimerSession, 5000, nullptr);
     ShowWindow(g.frame, (g_savedMax && show == SW_SHOWNORMAL) ? SW_SHOWMAXIMIZED : show);

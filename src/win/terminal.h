@@ -36,5 +36,7 @@ bool termBusy(UINT_PTR key);
 // Types `line` at the prompt of the terminal on show (clearing what was
 // there) and runs it.
 void termRun(const std::wstring& line);
+// Types `text` at the prompt of the terminal on show, after what is there, without running it.
+void termType(const std::wstring& text);
 // Stops every shell (when the app closes).
 void termShutdown();

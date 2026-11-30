@@ -104,6 +104,38 @@ BEGIN
     PUSHBUTTON      "Cancel", IDCANCEL, 202, 36, 50, 14
 END
 
+// Which changelist (pickChangelist in main.cpp): a box to type in over the
+// list of the pending changelists, which the dialog draws itself.
+IDD_PICKCL DIALOGEX 0, 0, 300, 176
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Changelist"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT           "", IDC_PICK_LABEL, 8, 8, 284, 10, SS_NOPREFIX
+    EDITTEXT        IDC_PICK_FIND, 8, 20, 284, 13, ES_AUTOHSCROLL
+    LISTBOX         IDC_PICK_LIST, 8, 36, 284, 112, LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY | WS_VSCROLL | WS_BORDER | WS_TABSTOP
+    DEFPUSHBUTTON   "OK", IDOK, 186, 154, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 242, 154, 50, 14
+END
+
+// The Layouts window (layoutsProc in main.cpp): the saved layouts, which the
+// dialog draws itself, and what can be done with them.
+IDD_LAYOUTS DIALOGEX 0, 0, 310, 198
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Layouts"
+FONT 9, "Segoe UI"
+BEGIN
+    LISTBOX         IDC_LAY_LIST, 8, 8, 216, 152, LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY | WS_VSCROLL | WS_BORDER | WS_TABSTOP
+    DEFPUSHBUTTON   "&Load", IDC_LAY_LOAD, 232, 8, 70, 14
+    PUSHBUTTON      "&Save", IDC_LAY_SAVE, 232, 28, 70, 14
+    PUSHBUTTON      "Save &As New...", IDC_LAY_SAVEAS, 232, 46, 70, 14
+    PUSHBUTTON      "&Rename...", IDC_LAY_RENAME, 232, 66, 70, 14
+    PUSHBUTTON      "&Delete", IDC_LAY_DELETE, 232, 84, 70, 14
+    PUSHBUTTON      "Reset to De&fault", IDC_LAY_RESET, 232, 128, 70, 14
+    PUSHBUTTON      "Close", IDCANCEL, 232, 146, 70, 14
+    LTEXT           "Save keeps the layout in use (which panels are open and where everything is) in the selected one; Load puts the selected one in use. The layout in use is saved by itself whenever it changes, and JustNotepad starts with it.", IDC_LAY_HINT, 8, 166, 294, 26
+END
+
 // Changelists, Workspace Files and File History are not dialogs: they are
 // windows made in main.cpp (see "source-control windows" there).
 
