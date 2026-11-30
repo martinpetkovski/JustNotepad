@@ -14,6 +14,7 @@
 #include <string>
 
 #include <algorithm>
+#include <cmath>
 namespace Gdiplus {
 using std::max;
 using std::min;
@@ -397,6 +398,127 @@ void gdiplusStart() {
 void gdiplusStop() {
     if (g_gdiplusToken) Gdiplus::GdiplusShutdown(g_gdiplusToken);
     g_gdiplusToken = 0;
+}
+
+// The colour of a file type: families share one (C and C++ blue, scripts
+// green ...); any other extension gets a hue of its own from its letters.
+static COLORREF fileTypeColor(const std::wstring& e) {
+    struct Fam { const wchar_t* exts; COLORREF c; };
+    static const Fam kFams[] = {
+        {L" c h ", RGB(0x55, 0x6B, 0xC8)},
+        {L" cpp cc cxx hpp hh hxx inl ipp tpp ", RGB(0x3E, 0x7B, 0xD6)},
+        {L" cs csx ", RGB(0x2E, 0x9E, 0x5B)},
+        {L" js mjs cjs jsx ", RGB(0xD4, 0xA0, 0x17)},
+        {L" ts tsx ", RGB(0x31, 0x78, 0xC6)},
+        {L" py pyw pyi ", RGB(0x37, 0x76, 0xAB)},
+        {L" ps1 psm1 psd1 ", RGB(0x2B, 0x5E, 0xA8)},
+        {L" bat cmd sh bash zsh ", RGB(0x4E, 0x9A, 0x06)},
+        {L" json jsonc json5 ", RGB(0xE0, 0x8A, 0x1E)},
+        {L" xml xaml xsd xsl config csproj vcxproj props targets filters sln ", RGB(0xC0, 0x5A, 0x2C)},
+        {L" html htm xhtml ", RGB(0xE3, 0x4F, 0x26)},
+        {L" css scss sass less ", RGB(0x8E, 0x4E, 0xC6)},
+        {L" md markdown rst ", RGB(0x50, 0x5A, 0x66)},
+        {L" txt log text ", RGB(0x7A, 0x80, 0x88)},
+        {L" ini cfg conf toml yaml yml env editorconfig gitignore gitattributes ", RGB(0x6B, 0x75, 0x85)},
+        {L" png jpg jpeg gif bmp ico svg webp tga dds psd ", RGB(0xC2, 0x3B, 0x8A)},
+        {L" uasset umap uproject uplugin ", RGB(0x30, 0x30, 0x38)},
+        {L" rs ", RGB(0xB7, 0x41, 0x0E)},
+        {L" go ", RGB(0x00, 0x9C, 0xC8)},
+        {L" java kt kts ", RGB(0xB0, 0x72, 0x19)},
+        {L" lua ", RGB(0x00, 0x00, 0x80)},
+        {L" sql ", RGB(0xCC, 0x64, 0x2C)},
+        {L" csv tsv xlsx xls ", RGB(0x21, 0x73, 0x46)},
+        {L" pdf ", RGB(0xD0, 0x2A, 0x2A)},
+        {L" zip 7z rar gz tar ", RGB(0x8A, 0x6D, 0x3B)},
+        {L" exe dll lib obj pdb ", RGB(0x55, 0x55, 0x60)},
+        {L" hlsl glsl shader usf ush fx ", RGB(0x2A, 0x8A, 0x8A)},
+    };
+    const std::wstring key = L" " + e + L" ";
+    for (const Fam& f : kFams)
+        if (wcsstr(f.exts, key.c_str())) return f.c;
+    if (e.empty()) return RGB(0x8A, 0x90, 0x98);
+    unsigned h = 2166136261u;
+    for (wchar_t ch : e) h = (h ^ (unsigned)ch) * 16777619u;
+    const float hue = (float)(h % 360), s = 0.55f, l = 0.45f;  // HSL to RGB
+    auto f = [&](float n) {
+        const float k = fmodf(n + hue / 30.0f, 12.0f), a = s * std::min(l, 1 - l);
+        return (BYTE)(255 * (l - a * std::max(-1.0f, std::min({k - 3, 9 - k, 1.0f}))));
+    };
+    return RGB(f(0), f(8), f(4));
+}
+
+HICON themeFileTypeIcon(const std::wstring& extIn, int size) {
+    using namespace Gdiplus;
+    if (!g_gdiplusToken || size < 8) return nullptr;
+    std::wstring ext = extIn;
+    for (wchar_t& ch : ext) ch = (wchar_t)towlower(ch);
+    const COLORREF c = fileTypeColor(ext);
+    const Color col(255, GetRValue(c), GetGValue(c), GetBValue(c));
+    Bitmap bmp(size, size, PixelFormat32bppARGB);
+    {
+        Graphics gr(&bmp);
+        gr.Clear(Color(0, 0, 0, 0));
+        gr.SetSmoothingMode(SmoothingModeAntiAlias);
+        gr.SetPixelOffsetMode(PixelOffsetModeHalf);
+        gr.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+        const float S = (float)size, u = S / 16.0f;
+        // The page: a white sheet with its top right corner folded.
+        const float l = 2.5f * u, r = 13.5f * u, t = 0.5f * u, b = 15.5f * u, fold = 4.0f * u;
+        GraphicsPath page;
+        page.AddLine(l, t, r - fold, t);
+        page.AddLine(r - fold, t, r, t + fold);
+        page.AddLine(r, t + fold, r, b);
+        page.AddLine(r, b, l, b);
+        page.CloseFigure();
+        SolidBrush paper(Color(255, 250, 250, 252));
+        gr.FillPath(&paper, &page);
+        Pen edge(Color(255, 150, 156, 166), std::max(1.0f, u * 0.9f));
+        gr.DrawPath(&edge, &page);
+        GraphicsPath dog;
+        dog.AddLine(r - fold, t, r - fold, t + fold);
+        dog.AddLine(r - fold, t + fold, r, t + fold);
+        dog.CloseFigure();
+        SolidBrush dogFill(Color(255, 214, 218, 224));
+        gr.FillPath(&dogFill, &dog);
+        gr.DrawPath(&edge, &dog);
+        // The band with the extension (or, with none, a few lines of "text").
+        SolidBrush band(col);
+        if (ext.empty()) {
+            Pen line(col, std::max(1.0f, u * 1.2f));
+            for (int i = 0; i < 3; i++) gr.DrawLine(&line, l + 2 * u, (7.5f + 2.5f * i) * u, r - 2 * u, (7.5f + 2.5f * i) * u);
+        } else {
+            std::wstring label = ext.size() > 4 ? ext.substr(0, 4) : ext;
+            for (wchar_t& ch : label) ch = (wchar_t)towupper(ch);
+            const float bx = 0.5f * u, bw = S - 1.0f * u, by = 7.5f * u, bh = 7.0f * u;
+            GraphicsPath pill;  // a rounded rectangle across the page, wider than it
+            const float rad = 1.5f * u;
+            pill.AddArc(bx, by, 2 * rad, 2 * rad, 180, 90);
+            pill.AddArc(bx + bw - 2 * rad, by, 2 * rad, 2 * rad, 270, 90);
+            pill.AddArc(bx + bw - 2 * rad, by + bh - 2 * rad, 2 * rad, 2 * rad, 0, 90);
+            pill.AddArc(bx, by + bh - 2 * rad, 2 * rad, 2 * rad, 90, 90);
+            pill.CloseFigure();
+            gr.FillPath(&band, &pill);
+            // The largest bold size whose text fits the band.
+            FontFamily fam(L"Segoe UI");
+            StringFormat sf;
+            sf.SetAlignment(StringAlignmentCenter);
+            sf.SetLineAlignment(StringAlignmentCenter);
+            sf.SetFormatFlags(StringFormatFlagsNoWrap | StringFormatFlagsNoClip);
+            float em = bh * 1.05f;
+            RectF box;
+            for (; em > 3.0f; em -= 0.25f) {
+                Font probe(&fam, em, FontStyleBold, UnitPixel);
+                gr.MeasureString(label.c_str(), -1, &probe, PointF(0, 0), &sf, &box);
+                if (box.Width - em * 0.25f <= bw - 0.5f * u) break;
+            }
+            Font font(&fam, em, FontStyleBold, UnitPixel);
+            SolidBrush ink(Color(255, 255, 255, 255));
+            gr.DrawString(label.c_str(), -1, &font, RectF(bx - 2 * u, by + 0.3f * u, bw + 4 * u, bh), &sf, &ink);
+        }
+    }
+    HICON icon = nullptr;
+    bmp.GetHICON(&icon);
+    return icon;
 }
 
 void drawDiffBand(HDC dc, int W, float a0, float a1, float b0, float b1, COLORREF fill, COLORREF edge, float penW) {

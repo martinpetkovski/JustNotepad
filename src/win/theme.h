@@ -6,6 +6,7 @@
 // uses the same uxtheme.dll entry points Explorer and Notepad use (looked up
 // by ordinal, so on systems without them the app simply stays light there).
 #include <windows.h>
+#include <string>
 
 struct Palette {
     bool dark = false;
@@ -50,6 +51,11 @@ bool themeMenuBarMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT* res
 // GDI+ (anti-aliased drawing). Start once before drawing, stop at exit.
 void gdiplusStart();
 void gdiplusStop();
+
+// A file type's icon, drawn on the fly: a page with a folded corner and a
+// coloured band carrying the extension (`ext` without the dot, any case;
+// "" for none). `size` is the square's side in pixels. The caller owns it.
+HICON themeFileTypeIcon(const std::wstring& ext, int size);
 
 // The diff band joining rows [a0, a1) on the left to [b0, b1) on the right:
 // filled between two S-curves, with a smooth border `penW` pixels wide that
