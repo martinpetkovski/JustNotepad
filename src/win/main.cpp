@@ -5893,6 +5893,13 @@ LRESULT CALLBACK scListProc(HWND lv, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, D
         }
     }
     if (msg == WM_CHAR && wp < 32) return 0;  // Enter, Esc, Tab, Ctrl+letter: no beep
+    if (msg == WM_SETREDRAW && wp) {
+        // Filled with drawing off: all of it drawn again, at once. (Turning
+        // drawing back on alone does not, and the rows stayed blank.)
+        const LRESULT r = DefSubclassProc(lv, msg, wp, lp);
+        RedrawWindow(lv, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+        return r;
+    }
     if (msg == WM_SIZE) {
         const LRESULT r = DefSubclassProc(lv, msg, wp, lp);
         RECT rc;
@@ -5962,7 +5969,10 @@ LRESULT CALLBACK keepLeftProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
         scrollToLeft(h);
         break;
     case WM_SETREDRAW:
-        if (wp) scrollToLeft(h);
+        if (wp) {
+            scrollToLeft(h);
+            RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);  // (see scListProc)
+        }
         break;
     }
     return r;
@@ -12868,6 +12878,10 @@ void groupLayout(DockGroup* gr) {
         for (HWND w : front->windows())
             if (GetParent(w) != gr->wnd) SetParent(w, gr->wnd);
         front->place(content);
+        // Everything in it drawn again, children included: a window that was
+        // moved here, shown or filled while hidden would otherwise show what
+        // was there before until it is clicked.
+        for (HWND w : front->windows()) RedrawWindow(w, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
     }
     InvalidateRect(gr->wnd, nullptr, FALSE);
 }
