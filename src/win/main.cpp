@@ -436,7 +436,10 @@ COLORREF tintOf(COLORREF c);
 COLORREF fillTintOf(COLORREF c);
 COLORREF edgeOf(COLORREF c);
 COLORREF fillerColorB(u64 line);
-void cmdChangelistFiles();
+void cmdChangelistFiles(bool show = true);
+void cmdWorkspaceFiles(bool show = true);
+void cmdHistory(bool show = true);
+void scFollowFile();
 bool multi();
 void clearExtras();
 void multiInsert(const std::string& t);
@@ -7485,7 +7488,7 @@ LRESULT CALLBACK clProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 
 // Source Control > Changelists (Ctrl+Shift+O): opens the panel, or brings it
 // to the front, and reads the lists again.
-void cmdChangelistFiles() {
+void cmdChangelistFiles(bool show) {
     if (g.d->vcs.kind == VcsKind::None || g.d->vcs.toolMissing || g.d->path.empty()) {
         if (g_clWnd) {  // not a file under source control: the panel as it is
             dockFront(DP_CHANGES);
@@ -7502,7 +7505,8 @@ void cmdChangelistFiles() {
         return;
     }
     // Another kind of source control, or another repository: start afresh.
-    if (g_clWnd && (g_cl.git != git || lstrcmpiW(g_cl.top.c_str(), top.c_str()) != 0)) DestroyWindow(g_clWnd);
+    // (The panel's window stays where it is docked; only what it shows starts over.)
+    if (g_clWnd && (!show || g_cl.git != git || lstrcmpiW(g_cl.top.c_str(), top.c_str()) != 0)) g_cl = ClState();
     if (!g_clWnd) {
         g_cl = ClState();
         g_clWnd = scCreate(kClClass);
@@ -7520,9 +7524,9 @@ void cmdChangelistFiles() {
     std::thread(clReadThread, g_clWnd, gen, g_cl.git, g_cl.top, g_cl.cwd).detach();
     spinKick();
     clFill(g_clWnd, -1);
-    dockFront(DP_CHANGES);
+    if (show) dockFront(DP_CHANGES);
     RedrawWindow(g_clWnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-    SetFocus(clTree(g_clWnd));
+    if (show) SetFocus(clTree(g_clWnd));
 }
 
 // ---------------------------------------------------------------- Workspace Files
@@ -8185,7 +8189,7 @@ LRESULT CALLBACK wsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 // Source Control > Workspace Files (Ctrl+Shift+W).
-void cmdWorkspaceFiles() {
+void cmdWorkspaceFiles(bool show) {
     if (g.d->vcs.kind == VcsKind::None || g.d->vcs.toolMissing || g.d->path.empty()) {
         if (g_wsWnd) {
             dockFront(DP_WORKSPACE);
@@ -8202,14 +8206,13 @@ void cmdWorkspaceFiles() {
         return;
     }
     // The same workspace / repository as the panel shows: it only comes to the front, ready for a search.
-    if (g_wsWnd && g_ws.git == git && (!git || lstrcmpiW(g_ws.cwd.c_str(), top.c_str()) == 0)) {
+    if (show && g_wsWnd && g_ws.git == git && (!git || lstrcmpiW(g_ws.cwd.c_str(), top.c_str()) == 0)) {
         dockFront(DP_WORKSPACE);
         SetFocus(g_wsBar.edit);
         SendMessageW(g_wsBar.edit, EM_SETSEL, 0, -1);
         return;
     }
-    if (g_wsWnd) DestroyWindow(g_wsWnd);
-    g_ws = WsState();
+    g_ws = WsState();  // (an open panel keeps its window: only what it shows starts over)
     g_ws.git = git;
     if (git) {
         g_ws.tool = gitCmd();
@@ -8219,9 +8222,11 @@ void cmdWorkspaceFiles() {
         g_ws.tool = p4Cmd();
         g_ws.cwd = dirOf(g.d->path);  // p4 finds its settings (P4CONFIG) from here
     }
-    g_wsWnd = scCreate(kWsClass);
+    if (!g_wsWnd) g_wsWnd = scCreate(kWsClass);
     if (!g_wsWnd) return;
+    if (g_wsBar.edit) SetWindowTextW(g_wsBar.edit, L"");
     wsStart(g_wsWnd);
+    if (!show) return;
     dockFront(DP_WORKSPACE);
     SetFocus(g_wsBar.edit);
 }
@@ -8546,7 +8551,7 @@ LRESULT CALLBACK hiProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 // Source Control > File History: of the file in front.
-void cmdHistory() {
+void cmdHistory(bool show) {
     if (g.d->vcs.kind == VcsKind::None || g.d->vcs.toolMissing || g.d->path.empty()) {
         if (g_hiWnd) {
             dockFront(DP_HISTORY);
@@ -8568,6 +8573,10 @@ void cmdHistory() {
         if (!g_hiWnd) return;
     }
     hiFill(g_hiWnd);
+    if (!show) {
+        dockInvalidate();  // the caption names the file
+        return;
+    }
     dockFront(DP_HISTORY);  // (also puts the file's name in the caption)
     SetFocus(hiList(g_hiWnd));
 }
@@ -15669,6 +15678,7 @@ void activateTab(int i) {
     docFocus();
     PostMessageW(g.frame, WM_APP_DISKCHECK, 0, 0);  // changed on disk while in the background?
     termFollowFile();
+    scFollowFile();
 }
 
 // A new empty tab, made active.
@@ -17324,6 +17334,39 @@ Project* projectOf(const DocState* d, bool create) {
         if (!PostMessageW(frame, WM_APP_PROJROOT, 0, (LPARAM)r)) delete r;
     }).detach();
     return nullptr;
+}
+
+// The workspace a path is in, as a key ("" while not known): Git, the
+// repository's folder; Perforce, the root of the project that holds it.
+std::wstring scWorkspaceOf(bool git, const std::wstring& path) {
+    if (path.empty()) return std::wstring();
+    if (git) {
+        const DWORD at = GetFileAttributesW(path.c_str());
+        const bool dir = at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY);
+        return lowerW(gitRootOf(dir ? path : dirOf(path)));
+    }
+    if (Project* p = projFind(path)) return lowerW(p->root);
+    return std::wstring();
+}
+
+// The file in front changed (or what source control says about it came):
+// the source-control panels that show another workspace than the file's
+// read the file's one instead, without taking the focus. Two keys that are
+// not both known count as the same (nothing is read again on a guess).
+void scFollowFile() {
+    if (!g.d || g.d->path.empty() || g.d->vcsPending) return;
+    const VcsInfo& v = g.d->vcs;
+    if (v.kind == VcsKind::None || v.toolMissing) return;  // nothing else to show: the panels stay as they are
+    const bool git = v.kind == VcsKind::Git;
+    const std::wstring mine = scWorkspaceOf(git, g.d->path);
+    auto other = [&](bool panelGit, const std::wstring& panelPath) {
+        if (panelGit != git) return true;
+        const std::wstring theirs = scWorkspaceOf(panelGit, panelPath);
+        return !mine.empty() && !theirs.empty() && mine != theirs;
+    };
+    if (g_clWnd && other(g_cl.git, g_cl.git ? g_cl.top : g_cl.cwd)) cmdChangelistFiles(false);
+    if (g_wsWnd && other(g_ws.git, g_ws.cwd)) cmdWorkspaceFiles(false);
+    if (g_hiWnd && v.tracked && !g_hi.path.empty() && other(g_hi.kind == VcsKind::Git, g_hi.path)) cmdHistory(false);
 }
 
 void fvRebuildKeep();
@@ -20671,6 +20714,7 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         clRefreshSoon();  // a file's state changed: the Changelists panel may be behind
         marksRefreshSoon();  // and the marks on the icons
         dockOpenLater();  // source-control panels of the layout that waited for this
+        scFollowFile();   // the file's workspace is known now
         return 0;
     case WM_APP_FILEMARKS: onFileMarks((MarksDone*)lp); return 0;
     case WM_APP_FILEDRAG: fileDragRun(); return 0;
