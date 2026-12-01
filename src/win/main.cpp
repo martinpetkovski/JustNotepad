@@ -392,6 +392,7 @@ struct FolderView {
 };
 FolderView g_fv;
 bool g_fvStartOn = false;  // the folder view was open last time
+bool g_panelsPending = false;  // starting: the layout's panels open after the first frame (nothing is saved till then)
 unsigned g_gen = 0;  // source of unique ids for background work replies
 
 INT_PTR dialogTheme(HWND dlg, UINT msg, WPARAM wp, LPARAM lp);
@@ -5897,7 +5898,7 @@ LRESULT CALLBACK scListProc(HWND lv, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, D
         // Filled with drawing off: all of it drawn again, at once. (Turning
         // drawing back on alone does not, and the rows stayed blank.)
         const LRESULT r = DefSubclassProc(lv, msg, wp, lp);
-        RedrawWindow(lv, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+        RedrawWindow(lv, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
         return r;
     }
     if (msg == WM_SIZE) {
@@ -5971,7 +5972,7 @@ LRESULT CALLBACK keepLeftProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
     case WM_SETREDRAW:
         if (wp) {
             scrollToLeft(h);
-            RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);  // (see scListProc)
+            RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);  // (see scListProc)
         }
         break;
     }
@@ -8616,7 +8617,7 @@ void scTheme() {
     for (HWND w : {g_clWnd, g_wsWnd, g_hiWnd}) {
         if (!w) continue;
         SendMessageW(w, WM_SIZE, 0, 0);  // lay out again: the strips follow the font
-        RedrawWindow(w, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+        RedrawWindow(w, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
     }
 }
 
@@ -9006,6 +9007,7 @@ void putInt(const wchar_t* sec, const wchar_t* key, int v, const wchar_t* file) 
 }
 
 void saveSettings() {
+    if (g_panelsPending) return;  // the panels are not open yet: what would be saved is not the layout
     std::wstring p = settingsPath(true);
     if (p.empty()) return;
     const wchar_t* f = p.c_str();
@@ -12111,7 +12113,7 @@ void applyTheme() {
     dockTheme();
     if (g.sidePreview) InvalidateRect(g.sidePreview, nullptr, FALSE);
     DrawMenuBar(g.frame);
-    RedrawWindow(g.frame, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+    RedrawWindow(g.frame, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
 }
 
 // Shared by our dialogs: dark controls on WM_INITDIALOG, colours on WM_CTLCOLOR*.
@@ -12886,7 +12888,7 @@ void groupLayout(DockGroup* gr) {
         // Everything in it drawn again, children included: a window that was
         // moved here, shown or filled while hidden would otherwise show what
         // was there before until it is clicked.
-        for (HWND w : front->windows()) RedrawWindow(w, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+        for (HWND w : front->windows()) RedrawWindow(w, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
     }
     InvalidateRect(gr->wnd, nullptr, FALSE);
 }
@@ -14811,6 +14813,7 @@ void dockCapture(std::wstring& tree, std::vector<std::wstring>& floats) {
 }
 
 void saveDock() {
+    if (g_panelsPending) return;
     if (!D.ready || D.restoring) return;
     std::wstring p = settingsPath(true);
     if (p.empty()) return;
@@ -15613,7 +15616,7 @@ void dockTheme() {
     for (auto& r : D.floats)
         if (r->host) {
             themeWindow(r->host, g.pal.dark);
-            RedrawWindow(r->host, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+            RedrawWindow(r->host, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
         }
     for (auto& t : g.tabs)
         if (t->view) {
@@ -16255,6 +16258,20 @@ void fvOpen(HTREEITEM item) {
     TreeView_Expand(g_fv.tree, item, TVE_EXPAND);
 }
 
+// Drawing of the folder view off / on again. Counted: a rebuild that turns
+// it off around steps that turn it off and on themselves stays off until the
+// rebuild is done, so the tree never shows half-built (no flashing when
+// files change on disk).
+int g_fvFrozen = 0;
+void fvRedraw(bool on) {
+    if (!g_fv.tree) return;
+    if (!on) {
+        if (g_fvFrozen++ == 0) SendMessageW(g_fv.tree, WM_SETREDRAW, FALSE, 0);
+    } else if (g_fvFrozen > 0 && --g_fvFrozen == 0) {
+        SendMessageW(g_fv.tree, WM_SETREDRAW, TRUE, 0);
+    }
+}
+
 // The tree: ".." to go up, then every drive (closed), except the one holding
 // `root`, which is opened down to it. `root` is the folder searches look in;
 // it shows in bold.
@@ -16268,7 +16285,7 @@ void fvSetRoot(const std::wstring& root) {
         g_fvBar.placeholder = L"Search files";
     }
     g_fv.root = root;
-    SendMessageW(g_fv.tree, WM_SETREDRAW, FALSE, 0);
+    fvRedraw(false);
     g_fv.revealing = true;
     TreeView_DeleteAllItems(g_fv.tree);
     g_fv.nodes.clear();
@@ -16305,7 +16322,7 @@ void fvSetRoot(const std::wstring& root) {
     fvOpen(item);
     TreeView_SetItemState(g_fv.tree, item, TVIS_BOLD, TVIS_BOLD);
     g_fv.revealing = false;
-    SendMessageW(g_fv.tree, WM_SETREDRAW, TRUE, 0);
+    fvRedraw(true);
     TreeView_SelectSetFirstVisible(g_fv.tree, item);  // the folder at the top; its drive and parents above it
     InvalidateRect(g_fv.tree, nullptr, TRUE);
 }
@@ -16683,7 +16700,7 @@ void fvFilter() {
         if (a.e->lowerName.size() != b.e->lowerName.size()) return a.e->lowerName.size() < b.e->lowerName.size();
         return CompareStringOrdinal(a.e->path.c_str(), -1, b.e->path.c_str(), -1, TRUE) == CSTR_LESS_THAN;
     });
-    SendMessageW(g_fv.tree, WM_SETREDRAW, FALSE, 0);
+    fvRedraw(false);
     g_fv.revealing = true;
     TreeView_DeleteAllItems(g_fv.tree);
     g_fv.nodes.clear();
@@ -16697,7 +16714,7 @@ void fvFilter() {
     }
     if (shown) TreeView_SelectItem(g_fv.tree, TreeView_GetRoot(g_fv.tree));
     g_fv.revealing = false;
-    SendMessageW(g_fv.tree, WM_SETREDRAW, TRUE, 0);
+    fvRedraw(true);
     InvalidateRect(g_fv.tree, nullptr, TRUE);
     g_fvBar.noMatch = total == 0;
     g_fvBar.status = total == 0 ? L"No files" : total == 1 ? L"1 file" : std::to_wstring(total) + L" files";
@@ -17512,7 +17529,7 @@ void projOnActivate() {
 void fvShowProject() {
     Project* p = g_fv.proj;
     g_fv.root = p->root;
-    SendMessageW(g_fv.tree, WM_SETREDRAW, FALSE, 0);
+    fvRedraw(false);
     g_fv.revealing = true;
     TreeView_DeleteAllItems(g_fv.tree);
     g_fv.nodes.clear();
@@ -17521,7 +17538,7 @@ void fvShowProject() {
     fvOpen(item);
     TreeView_SetItemState(g_fv.tree, item, TVIS_BOLD, TVIS_BOLD);
     g_fv.revealing = false;
-    SendMessageW(g_fv.tree, WM_SETREDRAW, TRUE, 0);
+    fvRedraw(true);
     TreeView_SelectSetFirstVisible(g_fv.tree, item);
     InvalidateRect(g_fv.tree, nullptr, TRUE);
 }
@@ -17608,8 +17625,8 @@ void fvRebuildKeep() {
     std::wstring sel, top;
     if (HTREEITEM s = TreeView_GetSelection(g_fv.tree)) sel = g_fv.nodes[fvNodeOf(s)].path;
     if (HTREEITEM t = TreeView_GetFirstVisible(g_fv.tree)) top = g_fv.nodes[fvNodeOf(t)].path;
+    fvRedraw(false);  // before the tree is emptied: it is shown again only when rebuilt as it was
     fvSetRoot(g_fv.root);
-    SendMessageW(g_fv.tree, WM_SETREDRAW, FALSE, 0);
     g_fv.revealing = true;
     for (const std::wstring& f : open)
         if (HTREEITEM it = fvWalkTo(f)) fvOpen(it);
@@ -17618,8 +17635,8 @@ void fvRebuildKeep() {
     if (!top.empty())
         if (HTREEITEM it = fvWalkTo(top)) TreeView_SelectSetFirstVisible(g_fv.tree, it);
     g_fv.revealing = false;
-    SendMessageW(g_fv.tree, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(g_fv.tree, nullptr, TRUE);
+    fvRedraw(true);
+    InvalidateRect(g_fv.tree, nullptr, FALSE);
 }
 
 // The search over the project, on every keystroke. Typing on narrows the
@@ -17664,7 +17681,7 @@ void fvProjectSearch() {
     g_fvPq.q = qq;
     g_fvPq.all.swap(all);
 
-    SendMessageW(g_fv.tree, WM_SETREDRAW, FALSE, 0);
+    fvRedraw(false);
     g_fv.revealing = true;
     TreeView_DeleteAllItems(g_fv.tree);
     g_fv.nodes.clear();
@@ -17677,7 +17694,7 @@ void fvProjectSearch() {
     }
     if (!hits.empty()) TreeView_SelectItem(g_fv.tree, TreeView_GetRoot(g_fv.tree));
     g_fv.revealing = false;
-    SendMessageW(g_fv.tree, WM_SETREDRAW, TRUE, 0);
+    fvRedraw(true);
     InvalidateRect(g_fv.tree, nullptr, TRUE);
     g_fvBar.noMatch = total == 0;
     g_fvBar.status = total == 0 ? L"No files" : total == 1 ? L"1 file" : std::to_wstring(total) + L" files";
@@ -17816,18 +17833,51 @@ void scriptsGather(std::vector<std::wstring>& out, std::wstring& root) {
         return;
     }
     root = fileFolder();
-    if (root.empty()) return;
-    // No project: the folder, walked on disk by the same fast walk (off the UI thread).
-    const std::wstring start = root;
-    out = awaitWork(L"Looking for scripts", [start]() {
+}
+
+// The scripts of a folder that is no project, found in the background
+// (WM_APP_SCRIPTS); the panel's box spins meanwhile.
+const UINT WM_APP_SCRIPTS = WM_APP + 81;
+struct ScriptsFound {
+    unsigned gen = 0;
+    std::wstring root;
+    std::vector<std::wstring> paths;
+};
+std::atomic<unsigned> g_scriptsGen{0};
+bool g_scriptsLoading = false;
+
+void scriptsWalk(const std::wstring& start) {
+    const unsigned gen = ++g_scriptsGen;
+    g_scriptsLoading = true;
+    g_spBar.spinning = true;
+    if (g_spBar.wnd) barLayout(g_spBar);
+    spinKick();
+    std::thread([start, gen, frame = g.frame]() {
         std::vector<std::string> rel;
         std::wstring note;
         walkDisk(start, rel, note, 20000, [](const wchar_t* n) { return isPs1(n); });
-        std::vector<std::wstring> found;
-        found.reserve(rel.size());
-        for (const std::string& r : rel) found.push_back(joinPath(start, widenUtf8(r)));
-        return found;
+        auto* r = new ScriptsFound();
+        r->gen = gen;
+        r->root = start;
+        r->paths.reserve(rel.size());
+        for (const std::string& x : rel) r->paths.push_back(joinPath(start, widenUtf8(x)));
+        if (!PostMessageW(frame, WM_APP_SCRIPTS, 0, (LPARAM)r)) delete r;
+    }).detach();
+}
+
+void scriptsFill();
+void onScriptsFound(ScriptsFound* raw) {
+    std::unique_ptr<ScriptsFound> r(raw);
+    if (r->gen != g_scriptsGen.load()) return;  // an older walk
+    g_scriptsLoading = false;
+    g_spBar.spinning = false;
+    if (g_spBar.wnd) barLayout(g_spBar);
+    g_scripts.root = r->root;
+    g_scripts.paths = std::move(r->paths);
+    std::sort(g_scripts.paths.begin(), g_scripts.paths.end(), [](const std::wstring& a, const std::wstring& b) {
+        return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
     });
+    scriptsFill();
 }
 
 std::wstring relTo(const std::wstring& path, const std::wstring& root) {
@@ -17874,7 +17924,7 @@ void scriptsFill() {
         is.item.iImage = is.item.iSelectedImage = icon;
         return TreeView_InsertItem(t, &is);
     };
-    if (g_scripts.paths.empty())
+    if (g_scripts.paths.empty() && !g_scriptsLoading)
         add(g_scripts.root.empty() ? L"No project: open a file in one" : L"No PowerShell scripts here", -1, -1);
     // Just the commands, by name; where each one lives is in its tooltip.
     const int fileIcon = shellIcon(L"x.ps1", false, false);
@@ -17919,6 +17969,30 @@ void scriptsRefresh(bool force) {
     const std::wstring folder = fileFolder();
     if (!force && from && from == g_scripts.from) return;
     if (!force && !from && !g_scripts.from && _wcsicmp(folder.c_str(), g_scripts.root.c_str()) == 0) return;
+    if (!from) {
+        // A project whose list is still coming: it is shown when it comes (onProjList).
+        // No project: the folder is walked in the background.
+        g_scripts.from = nullptr;
+        g_scripts.paths.clear();
+        g_scripts.root = p ? projRoot(p) : folder;
+        scriptsFill();
+        if (p) {
+            ++g_scriptsGen;  // (a walk under way is not wanted any more)
+            g_scriptsLoading = true;
+            g_spBar.spinning = true;
+            if (g_spBar.wnd) barLayout(g_spBar);
+            spinKick();
+        } else if (!folder.empty()) {
+            scriptsWalk(folder);
+        }
+        return;
+    }
+    ++g_scriptsGen;
+    if (g_scriptsLoading) {
+        g_scriptsLoading = false;
+        g_spBar.spinning = false;
+        if (g_spBar.wnd) barLayout(g_spBar);
+    }
     scriptsGather(g_scripts.paths, g_scripts.root);
     std::sort(g_scripts.paths.begin(), g_scripts.paths.end(), [](const std::wstring& a, const std::wstring& b) {
         return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
@@ -18243,7 +18317,7 @@ struct FileDrag {
     std::wstring dest;                         // FDROP_FOLDER: the folder
 };
 FileDrag g_fd;
-const UINT WM_APP_FILEDRAG = WM_APP + 65;
+const UINT WM_APP_FILEDRAG = WM_APP + 65, WM_APP_STARTPANELS = WM_APP + 82;
 
 bool fileDragging() { return g_fd.on; }
 
@@ -19336,6 +19410,10 @@ void spinTick() {
         GetClientRect(g_pal.wnd, &r);
         r.bottom = palBoxH() + MulDiv(12, g.dpi, 96);
         InvalidateRect(g_pal.wnd, &r, FALSE);
+        any = true;
+    }
+    if (g_spBar.spinning && g_spBar.wnd) {
+        InvalidateRect(g_spBar.wnd, nullptr, FALSE);
         any = true;
     }
     for (HWND lv : {g_clWnd ? clTree(g_clWnd) : nullptr, g_wsWnd ? wsFileList(g_wsWnd) : nullptr})
@@ -20759,6 +20837,18 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_APP_FILEMARKS: onFileMarks((MarksDone*)lp); return 0;
     case WM_APP_FILEDRAG: fileDragRun(); return 0;
+    case WM_APP_SCRIPTS: onScriptsFound((ScriptsFound*)lp); return 0;
+    case WM_APP_STARTPANELS: {
+        // Right after the first frame: the panels of the layout open (each
+        // shows a spinner until what it shows is read), the file stays in front.
+        HWND keys = GetFocus();
+        g_panelsPending = false;
+        if (g_fvStartOn) toggleFolderView();
+        dockApplyOpen(true);
+        if (keys && IsWindow(keys) && IsWindowVisible(keys)) SetFocus(keys);
+        else if (g.view) SetFocus(g.view);
+        return 0;
+    }
     case WM_APP_BLAME: onBlame((unsigned)wp, (Blame*)lp); return 0;
     case WM_COPYDATA:
         onOpenFromOtherCopy((const COPYDATASTRUCT*)lp);
@@ -21220,8 +21310,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     dockRestoreDone();  // every file is in its group: the layout is complete, and saved from here on
 
     applyTheme();
-    if (g_fvStartOn) toggleFolderView();
-    dockApplyOpen(true);  // the panels the working layout had open are open again
+    g_panelsPending = true;
     g_lastSessionStamp = sessionStamp();
     SetTimer(g.frame, kTimerSession, 5000, nullptr);
     // Maximised again if it was. Started from Explorer or a shortcut, `show`
@@ -21233,6 +21322,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         ShowWindow(g.frame, SW_SHOWMAXIMIZED);
     UpdateWindow(g.frame);
     SetFocus(g.view);
+    // The panels the working layout had open come after the file is on screen.
+    PostMessageW(g.frame, WM_APP_STARTPANELS, 0, 0);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) dispatchAppMessage(msg);
