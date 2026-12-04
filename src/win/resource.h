@@ -6,9 +6,6 @@
 #define IDD_COMMIT 110
 #define IDC_MSG 111
 #define IDC_FILES 112
-#define IDD_FILES 130
-#define IDC_FILELIST 131
-#define IDC_OPENALL 132
 #define IDD_VCSCONNECT 120
 #define IDC_VCS_KIND 121
 #define IDC_GIT_EXE 122
@@ -18,6 +15,10 @@
 #define IDC_P4_CLIENT 126
 #define IDC_AUTOCHECKOUT 127
 #define IDC_VCS_TEST 128
+#define IDC_P4_LIST 129
+#define IDC_P4_ADD 130
+#define IDC_P4_REMOVE 131
+#define IDC_P4_ROOT 132
 
 #define IDM_NEW 1001
 #define IDM_OPEN 1002
@@ -102,31 +103,9 @@
 #define IDC_PICK_LIST 223
 #define IDC_INPUT_LABEL 171
 #define IDC_INPUT_TEXT 172
-#define IDD_CHANGES 180
-#define IDC_CL_TITLE 181
-#define IDC_CL_LISTS 182
 #define IDC_CL_FILES 183
-#define IDC_CL_NEW 184
-#define IDC_CL_SUBMIT 185
-#define IDC_CL_DELETE 186
-#define IDC_CL_OPEN 187
-#define IDC_CL_MOVE 188
-#define IDC_CL_REVERT 189
-#define IDC_CL_REFRESH 190
-#define IDC_CL_HINT 191
-#define IDD_WORKSPACE 200
-#define IDC_WS_ROOT 201
-#define IDC_WS_LOAD 202
 #define IDC_WS_VIEWS 203
-#define IDC_WS_FIND 204
 #define IDC_WS_FILES 205
-#define IDC_WS_STATUS 206
-#define IDC_WS_OPEN 207
-#define IDC_WS_EDIT 208
-#define IDC_WS_RECONCILE 209
-#define IDC_WS_READONLY 210
-#define IDC_WS_EXPLORER 211
-#define IDC_WS_REFRESH 212
 
 #define IDM_DIFF 1401
 #define IDM_NEXTCHANGE 1402
@@ -143,13 +122,8 @@
 #define IDM_REV_FILTER 1420
 #define IDM_REV_CLEAR 1421
 #define IDM_REV0 1430
-#define IDD_HISTORY 150
 #define IDC_H_LIST 151
 #define IDC_H_DESC 152
-#define IDC_H_DIFF 153
-#define IDC_H_GET 154
-#define IDC_H_LATEST 155
-#define IDC_H_TITLE 156
 
 #define IDM_PRINT 1014
 #define IDM_RECENT0 1030

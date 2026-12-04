@@ -48,12 +48,14 @@ int addImage(const unsigned char* bgra, int w, int h);
 int addIcon(HICON icon, int size);
 
 // A picture of its own (not in the atlas), of any size, that can be given new
-// content at any time: how a control that still draws itself with GDI gets
-// into a frame. sheetSet takes rows of B, G, R and an unused byte, from the top.
+// content at any time: pixels made in memory (the minimap, a DIB section's
+// copy) shown in a frame. sheetSet takes rows of B, G, R and an unused byte, from the top.
 struct Sheet;
 Sheet* sheetMake();
 void sheetSet(Sheet* s, const unsigned char* bgrx, int w, int h);
 void sheetFree(Sheet* s);
+// The same with its own alpha: rows of B, G, R, A, the colours multiplied by A already.
+void sheetSetBgra(Sheet* s, const unsigned char* bgra, int w, int h);
 
 // What a frame draws, in order. Coordinates are pixels from the top left.
 struct DrawList {
@@ -108,6 +110,10 @@ struct DrawList {
 struct Target;
 Target* targetForWindow(HWND hwnd);
 Target* targetOffscreen(int w, int h);
+// A window that shows only what is drawn on it, everything else see-through
+// (shadows): shown by DirectComposition, the window made with
+// WS_EX_NOREDIRECTIONBITMAP. Drawn over nothing (render's `clear` is not used).
+Target* targetSeeThrough(HWND hwnd, int w, int h);
 void resize(Target* t, int w, int h);
 void release(Target* t);
 // Draws the list over a background of `clear`. For a window the frame is then
@@ -121,8 +127,8 @@ bool readPixels(Target* t, std::vector<unsigned char>& bgra, int& w, int& h);
 // Writes a picture (rows of B, G, R, A from the top) as a .bmp file.
 bool gfxWriteBmp(const std::wstring& path, const std::vector<unsigned char>& bgra, int w, int h);
 
-// JustNotepad.exe --gfxtest <folder>   renders fixed scenes with DirectX and
-//                                      with GDI, writes them as .bmp and the
+// JustNotepad.exe --gfxtest <folder>   renders fixed scenes on the graphics
+//                                      card and with WARP, writes them as .bmp and the
 //                                      timings as report.txt into the folder
 // JustNotepad.exe --gfxwindow          a window drawn by the renderer
 // Returns 0 when the command line asks for neither; otherwise 1 + the exit code.

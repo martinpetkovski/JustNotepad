@@ -18,10 +18,9 @@
 // everything else inside the top-level window and lets the mouse through.
 //
 // The windows inside stay what they are (they have their places, the
-// keyboard, the mouse): only their drawing is taken over. Controls that are
-// Windows' own (edit boxes, lists, trees) cannot draw on a virtual device
-// context; until the app has its own, a picture is taken of each when it has
-// changed and the frame shows the picture.
+// keyboard, the mouse): only their drawing is taken over. Every one of them is
+// of the app's own classes (src/win/ui.h has its controls): a window of
+// another kind would not be drawn at all.
 #include <windows.h>
 
 #include <string>
@@ -36,14 +35,15 @@ struct Colors {
     COLORREF thumb = RGB(190, 190, 190);  // what is dragged in it
     COLORREF thumbHot = RGB(150, 150, 150);
     COLORREF caret = RGB(0, 0, 0);        // the text cursor of an edit box
+    // A list or text that runs on past an edge has a soft shadow inside that edge (there is more to scroll to).
+    COLORREF inset = RGB(0, 0, 0);
+    float insetAlpha = 0.3f;              // at the very edge; 0: none
 };
 
 // Starts the renderer and takes over the drawing of the app's top-level
 // windows (each from the first time it is measured or painted). False, with
 // why in `err`, when DirectX cannot be used: then nothing changes.
 bool start(std::wstring* err);
-void stop();
-bool on();
 void colors(const Colors& c);
 // Before a message from the queue is handed to its window. True: it was a
 // request to paint from a window drawn here, and has been answered with a
@@ -58,10 +58,19 @@ void request(HWND inside);
 // window (what is being dragged, beside the mouse): `draw` gets the window
 // and a virtual device context at the window's own origin.
 void overlay(void (*draw)(HWND top, HDC dc));
+// While `anything` says so, every top-level window gets a frame each tick
+// (100 ms): for what moves by itself, such as the spinners, which draw
+// themselves by the clock and need nothing but frames.
+void moving(bool (*anything)());
 // The window at a point of the screen, as WindowFromPoint, but never the
 // canvas the frames are shown in: the window that lies under it there.
 HWND windowAt(POINT screen);
-// A frame of this top-level window right now; what it drew (null: not a window drawn here).
-const gfx::DrawList* frameNow(HWND top);
+// A top-level window of the app that shows itself through DirectComposition
+// (shadows, the dock guides) and is not to be given a canvas: `on` false when it is gone.
+void leaveAlone(HWND top, bool on);
+// Takes a top-level window of the app on now (if it is not yet) and draws a
+// frame of it at once: for a popup about to be shown, so that its first
+// look is already its own. False: not a window drawn here.
+bool drawNow(HWND top);
 
 }  // namespace dxui

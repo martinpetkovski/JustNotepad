@@ -22,13 +22,19 @@ RunResult runProcess(const std::wstring& cmdline, const std::wstring& cwd, unsig
 
 enum class VcsKind { None, Git, Perforce };
 
-// How to reach version control, set in Source Control > Connect. Empty fields
-// fall back to what git / p4 already use (P4CONFIG, P4PORT, `p4 set`, ...).
+// One Perforce server / user / workspace, for the files below `root`. Empty
+// fields fall back to what p4 already uses (P4CONFIG, P4PORT, `p4 set`, ...).
+struct P4Connection {
+    std::wstring port, user, client;
+    std::wstring root;  // the workspace's folder; empty: for every file no other connection is for
+};
+
+// How to reach version control, set in Source Control > Connect.
 struct VcsConnection {
     VcsKind only = VcsKind::None;  // None: detect; Git / Perforce: use only that system
     std::wstring gitExe;           // empty: detected (see findGit / findP4)
     std::wstring p4Exe;            // empty: detected
-    std::wstring p4Port, p4User, p4Client;
+    std::vector<P4Connection> p4;  // as many as there are servers and workspaces (none: p4's own settings)
     bool autoCheckout = true;      // perforce: run `p4 edit` as soon as a file is edited
 };
 
@@ -43,8 +49,18 @@ std::wstring findGit();
 std::wstring findP4();
 
 // Command-line prefixes for the configured tools, e.g. `p4 -p host:1666 -u me -c ws`.
+// p4Cmd: with the connection for the files in `dir` (the one whose root
+// holds it, the deepest if several do; else the one without a root).
 std::wstring gitCmd();
-std::wstring p4Cmd();
+std::wstring p4Cmd(const std::wstring& dir = std::wstring());
+// p4Cmd, but when there are several connections and it is not known yet
+// which one the folder's files are of, each is asked in turn (slow: runs
+// p4, call it off the UI thread); the one found is remembered.
+std::wstring p4CmdFind(const std::wstring& dir);
+// p4.exe alone (how every p4Cmd starts).
+std::wstring p4Program();
+// The connection p4Cmd(dir) uses; false: none (p4's own settings).
+bool p4ConnectionFor(const VcsConnection& c, const std::wstring& dir, P4Connection& out);
 
 struct VcsInfo {
     VcsKind kind = VcsKind::None;
@@ -58,6 +74,7 @@ struct VcsInfo {
     std::wstring change;      // perforce: changelist the file is open in ("default" or a number)
     std::wstring baseFrom;    // perforce: the depot revision the base came from, e.g. //depot/a.txt#3
     std::wstring baseError;   // why there is no base although the file has history
+    std::wstring why;         // not Perforce's: what Perforce said when it was asked about the file (empty: not asked)
 };
 
 // Works out which system manages `path` and fetches the base revision of the

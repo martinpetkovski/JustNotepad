@@ -1,12 +1,15 @@
 #pragma once
-// Light / dark theme for everything JustNotepad draws, plus the parts Windows
-// draws for us: title bar, menu bar and menus, scroll bars and our dialogs.
+// Light / dark theme, and what JustNotepad draws everywhere: the palette,
+// buttons, glyphs, icons, the menus (themeTrackMenu) and their shadows.
 //
-// Windows has no public switch for dark menus or dark dialog controls. This
-// uses the same uxtheme.dll entry points Explorer and Notepad use (looked up
-// by ordinal, so on systems without them the app simply stays light there).
+// The installer builds this file too (THEME_GDI_ONLY): it draws with GDI and
+// GDI+, and has Windows' own controls in its dialog, which themeDialog and
+// themeDrawDialogButton make flat and dark. The dark mode of Windows' parts
+// uses the uxtheme.dll entry points Explorer and Notepad use (looked up by
+// ordinal, so on systems without them it simply stays light).
 #include <windows.h>
 #include <string>
+#include <functional>
 
 struct Palette {
     bool dark = false;
@@ -41,21 +44,25 @@ void themeSetDpi(int dpi);
 void themeSetAppDark(bool dark);
 // Title bar, scroll bars, and the frame's menu bar for a top-level window.
 void themeWindow(HWND hwnd, bool dark);
-// Child controls of a dialog; call from WM_INITDIALOG.
+// A dialog: square corners, dark mode (and in the installer, its Windows controls); call from WM_INITDIALOG.
 void themeDialog(HWND dlg, const Palette& p);
 
-// Paints the menu bar in the palette's colours. Call first in the frame's
-// window procedure; returns true when the message was handled.
-bool themeMenuBarMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT* result, const Palette& p);
-
-// GDI+ (anti-aliased drawing). Start once before drawing, stop at exit.
+#ifdef THEME_GDI_ONLY
+// The installer: GDI+ (anti-aliased drawing). Start once before drawing, stop at exit.
 void gdiplusStart();
 void gdiplusStop();
+#endif
 
-// A file type's icon, drawn on the fly: a page with a folded corner and a
-// coloured band carrying the extension (`ext` without the dot, any case;
-// "" for none). `size` is the square's side in pixels. The caller owns it.
-HICON themeFileTypeIcon(const std::wstring& ext, int size);
+// A file type's icon, drawn into the renderer's frame in the square `box`: a
+// page with a folded corner in the type's colour, the extension on it (`ext`
+// without the dot, any case; "" for none).
+void drawFileTypeIcon(HDC dc, const RECT& box, const std::wstring& ext);
+struct Palette;
+// A folder (open or not) or a drive, drawn in the square `box`.
+void drawFolderIcon(HDC dc, const RECT& box, bool open, bool drive, const Palette& p);
+// The menus' soft shadow round `r` (screen), just behind the window `above`:
+// a window of its own (see-through, shown by DirectComposition). DestroyWindow it with its window.
+HWND themeShadow(const RECT& r, HWND above, bool dark);
 
 // The diff band joining rows [a0, a1) on the left to [b0, b1) on the right:
 // filled between two S-curves, with a smooth border `penW` pixels wide that
@@ -65,6 +72,44 @@ void drawDiffBand(HDC dc, int W, float a0, float a1, float b0, float b1, COLORRE
 // ---- buttons: flat and square
 enum ButtonState { BTN_NORMAL, BTN_HOT, BTN_PRESSED, BTN_LATCHED, BTN_LATCHED_HOT };
 enum Glyph { GLYPH_LEFT, GLYPH_BOTH, GLYPH_RIGHT, GLYPH_UP, GLYPH_DOWN, GLYPH_CLOSE };
+
+// ---- icons of the app's windows and commands: thin line drawings in the
+// manner of Visual Studio Code's icons, drawn at any size in one colour.
+enum UiIcon {
+    UI_NONE = -1,
+    UI_SEARCH,      // the Search palette, Find
+    UI_FOLDER,      // the folder view
+    UI_CHANGES,     // Changelists (source control)
+    UI_WORKSPACE,   // Workspace Files
+    UI_HISTORY,     // File History
+    UI_TERMINAL,    // the terminal
+    UI_SCRIPTS,     // the Command Palette (scripts)
+    UI_SIDE,        // the side view (preview, data, hex ...)
+    UI_DIFF,        // the diff
+    UI_LAYOUT,      // layouts
+};
+void drawUiIcon(HDC dc, const RECT& r, UiIcon icon, COLORREF c);
+// The icon a menu command shows before its name (and the Search palette beside it).
+void themeSetMenuIcon(UINT id, UiIcon icon);
+UiIcon themeMenuIcon(UINT id);
+
+// ---- menus drawn by the app (in place of TrackPopupMenu): the same HMENU,
+// shown in the app's own windows, colours and fonts, without Windows' frame.
+struct MenuTrack {
+    HWND owner = nullptr;          // gets WM_INITMENUPOPUP for each menu before it shows
+    POINT at = {0, 0};             // where it opens (screen)
+    UINT flags = 0;                // TPM_RIGHTALIGN, TPM_BOTTOMALIGN
+    RECT exclude = {0, 0, 0, 0};   // a menu bar's name it drops from: below it, or above when there is no room
+    bool keyboard = false;         // opened from the keyboard: the first item is selected
+    HFONT font = nullptr;
+    std::function<int(POINT)> barAt;  // menu bar: which name is at a point of the screen (-1: none)
+    int barIndex = -1;             // menu bar: the one this menu belongs to
+    int barCount = 0;              // menu bar: how many menus it has (Left / Right go round)
+    int next = -1;                 // out (menu bar): another menu to open now
+    bool nextByKeys = false;       // out: asked for with Left / Right
+};
+// The command chosen (0: none). Returns when the menu is closed.
+UINT themeTrackMenu(HMENU menu, MenuTrack& t, const Palette& p);
 
 // A button that is always visible: a one-pixel outline and a fill that changes
 // with the state. Latched (a toggle that is on) is tinted with `tint` and
@@ -100,28 +145,18 @@ void drawStatusIcon(HDC dc, const RECT& r, StatusIcon icon, const Palette& p);
 // Only the mark of the state (the disc at the bottom right), over an icon drawn already in the same square.
 void drawStatusMark(HDC dc, const RECT& r, StatusIcon icon, const Palette& p);
 
-// ---- menus: drawn by us, square, full-width hover fill, padded text
-// Turns every item below the menu bar into an owner-drawn one (keeps its text).
-void themeOwnerDrawMenu(HMENU bar);
-void themeSetMenuText(HMENU bar, UINT id, const wchar_t* text);
-// The text of item `pos` of `m` ("label\tshortcut"), owner-drawn or not.
-#include <string>
+// ---- menus: plain HMENUs, shown by themeTrackMenu
+// The text of item `pos` of `m` ("label\tshortcut").
 std::wstring themeMenuItemText(HMENU m, int pos);
-// The same for a context menu (a popup on its own) and its submenus.
-void themeOwnerDrawPopup(HMENU popup);
-void themePopupColors(HMENU popup, const Palette& p);
-// Frees what themeOwnerDrawPopup attached to a popup; call before DestroyMenu.
-void themeReleasePopup(HMENU popup);
+// The text of command `id` anywhere in `bar` and its submenus.
+void themeSetMenuText(HMENU bar, UINT id, const wchar_t* text);
 void themeSetMenuRadio(HMENU bar, UINT id);  // checked shows a dot instead of a tick
-void themeMenuColors(HMENU bar, const Palette& p);
-void themeMeasureMenuItem(HWND hwnd, MEASUREITEMSTRUCT* mi, HFONT font);
-void themeDrawMenuItem(DRAWITEMSTRUCT* di, HFONT font, const Palette& p);
-// WM_MENUCHAR: owner-drawn items still open with their underlined letter.
-LRESULT themeMenuChar(HMENU menu, wchar_t ch);
 
-// ---- dialogs: push buttons drawn with drawButton, the default one filled with the
+#ifdef THEME_GDI_ONLY
+// ---- the installer's dialog: push buttons drawn with drawButton, the default one filled with the
 // accent; text boxes and lists get the same flat outline (themeDialog sets all of it up)
 bool themeDrawDialogButton(DRAWITEMSTRUCT* di, const Palette& p);
+#endif
 
 // WM_CTLCOLOR* for dialogs. Returns the brush to use, or 0 to let Windows decide.
 INT_PTR themeCtlColor(UINT msg, WPARAM wp, const Palette& p);

@@ -5,6 +5,8 @@
 #include <d3dcompiler.h>
 #include <dwrite.h>
 #include <dxgi1_2.h>
+#include <dcomp.h>
+#include <wincodec.h>
 
 #include <math.h>
 #include <stdlib.h>
@@ -39,6 +41,11 @@ struct Font {
 struct Target {
     HWND hwnd = nullptr;
     IDXGISwapChain1* swap = nullptr;  // a window's; none for a picture in memory
+    // See-through (targetSeeThrough): the swap chain is shown by DirectComposition, its alpha kept.
+    bool seeThrough = false;
+    IDCompositionDevice* comp = nullptr;
+    IDCompositionTarget* compTarget = nullptr;
+    IDCompositionVisual* compVisual = nullptr;
     ID3D11Texture2D* tex = nullptr;
     ID3D11RenderTargetView* view = nullptr;
     int w = 0, h = 0;
@@ -112,6 +119,7 @@ struct State {
     ID3D11ShaderResourceView* atlasView = nullptr;
     int shelfX = 1, shelfY = 1, shelfH = 0;  // the atlas fills in rows, left to right
     IDWriteFactory* dw = nullptr;
+    IWICImagingFactory* wic = nullptr;  // (for icons: made when first needed)
     std::vector<std::unique_ptr<Font>> fonts;
 };
 State S;
@@ -155,7 +163,8 @@ PSOut psMain(VSOut i) {
         c = atlas.Load(int3(int2(i.uv), 0)).rgb;
     }
     o.color = float4(rgb, 1.0);
-    o.cover = float4(c * i.color.a, i.color.a);
+    // (Alpha: how much is covered, for see-through targets; an opaque window ignores it.)
+    o.cover = float4(c * i.color.a, dot(c, float3(0.3333, 0.3334, 0.3333)) * i.color.a);
     return o;
 }
 )";
@@ -428,8 +437,9 @@ bool init(std::wstring* err, bool software) {
         bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC1_COLOR;
         bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC1_COLOR;
         bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-        bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+        // Alpha adds up the way colour does: a see-through target ends up with the colours multiplied by it.
+        bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_SRC1_ALPHA;
+        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC1_ALPHA;
         bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
         bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
         hr = S.dev->CreateBlendState(&bd, &S.blend);
@@ -497,6 +507,7 @@ void shutdown() {
     S.fonts.clear();
     if (S.ctx) S.ctx->ClearState();
     drop(S.dw);
+    drop(S.wic);
     drop(S.atlasView);
     drop(S.atlas);
     S.pictures.clear();
@@ -841,6 +852,32 @@ void sheetSet(Sheet* s, const unsigned char* bgrx, int w, int h) {
     S.ctx->UpdateSubresource(s->tex, 0, nullptr, px.data(), (UINT)(w * 4), 0);
 }
 
+void sheetSetBgra(Sheet* s, const unsigned char* bgra, int w, int h) {
+    if (!S.ready || !s || !bgra || w <= 0 || h <= 0) return;
+    if (!s->tex || w != s->w || h != s->h) {
+        drop(s->view);
+        drop(s->tex);
+        s->w = s->h = 0;
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = (UINT)w;
+        td.Height = (UINT)h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(S.dev->CreateTexture2D(&td, nullptr, &s->tex))) return;
+        if (FAILED(S.dev->CreateShaderResourceView(s->tex, nullptr, &s->view))) {
+            drop(s->tex);
+            return;
+        }
+        s->w = w;
+        s->h = h;
+    }
+    S.ctx->UpdateSubresource(s->tex, 0, nullptr, bgra, (UINT)(w * 4), 0);
+}
+
 void sheetFree(Sheet* s) {
     if (!s) return;
     S.sheets.erase(std::remove(S.sheets.begin(), S.sheets.end(), s), S.sheets.end());
@@ -851,35 +888,30 @@ void sheetFree(Sheet* s) {
 
 int addIcon(HICON icon, int size) {
     if (!S.ready || !icon || size <= 0) return -1;
-    BITMAPINFO bi = {};
-    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-    bi.bmiHeader.biWidth = size;
-    bi.bmiHeader.biHeight = -size;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HDC dc = CreateCompatibleDC(nullptr);
-    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    int id = -1;
-    if (bmp && bits) {
-        HGDIOBJ old = SelectObject(dc, bmp);
-        const size_t count = (size_t)size * (size_t)size;
-        memset(bits, 0, count * 4);
-        DrawIconEx(dc, 0, 0, icon, size, size, 0, nullptr, DI_NORMAL);
-        GdiFlush();
-        unsigned char* px = (unsigned char*)bits;
-        // An icon without an alpha channel leaves alpha at zero everywhere: what it drew is then solid.
-        bool anyAlpha = false;
-        for (size_t i = 0; i < count && !anyAlpha; i++) anyAlpha = px[i * 4 + 3] != 0;
-        if (!anyAlpha)
-            for (size_t i = 0; i < count; i++)
-                if (px[i * 4] || px[i * 4 + 1] || px[i * 4 + 2]) px[i * 4 + 3] = 255;
-        id = addImage(px, size, size);
-        SelectObject(dc, old);
+    // WIC makes a picture of the icon (with its alpha), at the size asked for, colours multiplied by alpha.
+    if (!S.wic) {
+        HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IWICImagingFactory), (void**)&S.wic);
+        if (hr == CO_E_NOTINITIALIZED) {
+            CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IWICImagingFactory), (void**)&S.wic);
+        }
+        if (FAILED(hr)) S.wic = nullptr;
     }
-    if (bmp) DeleteObject(bmp);
-    DeleteDC(dc);
+    if (!S.wic) return -1;
+    int id = -1;
+    IWICBitmap* bmp = nullptr;
+    IWICBitmapScaler* scaler = nullptr;
+    IWICFormatConverter* conv = nullptr;
+    if (SUCCEEDED(S.wic->CreateBitmapFromHICON(icon, &bmp)) && bmp && SUCCEEDED(S.wic->CreateBitmapScaler(&scaler)) && scaler &&
+        SUCCEEDED(scaler->Initialize(bmp, (UINT)size, (UINT)size, WICBitmapInterpolationModeFant)) && SUCCEEDED(S.wic->CreateFormatConverter(&conv)) &&
+        conv &&
+        SUCCEEDED(conv->Initialize(scaler, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        std::vector<unsigned char> px((size_t)size * (size_t)size * 4);
+        if (SUCCEEDED(conv->CopyPixels(nullptr, (UINT)size * 4, (UINT)px.size(), px.data()))) id = addImage(px.data(), size, size);
+    }
+    drop(conv);
+    drop(scaler);
+    drop(bmp);
     return id;
 }
 
@@ -936,6 +968,40 @@ Target* targetForWindow(HWND hwnd) {
     return t;
 }
 
+Target* targetSeeThrough(HWND hwnd, int w, int h) {
+    if (!S.ready || !S.factory || !hwnd || w <= 0 || h <= 0) return nullptr;
+    Target* t = new Target;
+    t->hwnd = hwnd;
+    t->seeThrough = true;
+    t->w = w;
+    t->h = h;
+    DXGI_SWAP_CHAIN_DESC1 sd = {};
+    sd.Width = (UINT)w;
+    sd.Height = (UINT)h;
+    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sd.SampleDesc.Count = 1;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.BufferCount = 2;
+    sd.Scaling = DXGI_SCALING_STRETCH;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    sd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+    IDXGIDevice* dxgi = nullptr;
+    HRESULT hr = S.factory->CreateSwapChainForComposition(S.dev, &sd, nullptr, &t->swap);
+    if (SUCCEEDED(hr)) hr = S.dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi);
+    if (SUCCEEDED(hr)) hr = DCompositionCreateDevice(dxgi, __uuidof(IDCompositionDevice), (void**)&t->comp);
+    drop(dxgi);
+    if (SUCCEEDED(hr)) hr = t->comp->CreateTargetForHwnd(hwnd, TRUE, &t->compTarget);
+    if (SUCCEEDED(hr)) hr = t->comp->CreateVisual(&t->compVisual);
+    if (SUCCEEDED(hr)) hr = t->compVisual->SetContent(t->swap);
+    if (SUCCEEDED(hr)) hr = t->compTarget->SetRoot(t->compVisual);
+    if (SUCCEEDED(hr)) hr = t->comp->Commit();
+    if (FAILED(hr) || FAILED(t->swap->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&t->tex)) || !makeView(t)) {
+        release(t);
+        return nullptr;
+    }
+    return t;
+}
+
 void resize(Target* t, int w, int h) {
     if (!S.ready || !t || w <= 0 || h <= 0 || (w == t->w && h == t->h)) return;
     S.ctx->OMSetRenderTargets(0, nullptr, nullptr);
@@ -966,6 +1032,9 @@ void release(Target* t) {
     if (S.ctx) S.ctx->OMSetRenderTargets(0, nullptr, nullptr);
     drop(t->view);
     drop(t->tex);
+    drop(t->compVisual);
+    drop(t->compTarget);
+    drop(t->comp);
     drop(t->swap);
     delete t;
 }
@@ -995,7 +1064,8 @@ void render(Target* t, const DrawList& list, COLORREF clear, bool vsync) {
             have = true;
         }
     }
-    const float back[4] = {GetRValue(clear) / 255.0f, GetGValue(clear) / 255.0f, GetBValue(clear) / 255.0f, 1.0f};
+    float back[4] = {GetRValue(clear) / 255.0f, GetGValue(clear) / 255.0f, GetBValue(clear) / 255.0f, 1.0f};
+    if (t->seeThrough) back[0] = back[1] = back[2] = back[3] = 0.0f;  // (nothing: what is behind the window shows)
     const float frame[4] = {2.0f / (float)t->w, 2.0f / (float)t->h, 1.0f / (float)kAtlasSize, 1.0f / (float)kAtlasSize};
     D3D11_VIEWPORT vp = {};
     vp.Width = (FLOAT)t->w;
@@ -1058,10 +1128,10 @@ bool readPixels(Target* t, std::vector<unsigned char>& bgra, int& w, int& h) { r
 
 // ====================================================================== the self-test and the test window
 //
-// --gfxtest draws the same scenes twice, with the renderer above and with GDI
-// (what the editor draws with today), and writes them as pictures beside a
-// report of what took how long. The pictures are how the renderer is checked
-// while nothing on screen uses it yet.
+// --gfxtest draws fixed scenes with the renderer (on the graphics card, then
+// with Windows' software renderer) and writes them as pictures beside a
+// report of what took how long. (GDI is not used for anything any more, so it
+// is no longer drawn beside them for comparison.)
 
 namespace {
 
@@ -1122,7 +1192,7 @@ std::wstring num(double v, int digits = 2) {
     return b;
 }
 
-// What a scene is drawn with: the renderer, or GDI.
+// What a scene is drawn with (the renderer).
 struct Painter {
     virtual ~Painter() {}
     virtual void rect(float x, float y, float w, float h, COLORREF c) = 0;
@@ -1147,62 +1217,6 @@ struct DxPainter : Painter {
     void text(int font, float x, float y, const std::wstring& s, COLORREF c) override { list.text(fonts[font], x, y, s, c); }
     void grid(float x, float y, const std::wstring& s, COLORREF c) override { list.textGrid(fonts[1], x, y, cell(), s.c_str(), s.size(), c); }
     float cell() override { return gfx::cellWidth(fonts[1]); }
-};
-
-struct GdiPainter : Painter {
-    HDC dc = nullptr;
-    HBITMAP bmp = nullptr;
-    HGDIOBJ oldBmp = nullptr;
-    HFONT fonts[3] = {};
-    unsigned char* bits = nullptr;
-    int w = 0, h = 0;
-    GdiPainter(int width, int height, float scale) : w(width), h(height) {
-        dc = CreateCompatibleDC(nullptr);
-        BITMAPINFO bi = {};
-        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-        bi.bmiHeader.biWidth = w;
-        bi.bmiHeader.biHeight = -h;
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        bi.bmiHeader.biCompression = BI_RGB;
-        void* p = nullptr;
-        bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &p, nullptr, 0);
-        bits = (unsigned char*)p;
-        oldBmp = SelectObject(dc, bmp);
-        SetBkMode(dc, TRANSPARENT);
-        for (int i = 0; i < 3; i++)
-            fonts[i] = CreateFontW(-(int)floorf(kSizes[i] * scale + 0.5f), 0, 0, 0, kWeights[i], 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                   CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, kFaces[i]);
-    }
-    ~GdiPainter() override {
-        SelectObject(dc, oldBmp);
-        for (HFONT f : fonts) DeleteObject(f);
-        DeleteObject(bmp);
-        DeleteDC(dc);
-    }
-    void rect(float x, float y, float rw, float rh, COLORREF c) override {
-        const RECT r = {(LONG)x, (LONG)y, (LONG)(x + rw), (LONG)(y + rh)};
-        SetBkColor(dc, c);
-        ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &r, L"", 0, nullptr);
-    }
-    void text(int font, float x, float y, const std::wstring& s, COLORREF c) override {
-        HGDIOBJ old = SelectObject(dc, fonts[font]);
-        SetTextColor(dc, c);
-        ExtTextOutW(dc, (int)x, (int)y, 0, nullptr, s.c_str(), (UINT)s.size(), nullptr);
-        SelectObject(dc, old);
-    }
-    void grid(float x, float y, const std::wstring& s, COLORREF c) override { text(1, x, y, s, c); }
-    float cell() override {
-        HGDIOBJ old = SelectObject(dc, fonts[1]);
-        SIZE sz = {};
-        GetTextExtentPoint32W(dc, L"0", 1, &sz);
-        SelectObject(dc, old);
-        return (float)sz.cx;
-    }
-    std::vector<unsigned char> pixels() {
-        GdiFlush();
-        return std::vector<unsigned char>(bits, bits + (size_t)w * (size_t)h * 4);
-    }
 };
 
 const int kSceneW = 920, kSceneH = 520;  // at 100%
@@ -1482,25 +1496,6 @@ BenchResult benchDx() {
     return res;
 }
 
-double benchGdi() {
-    GdiPainter p(kBenchW, kBenchH, 1.0f);
-    const std::vector<std::wstring> lines = benchLines();
-    HFONT f = CreateFontW(-15, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
-                          kFaces[1]);
-    HGDIOBJ old = SelectObject(p.dc, f);
-    SetTextColor(p.dc, RGB(30, 30, 30));
-    const double t0 = clockMs();
-    for (int i = 0; i < kBenchFrames; i++) {
-        p.rect(0, 0, (float)kBenchW, (float)kBenchH, RGB(255, 255, 255));
-        for (int r = 0; r < kBenchRows; r++) ExtTextOutW(p.dc, 8, 4 + 19 * r, 0, nullptr, lines[(size_t)r].c_str(), (UINT)lines[(size_t)r].size(), nullptr);
-    }
-    GdiFlush();
-    const double total = clockMs() - t0;
-    SelectObject(p.dc, old);
-    DeleteObject(f);
-    return total / kBenchFrames;
-}
-
 int selfTest(const std::wstring& dir) {
     CreateDirectoryW(dir.c_str(), nullptr);
     std::wstring report = L"JustNotepad renderer self-test\r\n\r\n";
@@ -1557,21 +1552,6 @@ int selfTest(const std::wstring& dir) {
                   L" ms, drawing it " + num(b.draw, 3) + L" ms\r\n\r\n";
         gfx::shutdown();
     }
-
-    report += L"[gdi]\r\n";
-    for (float s : scales) {
-        const int w = (int)(kSceneW * s), h = (int)(kSceneH * s);
-        GdiPainter p(w, h, s);
-        scene(p, s);
-        const std::wstring file = s == 1.0f ? L"gdi_100.bmp" : L"gdi_150.bmp";
-        if (gfxWriteBmp(dir + L"\\" + file, p.pixels(), w, h)) {
-            report += file + L"\r\n";
-        } else {
-            report += file + L": FAILED\r\n";
-            failures++;
-        }
-    }
-    report += L"a screen of text, the same: " + num(benchGdi(), 3) + L" ms a frame\r\n";
 
     const std::string utf8 = "\xEF\xBB\xBF" + toUtf8(report);
     writeFile(dir + L"\\report.txt", utf8.data(), utf8.size());

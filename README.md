@@ -45,7 +45,7 @@ Prefer no installer? [Download the zip](https://github.com/martinpetkovski/JustN
 
 ## Version control
 
-Nothing to set up. JustNotepad finds `git.exe` and `p4.exe` on its own (PATH, registry, usual install folders) and uses your existing login. Source Control > Connect lets you pick a Perforce server, user and workspace if you need to.
+Nothing to set up. JustNotepad finds `git.exe` and `p4.exe` on its own (PATH, registry, usual install folders) and uses your existing login. Source Control > Connect lets you pick a Perforce server, user and workspace if you need to, and add more than one: each workspace is used for the files in its folder.
 
 - **Perforce files check themselves out** the moment you start typing.
 - The status bar shows the branch or the have/head revision and how many changes you have.
@@ -91,7 +91,7 @@ Versions are `<major>.<yyMMdd>.<n>`, where n counts releases on the same day. `p
 | Path | What |
 |---|---|
 | `src/core/` | Portable core, no OS headers: piece tree, line index, layout, diff, syntax highlighting, UTF helpers |
-| `src/win/` | Win32 front end: window, painting, input, tabs, session, theme, dialogs, version control, updater |
+| `src/win/` | Win32 front end: window, input, tabs, session, theme, version control, updater; the DirectX 11 renderer (`gfx`, `dxui`, `vgdi`: everything on screen, no GDI) and the app's own controls and dialogs (`ui_*`) |
 | `src/setup/` | The installer / uninstaller (carries `JustNotepad.exe` inside it) |
 | `tests/` | Differential tests and benchmark for the core |
 | `docs/` | The website (`site.md` is its text; `index.html` is generated from it) and the icon |

@@ -5,6 +5,7 @@
 #include <commctrl.h>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -45,22 +46,13 @@ struct Root {
     bool caretShown = false;
 };
 
-// One of Windows' own controls inside a root: shown as a picture of itself.
-struct Bridge {
-    gfx::Sheet* sheet = nullptr;
-    int w = 0, h = 0;
-    bool dirty = true;
-    bool printing = false;
-    ULONGLONG at = 0;  // when the picture was taken
-};
-
 bool g_on = false;
 HINSTANCE g_inst = nullptr;
 Colors g_colors;
 void (*g_overlay)(HWND, HDC) = nullptr;
+bool (*g_moving)() = nullptr;  // something on screen moves by itself (see moving)
 std::vector<std::unique_ptr<Root>> g_roots;
 std::vector<HWND> g_refused;  // top-level windows that could not be given a swap chain: not tried again
-std::unordered_map<HWND, Bridge> g_bridges;
 
 const wchar_t kCanvasClass[] = L"JustNotepadCanvas";
 
@@ -105,123 +97,7 @@ void ask(Root& r) {
     RedrawWindow(r.hwnd, nullptr, nullptr, RDW_INTERNALPAINT);
 }
 
-// ---------------------------------------------------------------- Windows' own controls
-
-// Messages after which a control may look different.
-bool changes(UINT msg) {
-    if (msg >= WM_KEYFIRST && msg <= WM_KEYLAST) return true;
-    if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) return true;
-    if (msg >= 0x00B0 && msg <= 0x00DF) return true;  // EM_...
-    if (msg >= 0x1000 && msg < 0x1400) return true;   // LVM_..., TVM_..., HDM_...
-    switch (msg) {
-    case WM_NCPAINT:
-    case WM_SETFOCUS:
-    case WM_KILLFOCUS:
-    case WM_SETTEXT:
-    case WM_ENABLE:
-    case WM_SIZE:
-    case WM_CUT:
-    case WM_PASTE:
-    case WM_CLEAR:
-    case WM_UNDO:
-    case WM_VSCROLL:
-    case WM_HSCROLL:
-    case WM_MOUSELEAVE:
-    case WM_NCMOUSEMOVE:
-    case WM_NCMOUSELEAVE:
-    case WM_NCLBUTTONDOWN:
-    case WM_CAPTURECHANGED:
-    case WM_TIMER:
-    case WM_SETFONT:
-    case WM_SETREDRAW:
-    case WM_STYLECHANGED:
-    case WM_THEMECHANGED: return true;
-    default: return false;
-    }
-}
-
-LRESULT CALLBACK bridgeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
-    auto it = g_bridges.find(hwnd);
-    if (it == g_bridges.end()) return DefSubclassProc(hwnd, msg, wp, lp);
-    if (msg == WM_NCDESTROY) {
-        gfx::sheetFree(it->second.sheet);
-        g_bridges.erase(it);
-        RemoveWindowSubclass(hwnd, bridgeProc, kSubclass);
-        return DefSubclassProc(hwnd, msg, wp, lp);
-    }
-    if (it->second.printing) return DefSubclassProc(hwnd, msg, wp, lp);
-    if (msg == WM_PAINT && !wp) {
-        // What it would draw now would not be seen: the next frame takes a picture of it instead.
-        ValidateRect(hwnd, nullptr);
-        it->second.dirty = true;
-        request(hwnd);
-        return 0;
-    }
-    const LRESULT res = DefSubclassProc(hwnd, msg, wp, lp);
-    if (changes(msg)) {
-        it = g_bridges.find(hwnd);  // (the message may have been its last)
-        if (it != g_bridges.end()) it->second.dirty = true;
-        // (No frame is asked for here: one follows every message the app handles, and a
-        // message the app sends the control while it draws must not start another.)
-    }
-    return res;
-}
-
-// The control as it would draw itself now, its frame and scroll bars included.
-void capture(HWND c, Bridge& b, int w, int h) {
-    BITMAPINFO bi = {};
-    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-    bi.bmiHeader.biWidth = w;
-    bi.bmiHeader.biHeight = -h;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HBITMAP bmp = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!bmp || !bits) return;
-    HDC mem = CreateCompatibleDC(nullptr);
-    HGDIOBJ old = SelectObject(mem, bmp);
-    const RECT all = {0, 0, w, h};
-    HBRUSH back = CreateSolidBrush(g_colors.back);
-    FillRect(mem, &all, back);
-    DeleteObject(back);
-    b.printing = true;
-    SendMessageW(c, WM_PRINT, (WPARAM)mem, PRF_CLIENT | PRF_NONCLIENT | PRF_CHILDREN | PRF_ERASEBKGND);
-    GdiFlush();
-    // (The control may be gone by now, and `b` with it: found again before it is touched.)
-    const auto it = g_bridges.find(c);
-    if (it != g_bridges.end()) {
-        it->second.printing = false;
-        gfx::sheetSet(it->second.sheet, (const unsigned char*)bits, w, h);
-        it->second.w = w;
-        it->second.h = h;
-    }
-    SelectObject(mem, old);
-    DeleteDC(mem);
-    DeleteObject(bmp);
-}
-
-void bridged(Root& r, HWND c, const RECT& wr, const RECT& vis) {
-    const int w = wr.right - wr.left, h = wr.bottom - wr.top;
-    if (w <= 0 || h <= 0) return;
-    auto it = g_bridges.find(c);
-    if (it == g_bridges.end()) {
-        it = g_bridges.emplace(c, Bridge()).first;
-        it->second.sheet = gfx::sheetMake();
-        SetWindowSubclass(c, bridgeProc, kSubclass, 0);
-    }
-    const ULONGLONG now = GetTickCount64();
-    if (it->second.dirty || it->second.w != w || it->second.h != h || now - it->second.at >= kIdleMs) {
-        it->second.dirty = false;
-        it->second.at = now;
-        capture(c, it->second, w, h);
-        it = g_bridges.find(c);
-        if (it == g_bridges.end()) return;
-    }
-    r.list.pushClip(vis);
-    r.list.sheet(it->second.sheet, (float)wr.left, (float)wr.top);
-    r.list.popClip();
-}
+void scrollBars(Root& r, HWND c, const RECT& wr, const RECT& cl, const RECT& vis, bool wholeFrame);
 
 // ---------------------------------------------------------------- a frame
 
@@ -237,51 +113,115 @@ void paintWindow(Root& r, HWND hwnd, int ox, int oy, const RECT& clip) {
     ValidateRect(hwnd, nullptr);
 }
 
-// What Windows draws around a window's inside: the scroll bars of a window that has them (WS_VSCROLL, WS_HSCROLL).
-// They still work as Windows' own (the mouse on them is Windows' business); only how they look is ours.
-void nonClient(Root& r, HWND c, const RECT& wr, const RECT& cl, const RECT& vis) {
+// Scroll bars, as current apps draw them: no arrows, no grooves; a thin
+// rounded thumb on a quiet track, wider while the mouse is over the bar.
+// They still work as Windows' own (the mouse on them is Windows' business);
+// only how they look is ours. `wholeFrame`: the whole of the frame around the
+// inside is covered (the app's own windows); otherwise only the bars (a
+// control of Windows' with an outline of its own, shown as its picture).
+void scrollBars(Root& r, HWND c, const RECT& wr, const RECT& cl, const RECT& vis, bool wholeFrame) {
     gfx::DrawList& L = r.list;
     L.pushClip(vis);
     auto fill = [&](LONG l, LONG t, LONG rr, LONG b, COLORREF col) {
         if (rr > l && b > t) L.rect((float)l, (float)t, (float)(rr - l), (float)(b - t), col);
     };
-    fill(wr.left, wr.top, wr.right, cl.top, g_colors.track);
-    fill(wr.left, cl.bottom, wr.right, wr.bottom, g_colors.track);
-    fill(wr.left, cl.top, cl.left, cl.bottom, g_colors.track);
-    fill(cl.right, cl.top, wr.right, cl.bottom, g_colors.track);
+    if (wholeFrame) {
+        fill(wr.left, wr.top, wr.right, cl.top, g_colors.track);
+        fill(wr.left, cl.bottom, wr.right, wr.bottom, g_colors.track);
+        fill(wr.left, cl.top, cl.left, cl.bottom, g_colors.track);
+        fill(cl.right, cl.top, wr.right, cl.bottom, g_colors.track);
+    }
     POINT mouse = {0, 0};
     GetCursorPos(&mouse);
     MapWindowPoints(nullptr, r.hwnd, &mouse, 1);
     const LONG ids[2] = {(LONG)OBJID_VSCROLL, (LONG)OBJID_HSCROLL};
+    RECT bars[2] = {};
+    bool shown[2] = {false, false};
     for (int i = 0; i < 2; i++) {
         SCROLLBARINFO sbi = {};
         sbi.cbSize = sizeof(sbi);
         if (!GetScrollBarInfo(c, ids[i], &sbi)) continue;
-        if (sbi.rgstate[0] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN | STATE_SYSTEM_UNAVAILABLE)) continue;
-        if (sbi.xyThumbBottom <= sbi.xyThumbTop) continue;
+        if (sbi.rgstate[0] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN)) continue;
         RECT bar = sbi.rcScrollBar;
         MapWindowPoints(nullptr, r.hwnd, (POINT*)&bar, 2);
+        bars[i] = bar;
+        shown[i] = true;
+        if (!wholeFrame) fill(bar.left, bar.top, bar.right, bar.bottom, g_colors.track);
+        if ((sbi.rgstate[0] & STATE_SYSTEM_UNAVAILABLE) || sbi.xyThumbBottom <= sbi.xyThumbTop) continue;
         const bool vertical = i == 0;
-        const LONG thick = vertical ? bar.right - bar.left : bar.bottom - bar.top;
+        const float thick = (float)(vertical ? bar.right - bar.left : bar.bottom - bar.top);
         const bool over = PtInRect(&bar, mouse) != 0, held = (sbi.rgstate[3] & STATE_SYSTEM_PRESSED) != 0;
-        const LONG inset = over || held ? std::max<LONG>(1, thick / 6) : std::max<LONG>(1, thick / 4);
+        // A thin rounded thumb: a quarter of the bar's width at rest, half of it while the mouse is over the bar.
+        const float w = over || held ? std::max(3.0f, thick * 0.5f) : std::max(2.0f, thick * 0.25f);
         const COLORREF col = over || held ? g_colors.thumbHot : g_colors.thumb;
-        if (vertical) fill(bar.left + inset, bar.top + sbi.xyThumbTop, bar.right - inset, bar.top + sbi.xyThumbBottom, col);
-        else fill(bar.left + sbi.xyThumbTop, bar.top + inset, bar.left + sbi.xyThumbBottom, bar.bottom - inset, col);
-        // The arrows at the two ends.
-        const float a = (float)sbi.dxyLineButton, k = (float)thick * 0.18f;
-        if (a > 2) {
-            const float cx = (float)(bar.left + bar.right) / 2.0f, cy = (float)(bar.top + bar.bottom) / 2.0f;
-            if (vertical) {
-                const float y0 = (float)bar.top + a / 2.0f, y1 = (float)bar.bottom - a / 2.0f;
-                L.triangle(cx - k, y0 + k * 0.6f, cx + k, y0 + k * 0.6f, cx, y0 - k * 0.6f, col);
-                L.triangle(cx - k, y1 - k * 0.6f, cx + k, y1 - k * 0.6f, cx, y1 + k * 0.6f, col);
-            } else {
-                const float x0 = (float)bar.left + a / 2.0f, x1 = (float)bar.right - a / 2.0f;
-                L.triangle(x0 + k * 0.6f, cy - k, x0 + k * 0.6f, cy + k, x0 - k * 0.6f, cy, col);
-                L.triangle(x1 - k * 0.6f, cy - k, x1 - k * 0.6f, cy + k, x1 + k * 0.6f, cy, col);
+        // Exactly where Windows has the thumb (the mouse drags Windows' own:
+        // drawn anywhere else it would not keep up with the mouse, and a press
+        // on what looks like the thumb could land on the track or an arrow).
+        const float span = (float)(vertical ? bar.bottom - bar.top : bar.right - bar.left);
+        const float pad = std::max(1.0f, thick * 0.1f);
+        float p0 = (float)sbi.xyThumbTop + pad, p1 = (float)sbi.xyThumbBottom - pad;
+        if (p1 - p0 < w * 2) {  // never shorter than a round dot and a bit
+            const float mid = ((float)sbi.xyThumbTop + (float)sbi.xyThumbBottom) / 2;
+            p0 = std::max(0.0f, mid - w);
+            p1 = std::min(span, p0 + w * 2);
+        }
+        const float rad = w / 2;
+        if (vertical) {
+            const float cx = (float)(bar.left + bar.right) / 2, y0 = (float)bar.top + p0, y1 = (float)bar.top + p1;
+            L.rect(cx - rad, y0 + rad, w, std::max(0.0f, y1 - y0 - w), col);
+            L.disc(cx, y0 + rad, rad, col);
+            L.disc(cx, y1 - rad, rad, col);
+        } else {
+            const float cy = (float)(bar.top + bar.bottom) / 2, x0 = (float)bar.left + p0, x1 = (float)bar.left + p1;
+            L.rect(x0 + rad, cy - rad, std::max(0.0f, x1 - x0 - w), w, col);
+            L.disc(x0 + rad, cy, rad, col);
+            L.disc(x1 - rad, cy, rad, col);
+        }
+    }
+    if (!wholeFrame && shown[0] && shown[1])  // the square where the two bars meet
+        fill(bars[0].left, bars[1].top, bars[0].right, bars[1].bottom, g_colors.track);
+    L.popClip();
+}
+
+void nonClient(Root& r, HWND c, const RECT& wr, const RECT& cl, const RECT& vis) { scrollBars(r, c, wr, cl, vis, true); }
+
+// Shadows inside the edges past which a window's content goes on (it can be
+// scrolled that way): a soft band at the top when it is scrolled down, at
+// the bottom when there is more below, and the same at the sides.
+void insetShadows(Root& r, HWND c, const RECT& cl, const RECT& vis) {
+    if (g_colors.insetAlpha <= 0.0f) return;
+    const LONG st = GetWindowLongW(c, GWL_STYLE);
+    if (!(st & (WS_VSCROLL | WS_HSCROLL))) return;
+    RECT in;
+    if (!IntersectRect(&in, &cl, &vis)) return;
+    const int dpi = (int)GetDpiForWindow(c);
+    // Wide and soft: it reaches 24 px in, strongest on the very edge pixel and
+    // fading off like light (exponentially), so there is no line where it ends.
+    const int depth = std::max(8, MulDiv(24, dpi ? dpi : 96, 96));
+    gfx::DrawList& L = r.list;
+    L.pushClip(in);
+    // A band `depth` deep inside one edge, darkest at the edge.
+    auto band = [&](int edge) {  // 0 top, 1 bottom, 2 left, 3 right
+        const float tail = std::exp(-4.0f);
+        for (int k = 0; k < depth; k++) {
+            const float t = ((float)k + 0.5f) / (float)depth;
+            const float a = g_colors.insetAlpha * (std::exp(-4.0f * t) - tail) / (1.0f - tail);
+            switch (edge) {
+            case 0: L.rect((float)cl.left, (float)(cl.top + k), (float)(cl.right - cl.left), 1.0f, g_colors.inset, a); break;
+            case 1: L.rect((float)cl.left, (float)(cl.bottom - 1 - k), (float)(cl.right - cl.left), 1.0f, g_colors.inset, a); break;
+            case 2: L.rect((float)(cl.left + k), (float)cl.top, 1.0f, (float)(cl.bottom - cl.top), g_colors.inset, a); break;
+            default: L.rect((float)(cl.right - 1 - k), (float)cl.top, 1.0f, (float)(cl.bottom - cl.top), g_colors.inset, a); break;
             }
         }
+    };
+    const int bars[2] = {SB_VERT, SB_HORZ};
+    const LONG flags[2] = {WS_VSCROLL, WS_HSCROLL};
+    for (int i = 0; i < 2; i++) {
+        if (!(st & flags[i])) continue;
+        SCROLLINFO si = {sizeof(si), SIF_ALL};
+        if (!GetScrollInfo(c, bars[i], &si) || si.nPage == 0 || si.nMax - si.nMin + 1 <= (int)si.nPage) continue;
+        if (si.nPos > si.nMin) band(i == 0 ? 0 : 2);
+        if (si.nPos + (int)si.nPage <= si.nMax) band(i == 0 ? 1 : 3);
     }
     L.popClip();
 }
@@ -299,10 +239,7 @@ void children(Root& r, HWND parent, const RECT& clip, int depth) {
         MapWindowPoints(nullptr, r.hwnd, (POINT*)&wr, 2);
         RECT vis;
         if (!IntersectRect(&vis, &wr, &clip)) continue;
-        if (!ours(c)) {
-            bridged(r, c, wr, vis);
-            continue;
-        }
+        if (!ours(c)) continue;  // (a window that is not the app's: there are none, nothing of Windows' is drawn)
         RECT cr;
         GetClientRect(c, &cr);
         POINT o = {0, 0};
@@ -312,6 +249,7 @@ void children(Root& r, HWND parent, const RECT& clip, int depth) {
         RECT cvis;
         if (!IntersectRect(&cvis, &cl, &clip)) continue;
         paintWindow(r, c, o.x, o.y, cvis);
+        if (IsWindow(c)) insetShadows(r, c, cl, cvis);
         if (IsWindow(c)) children(r, c, cvis, depth + 1);
     }
 }
@@ -365,7 +303,6 @@ void frame(Root& r) {
     r.inFrame = true;
     r.again = false;
     r.list.clear();
-    vg::frame(true);
     paintWindow(r, r.hwnd, 0, 0, rc);
     children(r, r.hwnd, rc, 0);
     caret(r);
@@ -379,7 +316,6 @@ void frame(Root& r) {
     r.inFrame = false;
     r.lastFrame = GetTickCount64();
     gfx::render(r.target, r.list, g_colors.back, false);
-    vg::frame(false);
     r.drawnAt = nowMs();
     r.cost = r.drawnAt - began;
     if (r.again) ask(r);
@@ -419,7 +355,9 @@ LRESULT CALLBACK rootProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, D
             DWORD pid = 0;
             GetWindowThreadProcessId(GetForegroundWindow(), &pid);
             const ULONGLONG every = pid == GetCurrentProcessId() ? kIdleMs : kAwayMs;
-            if (GetTickCount64() - r->lastFrame >= every || (r->caretWnd && caretPhase(*r) != r->caretShown)) ask(*r);
+            if (GetTickCount64() - r->lastFrame >= every || (r->caretWnd && caretPhase(*r) != r->caretShown) ||
+                (g_moving && g_moving()))
+                ask(*r);
             return 0;
         }
         break;
@@ -475,6 +413,38 @@ void stray(HWND hwnd) { request(hwnd); }
 
 }  // namespace
 
+bool drawNow(HWND top) {
+    if (!g_on || !top) return false;
+    Root* r = rootOf(top);
+    if (!r) r = attach(top);
+    if (!r) return false;
+    frame(*r);
+    return true;
+}
+
+void leaveAlone(HWND top, bool on) {
+    g_refused.erase(std::remove(g_refused.begin(), g_refused.end(), top), g_refused.end());
+    if (on) g_refused.push_back(top);
+}
+
+// Dragging a scroll bar's thumb runs a loop of Windows' own, which the app's
+// message loop never sees: no frame would follow the scrolling but the slow
+// tick. Every scroll a window handles (WM_VSCROLL, WM_HSCROLL, the wheel) is
+// caught here and followed by a frame, as often as frames can be drawn.
+HHOOK g_scrollHook = nullptr;
+LRESULT CALLBACK scrollHook(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION && g_on) {
+        const CWPRETSTRUCT* m = (const CWPRETSTRUCT*)lp;
+        if (m->message == WM_VSCROLL || m->message == WM_HSCROLL || m->message == WM_MOUSEWHEEL || m->message == WM_MOUSEHWHEEL) {
+            if (Root* r = rootOf(GetAncestor(m->hwnd, GA_ROOT))) {
+                if (!r->inFrame && r->target && nowMs() - r->drawnAt >= std::max(8.0, 2.0 * r->cost)) frame(*r);
+                else ask(*r);
+            }
+        }
+    }
+    return CallNextHookEx(g_scrollHook, code, wp, lp);
+}
+
 bool start(std::wstring* err) {
     if (g_on) return true;
     if (!gfx::init(err)) return false;
@@ -487,23 +457,9 @@ bool start(std::wstring* err) {
     RegisterClassExW(&wc);
     g_on = true;
     vg::hooks(drawn, stray);
+    if (!g_scrollHook) g_scrollHook = SetWindowsHookExW(WH_CALLWNDPROCRET, scrollHook, nullptr, GetCurrentThreadId());
     return true;
 }
-
-void stop() {
-    if (!g_on) return;
-    vg::hooks(nullptr, nullptr);
-    while (!g_roots.empty()) {
-        const HWND top = g_roots.back()->hwnd;
-        RemoveWindowSubclass(top, rootProc, kSubclass);
-        detach(top);
-    }
-    g_on = false;
-    vg::forget();
-    gfx::shutdown();
-}
-
-bool on() { return g_on; }
 
 void colors(const Colors& c) {
     g_colors = c;
@@ -519,10 +475,6 @@ bool paint(const MSG& m) {
         // A window inside wants to be painted. Its paint code is not run for
         // that (nothing it drew would be seen): the frame runs it.
         ValidateRect(m.hwnd, nullptr);
-        for (HWND w = m.hwnd; w && w != top; w = GetParent(w)) {  // a control of Windows (or a part of one): its picture is taken anew
-            const auto it = g_bridges.find(w);
-            if (it != g_bridges.end()) it->second.dirty = true;
-        }
         if (m.hwnd == r->canvas) return true;
     }
     if (r->inFrame) r->again = true;
@@ -555,6 +507,8 @@ void request(HWND inside) {
 
 void overlay(void (*draw)(HWND top, HDC dc)) { g_overlay = draw; }
 
+void moving(bool (*anything)()) { g_moving = anything; }
+
 HWND windowAt(POINT screen) {
     HWND w = WindowFromPoint(screen);
     for (auto& r : g_roots) {
@@ -574,13 +528,6 @@ HWND windowAt(POINT screen) {
         return at;
     }
     return w;
-}
-
-const gfx::DrawList* frameNow(HWND top) {
-    Root* r = rootOf(top);
-    if (!r) return nullptr;
-    frame(*r);
-    return &r->list;
 }
 
 }  // namespace dxui

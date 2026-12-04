@@ -14,67 +14,77 @@ IDI_APP ICON "icon.ico"
 IDD_GOTO DIALOGEX 0, 0, 180, 54
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Go To Line"
+CLASS "JNDialog"
 FONT 9, "Segoe UI"
 BEGIN
-    LTEXT           "&Line number:", -1, 8, 10, 52, 10
-    EDITTEXT        IDC_LINE, 62, 8, 110, 13, ES_AUTOHSCROLL | ES_NUMBER
-    DEFPUSHBUTTON   "Go To", IDOK, 66, 32, 50, 14
-    PUSHBUTTON      "Cancel", IDCANCEL, 122, 32, 50, 14
+    CONTROL         "&Line number:", -1, "JNStatic", SS_LEFT | WS_GROUP, 8, 10, 52, 10
+    CONTROL         "", IDC_LINE, "JNEdit", ES_LEFT | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | ES_NUMBER, 62, 8, 110, 13
+    CONTROL         "Go To", IDOK, "JNButton", BS_DEFPUSHBUTTON | WS_TABSTOP, 66, 32, 50, 14
+    CONTROL         "Cancel", IDCANCEL, "JNButton", BS_PUSHBUTTON | WS_TABSTOP, 122, 32, 50, 14
 END
 
 IDD_COMMIT DIALOGEX 0, 0, 340, 238
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Submit"
+CLASS "JNDialog"
 FONT 9, "Segoe UI"
 BEGIN
-    LTEXT           "&Files to submit (untick to leave a file out):", -1, 8, 8, 320, 10
-    CONTROL         "", IDC_FILES, "SysListView32", LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 8, 20, 324, 92
-    LTEXT           "&Description:", -1, 8, 118, 100, 10
-    EDITTEXT        IDC_MSG, 8, 130, 324, 80, ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_TABSTOP
-    DEFPUSHBUTTON   "&Submit", IDOK, 226, 216, 50, 14
-    PUSHBUTTON      "Cancel", IDCANCEL, 282, 216, 50, 14
+    CONTROL         "&Files to submit (untick to leave a file out):", -1, "JNStatic", SS_LEFT | WS_GROUP, 8, 8, 320, 10
+    CONTROL         "", IDC_FILES, "JNList", LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 8, 20, 324, 92
+    CONTROL         "&Description:", -1, "JNStatic", SS_LEFT | WS_GROUP, 8, 118, 100, 10
+    CONTROL         "", IDC_MSG, "JNEdit", ES_LEFT | WS_BORDER | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_TABSTOP, 8, 130, 324, 80
+    CONTROL         "&Submit", IDOK, "JNButton", BS_DEFPUSHBUTTON | WS_TABSTOP, 226, 216, 50, 14
+    CONTROL         "Cancel", IDCANCEL, "JNButton", BS_PUSHBUTTON | WS_TABSTOP, 282, 216, 50, 14
 END
 
 
-IDD_VCSCONNECT DIALOGEX 0, 0, 280, 198
+IDD_VCSCONNECT DIALOGEX 0, 0, 280, 264
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Connect to Version Control"
+CLASS "JNDialog"
 FONT 9, "Segoe UI"
 BEGIN
-    LTEXT           "&Use:", -1, 8, 10, 70, 10
-    COMBOBOX        IDC_VCS_KIND, 80, 8, 192, 60, CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL
-    GROUPBOX        "Git", -1, 8, 26, 264, 30
-    LTEXT           "&git.exe:", -1, 16, 40, 60, 10
-    EDITTEXT        IDC_GIT_EXE, 80, 38, 184, 13, ES_AUTOHSCROLL
-    GROUPBOX        "Perforce", -1, 8, 60, 264, 98
-    LTEXT           "&p4.exe:", -1, 16, 74, 60, 10
-    EDITTEXT        IDC_P4_EXE, 80, 72, 184, 13, ES_AUTOHSCROLL
-    LTEXT           "&Server (P4PORT):", -1, 16, 92, 62, 10
-    EDITTEXT        IDC_P4_PORT, 80, 90, 184, 13, ES_AUTOHSCROLL
-    LTEXT           "Us&er (P4USER):", -1, 16, 110, 62, 10
-    EDITTEXT        IDC_P4_USER, 80, 108, 184, 13, ES_AUTOHSCROLL
-    LTEXT           "&Workspace:", -1, 16, 128, 62, 10
-    EDITTEXT        IDC_P4_CLIENT, 80, 126, 184, 13, ES_AUTOHSCROLL
-    AUTOCHECKBOX    "&Check out files automatically when I start editing", IDC_AUTOCHECKOUT, 16, 142, 248, 12
-    LTEXT           "Leave a field empty to detect it, or to use what Git and Perforce already use.", -1, 8, 162, 264, 10
-    PUSHBUTTON      "&Test", IDC_VCS_TEST, 8, 176, 50, 14
-    DEFPUSHBUTTON   "OK", IDOK, 166, 176, 50, 14
-    PUSHBUTTON      "Cancel", IDCANCEL, 222, 176, 50, 14
+    CONTROL         "&Use:", -1, "JNStatic", SS_LEFT | WS_GROUP, 8, 10, 70, 10
+    CONTROL         "", IDC_VCS_KIND, "JNCombo", CBS_DROPDOWNLIST | WS_TABSTOP, 80, 8, 192, 13
+    CONTROL         "Git", -1, "JNButton", BS_GROUPBOX, 8, 26, 264, 30
+    CONTROL         "&git.exe:", -1, "JNStatic", SS_LEFT | WS_GROUP, 16, 40, 60, 10
+    CONTROL         "", IDC_GIT_EXE, "JNEdit", ES_LEFT | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 80, 38, 184, 13
+    CONTROL         "Perforce", -1, "JNButton", BS_GROUPBOX, 8, 60, 264, 164
+    CONTROL         "&p4.exe:", -1, "JNStatic", SS_LEFT | WS_GROUP, 16, 74, 60, 10
+    CONTROL         "", IDC_P4_EXE, "JNEdit", ES_LEFT | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 80, 72, 184, 13
+    CONTROL         "Co&nnections:", -1, "JNStatic", SS_LEFT | WS_GROUP, 16, 92, 62, 10
+    CONTROL         "", IDC_P4_LIST, "JNListBox", LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY | WS_VSCROLL | WS_BORDER | WS_TABSTOP, 80, 90, 128, 46
+    CONTROL         "&Add", IDC_P4_ADD, "JNButton", BS_PUSHBUTTON | WS_TABSTOP, 214, 90, 50, 14
+    CONTROL         "&Remove", IDC_P4_REMOVE, "JNButton", BS_PUSHBUTTON | WS_TABSTOP, 214, 108, 50, 14
+    CONTROL         "&Server (P4PORT):", -1, "JNStatic", SS_LEFT | WS_GROUP, 16, 144, 62, 10
+    CONTROL         "", IDC_P4_PORT, "JNEdit", ES_LEFT | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 80, 142, 184, 13
+    CONTROL         "Us&er (P4USER):", -1, "JNStatic", SS_LEFT | WS_GROUP, 16, 162, 62, 10
+    CONTROL         "", IDC_P4_USER, "JNEdit", ES_LEFT | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 80, 160, 184, 13
+    CONTROL         "&Workspace:", -1, "JNStatic", SS_LEFT | WS_GROUP, 16, 180, 62, 10
+    CONTROL         "", IDC_P4_CLIENT, "JNEdit", ES_LEFT | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 80, 178, 184, 13
+    CONTROL         "&Folder:", -1, "JNStatic", SS_LEFT | WS_GROUP, 16, 198, 62, 10
+    CONTROL         "", IDC_P4_ROOT, "JNEdit", ES_LEFT | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 80, 196, 184, 13
+    CONTROL         "&Check out files automatically when I start editing", IDC_AUTOCHECKOUT, "JNButton", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 210, 248, 12
+    CONTROL         "Leave a field empty to detect it, or to use what Git and Perforce already use.", -1, "JNStatic", SS_LEFT | WS_GROUP, 8, 228, 264, 10
+    CONTROL         "&Test", IDC_VCS_TEST, "JNButton", BS_PUSHBUTTON | WS_TABSTOP, 8, 242, 50, 14
+    CONTROL         "OK", IDOK, "JNButton", BS_DEFPUSHBUTTON | WS_TABSTOP, 166, 242, 50, 14
+    CONTROL         "Cancel", IDCANCEL, "JNButton", BS_PUSHBUTTON | WS_TABSTOP, 222, 242, 50, 14
 END
 
 IDD_ABOUT DIALOGEX 0, 0, 220, 122
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "About JustNotepad"
+CLASS "JNDialog"
 FONT 9, "Segoe UI"
 BEGIN
-    ICON            IDI_APP, IDC_ABOUT_ICON, 14, 14, 21, 20
-    LTEXT           "JustNotepad", IDC_ABOUT_TITLE, 45, 11, 165, 16
-    LTEXT           "", IDC_ABOUT_VERSION, 45, 30, 165, 9
-    LTEXT           "Created by Martin Petkovski", -1, 45, 42, 165, 9
-    LTEXT           "Free and open source under the MIT License.", -1, 45, 54, 165, 9
-    CONTROL         "<a href=""https://www.najjak.com/JustNotepad/"">Official Website</a>", IDC_ABOUT_LINK, "SysLink", WS_TABSTOP, 45, 68, 165, 10
-    PUSHBUTTON      "Check for &Updates", IDC_ABOUT_UPDATE, 45, 98, 80, 14
-    DEFPUSHBUTTON   "OK", IDOK, 160, 98, 50, 14
+    CONTROL         "", IDC_ABOUT_ICON, "JNStatic", SS_ICON, 14, 14, 21, 20
+    CONTROL         "JustNotepad", IDC_ABOUT_TITLE, "JNStatic", SS_LEFT | WS_GROUP, 45, 11, 165, 16
+    CONTROL         "", IDC_ABOUT_VERSION, "JNStatic", SS_LEFT | WS_GROUP, 45, 30, 165, 9
+    CONTROL         "Created by Martin Petkovski", -1, "JNStatic", SS_LEFT | WS_GROUP, 45, 42, 165, 9
+    CONTROL         "Free and open source under the MIT License.", -1, "JNStatic", SS_LEFT | WS_GROUP, 45, 54, 165, 9
+    CONTROL         "<a href=""https://www.najjak.com/JustNotepad/"">Official Website</a>", IDC_ABOUT_LINK, "JNLink", WS_TABSTOP, 45, 68, 165, 10
+    CONTROL         "Check for &Updates", IDC_ABOUT_UPDATE, "JNButton", BS_PUSHBUTTON | WS_TABSTOP, 45, 98, 80, 14
+    CONTROL         "OK", IDOK, "JNButton", BS_DEFPUSHBUTTON | WS_TABSTOP, 160, 98, 50, 14
 END
 
 // The app's own message box (msgBox in main.cpp). It is sized and laid out
@@ -82,26 +92,28 @@ END
 IDD_MESSAGE DIALOGEX 0, 0, 220, 64
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "JustNotepad"
+CLASS "JNDialog"
 FONT 9, "Segoe UI"
 BEGIN
-    CONTROL         "", IDC_MESSAGE_ICON, "Static", SS_ICON, 8, 8, 21, 20
-    LTEXT           "", IDC_MESSAGE_TEXT, 36, 8, 176, 24, SS_NOPREFIX
-    DEFPUSHBUTTON   "OK", IDOK, 8, 42, 50, 14
-    PUSHBUTTON      "&Yes", IDYES, 62, 42, 50, 14
-    PUSHBUTTON      "&No", IDNO, 116, 42, 50, 14
-    PUSHBUTTON      "Cancel", IDCANCEL, 162, 42, 50, 14
+    CONTROL         "", IDC_MESSAGE_ICON, "JNStatic", SS_ICON, 8, 8, 21, 20
+    CONTROL         "", IDC_MESSAGE_TEXT, "JNStatic", SS_LEFT | WS_GROUP | SS_NOPREFIX, 36, 8, 176, 24
+    CONTROL         "OK", IDOK, "JNButton", BS_DEFPUSHBUTTON | WS_TABSTOP, 8, 42, 50, 14
+    CONTROL         "&Yes", IDYES, "JNButton", BS_PUSHBUTTON | WS_TABSTOP, 62, 42, 50, 14
+    CONTROL         "&No", IDNO, "JNButton", BS_PUSHBUTTON | WS_TABSTOP, 116, 42, 50, 14
+    CONTROL         "Cancel", IDCANCEL, "JNButton", BS_PUSHBUTTON | WS_TABSTOP, 162, 42, 50, 14
 END
 
 // A one-line question (inputBox in main.cpp).
 IDD_INPUT DIALOGEX 0, 0, 260, 58
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "JustNotepad"
+CLASS "JNDialog"
 FONT 9, "Segoe UI"
 BEGIN
-    LTEXT           "", IDC_INPUT_LABEL, 8, 8, 244, 10, SS_NOPREFIX
-    EDITTEXT        IDC_INPUT_TEXT, 8, 20, 244, 13, ES_AUTOHSCROLL
-    DEFPUSHBUTTON   "OK", IDOK, 146, 36, 50, 14
-    PUSHBUTTON      "Cancel", IDCANCEL, 202, 36, 50, 14
+    CONTROL         "", IDC_INPUT_LABEL, "JNStatic", SS_LEFT | WS_GROUP | SS_NOPREFIX, 8, 8, 244, 10
+    CONTROL         "", IDC_INPUT_TEXT, "JNEdit", ES_LEFT | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 8, 20, 244, 13
+    CONTROL         "OK", IDOK, "JNButton", BS_DEFPUSHBUTTON | WS_TABSTOP, 146, 36, 50, 14
+    CONTROL         "Cancel", IDCANCEL, "JNButton", BS_PUSHBUTTON | WS_TABSTOP, 202, 36, 50, 14
 END
 
 // Which changelist (pickChangelist in main.cpp): a box to type in over the
@@ -109,13 +121,14 @@ END
 IDD_PICKCL DIALOGEX 0, 0, 300, 176
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Changelist"
+CLASS "JNDialog"
 FONT 9, "Segoe UI"
 BEGIN
-    LTEXT           "", IDC_PICK_LABEL, 8, 8, 284, 10, SS_NOPREFIX
-    EDITTEXT        IDC_PICK_FIND, 8, 20, 284, 13, ES_AUTOHSCROLL
-    LISTBOX         IDC_PICK_LIST, 8, 36, 284, 112, LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY | WS_VSCROLL | WS_BORDER | WS_TABSTOP
-    DEFPUSHBUTTON   "OK", IDOK, 186, 154, 50, 14
-    PUSHBUTTON      "Cancel", IDCANCEL, 242, 154, 50, 14
+    CONTROL         "", IDC_PICK_LABEL, "JNStatic", SS_LEFT | WS_GROUP | SS_NOPREFIX, 8, 8, 284, 10
+    CONTROL         "", IDC_PICK_FIND, "JNEdit", ES_LEFT | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 8, 20, 284, 13
+    CONTROL         "", IDC_PICK_LIST, "JNListBox", LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY | WS_VSCROLL | WS_BORDER | WS_TABSTOP, 8, 36, 284, 112
+    CONTROL         "OK", IDOK, "JNButton", BS_DEFPUSHBUTTON | WS_TABSTOP, 186, 154, 50, 14
+    CONTROL         "Cancel", IDCANCEL, "JNButton", BS_PUSHBUTTON | WS_TABSTOP, 242, 154, 50, 14
 END
 
 // The Layouts window (layoutsProc in main.cpp): the saved layouts, which the
@@ -123,17 +136,18 @@ END
 IDD_LAYOUTS DIALOGEX 0, 0, 310, 198
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Layouts"
+CLASS "JNDialog"
 FONT 9, "Segoe UI"
 BEGIN
-    LISTBOX         IDC_LAY_LIST, 8, 8, 216, 152, LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY | WS_VSCROLL | WS_BORDER | WS_TABSTOP
-    DEFPUSHBUTTON   "&Load", IDC_LAY_LOAD, 232, 8, 70, 14
-    PUSHBUTTON      "&Save", IDC_LAY_SAVE, 232, 28, 70, 14
-    PUSHBUTTON      "Save &As New...", IDC_LAY_SAVEAS, 232, 46, 70, 14
-    PUSHBUTTON      "&Rename...", IDC_LAY_RENAME, 232, 66, 70, 14
-    PUSHBUTTON      "&Delete", IDC_LAY_DELETE, 232, 84, 70, 14
-    PUSHBUTTON      "Reset to De&fault", IDC_LAY_RESET, 232, 128, 70, 14
-    PUSHBUTTON      "Close", IDCANCEL, 232, 146, 70, 14
-    LTEXT           "Save keeps the layout in use (which panels are open and where everything is) in the selected one; Load puts the selected one in use. The layout in use is saved by itself whenever it changes, and JustNotepad starts with it.", IDC_LAY_HINT, 8, 166, 294, 26
+    CONTROL         "", IDC_LAY_LIST, "JNListBox", LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY | WS_VSCROLL | WS_BORDER | WS_TABSTOP, 8, 8, 216, 152
+    CONTROL         "&Load", IDC_LAY_LOAD, "JNButton", BS_DEFPUSHBUTTON | WS_TABSTOP, 232, 8, 70, 14
+    CONTROL         "&Save", IDC_LAY_SAVE, "JNButton", BS_PUSHBUTTON | WS_TABSTOP, 232, 28, 70, 14
+    CONTROL         "Save &As New...", IDC_LAY_SAVEAS, "JNButton", BS_PUSHBUTTON | WS_TABSTOP, 232, 46, 70, 14
+    CONTROL         "&Rename...", IDC_LAY_RENAME, "JNButton", BS_PUSHBUTTON | WS_TABSTOP, 232, 66, 70, 14
+    CONTROL         "&Delete", IDC_LAY_DELETE, "JNButton", BS_PUSHBUTTON | WS_TABSTOP, 232, 84, 70, 14
+    CONTROL         "Reset to De&fault", IDC_LAY_RESET, "JNButton", BS_PUSHBUTTON | WS_TABSTOP, 232, 128, 70, 14
+    CONTROL         "Close", IDCANCEL, "JNButton", BS_PUSHBUTTON | WS_TABSTOP, 232, 146, 70, 14
+    CONTROL         "Save keeps the layout in use (which panels are open and where everything is) in the selected one; Load puts the selected one in use. The layout in use is saved by itself whenever it changes, and JustNotepad starts with it.", IDC_LAY_HINT, "JNStatic", SS_LEFT | WS_GROUP, 8, 166, 294, 26
 END
 
 // Changelists, Workspace Files and File History are not dialogs: they are

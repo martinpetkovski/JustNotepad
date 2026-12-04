@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cctype>
 #include <cwchar>
+#include <cwctype>
 #include <mutex>
 
 #include "vcs.h"
@@ -208,9 +209,14 @@ std::wstring findP4() {
     return path;
 }
 
+void p4Forget();
+
 void setVcsConnection(const VcsConnection& c) {
-    std::lock_guard<std::mutex> lock(g_connMutex);
-    g_conn = c;
+    {
+        std::lock_guard<std::mutex> lock(g_connMutex);
+        g_conn = c;
+    }
+    p4Forget();  // (what was learned of the old connections)
 }
 
 VcsConnection vcsConnection() {
@@ -224,15 +230,133 @@ std::wstring gitCmd() {
     return exe.empty() ? L"git" : quoteArg(exe);
 }
 
-std::wstring p4Cmd() {
+std::wstring p4Program() {
     VcsConnection c = vcsConnection();
     std::wstring exe = c.p4Exe.empty() ? findP4() : c.p4Exe;
-    std::wstring s = exe.empty() ? L"p4" : quoteArg(exe);
-    if (!c.p4Port.empty()) s += L" -p " + quoteArg(c.p4Port);
-    if (!c.p4User.empty()) s += L" -u " + quoteArg(c.p4User);
-    if (!c.p4Client.empty()) s += L" -c " + quoteArg(c.p4Client);
+    return exe.empty() ? L"p4" : quoteArg(exe);
+}
+
+namespace {
+// A folder as compared: back slashes, no slash at the end, lower case.
+std::wstring folderKey(std::wstring s) {
+    for (wchar_t& ch : s) ch = ch == L'/' ? L'\\' : (wchar_t)towlower(ch);
+    while (s.size() > 3 && s.back() == L'\\') s.pop_back();
     return s;
 }
+
+bool folderUnder(const std::wstring& d, const std::wstring& r) {  // (both folderKey)
+    return !d.empty() && !r.empty() && d.compare(0, r.size(), r) == 0 && (d.size() == r.size() || d[r.size()] == L'\\' || r.back() == L'\\');
+}
+
+// Which connection the files below a folder are of, as found out by asking
+// each connection in turn (p4CmdFind, queryPerforce): for connections that
+// were given no folder. Forgotten when the settings change.
+std::mutex g_learnMutex;
+std::vector<std::pair<std::wstring, P4Connection>> g_learned;  // (folderKey, connection)
+
+bool sameConnection(const P4Connection& a, const P4Connection& b) {
+    return a.port == b.port && a.user == b.user && a.client == b.client && a.root == b.root;
+}
+}  // namespace
+
+void p4Forget() {
+    std::lock_guard<std::mutex> lock(g_learnMutex);
+    g_learned.clear();
+}
+
+void p4Learn(const std::wstring& folder, const P4Connection& p) {
+    const std::wstring k = folderKey(folder);
+    if (k.empty()) return;
+    std::lock_guard<std::mutex> lock(g_learnMutex);
+    for (auto& e : g_learned)
+        if (e.first == k) {
+            e.second = p;
+            return;
+        }
+    g_learned.emplace_back(k, p);
+}
+
+bool p4ConnectionFor(const VcsConnection& c, const std::wstring& dir, P4Connection& out) {
+    const std::wstring d = folderKey(dir);
+    const P4Connection *best = nullptr, *anyFile = nullptr;
+    size_t bestLen = 0;
+    for (const P4Connection& p : c.p4) {
+        if (p.root.empty()) {
+            if (!anyFile) anyFile = &p;
+            continue;
+        }
+        const std::wstring r = folderKey(p.root);
+        if (folderUnder(d, r) && r.size() > bestLen) {
+            best = &p;
+            bestLen = r.size();
+        }
+    }
+    // What was found out by asking, where it is more particular than the folders given.
+    {
+        std::lock_guard<std::mutex> lock(g_learnMutex);
+        for (const auto& e : g_learned)
+            if (folderUnder(d, e.first) && e.first.size() > bestLen) {
+                out = e.second;
+                return true;
+            }
+    }
+    if (!best) best = anyFile;
+    if (!best) return false;
+    out = *best;
+    return true;
+}
+
+std::wstring p4CmdOf(const P4Connection& p) {
+    std::wstring s = p4Program();
+    if (!p.port.empty()) s += L" -p " + quoteArg(p.port);
+    if (!p.user.empty()) s += L" -u " + quoteArg(p.user);
+    if (!p.client.empty()) s += L" -c " + quoteArg(p.client);
+    return s;
+}
+
+std::wstring p4Cmd(const std::wstring& dir) {
+    P4Connection p;
+    return p4ConnectionFor(vcsConnection(), dir, p) ? p4CmdOf(p) : p4Program();
+}
+
+namespace {
+// Is it known for sure which connection a folder's files are of (a folder
+// given in the settings, or found out)? Otherwise the connections are asked.
+bool p4Settled(const VcsConnection& c, const std::wstring& dir) {
+    if (c.p4.size() <= 1) return true;  // (one or none: nothing to choose)
+    const std::wstring d = folderKey(dir);
+    for (const P4Connection& p : c.p4)
+        if (!p.root.empty() && folderUnder(d, folderKey(p.root))) return true;
+    std::lock_guard<std::mutex> lock(g_learnMutex);
+    for (const auto& e : g_learned)
+        if (folderUnder(d, e.first)) return true;
+    return false;
+}
+
+// The connections to try for a folder: the one it would get first, then the
+// others, then p4's own settings (when no connection is just those).
+std::vector<P4Connection> p4Candidates(const VcsConnection& c, const std::wstring& dir) {
+    std::vector<P4Connection> v;
+    P4Connection first;
+    if (p4ConnectionFor(c, dir, first)) v.push_back(first);
+    for (const P4Connection& p : c.p4) {
+        bool have = false;
+        for (const P4Connection& q : v) have = have || sameConnection(p, q);
+        if (!have) v.push_back(p);
+    }
+    bool own = false;
+    for (const P4Connection& q : v) own = own || (q.port.empty() && q.user.empty() && q.client.empty());
+    if (!own) v.push_back(P4Connection());
+    return v;
+}
+
+std::wstring connName(const P4Connection& p) {
+    if (p.port.empty() && p.user.empty() && p.client.empty()) return L"p4's own settings";
+    std::wstring s = p.client.empty() ? std::wstring(L"(no workspace)") : p.client;
+    if (!p.port.empty()) s += L" @ " + p.port;
+    return s;
+}
+}  // namespace
 
 namespace {
 
@@ -327,7 +451,35 @@ VcsInfo queryVcs(const std::wstring& path, size_t maxBase) {
     if (only == VcsKind::Git) return v;
     VcsInfo p4 = queryPerforce(path, dir, maxBase);
     if (p4.kind == VcsKind::Perforce || git.kind == VcsKind::None) return p4;
+    git.why = p4.why;
     return git;  // untracked in Git and unknown to Perforce: a new Git file
+}
+
+namespace {
+// After a connection turned out to be the one for a folder: its workspace's
+// root is learned (all of the workspace is then known), else the folder.
+void p4LearnFrom(const P4Connection& p, const std::wstring& dir) {
+    const RunResult info = runProcess(p4CmdOf(p) + L" -ztag info", dir, 6000, false, 1 << 16);
+    const std::wstring root = widen(ztag(info.out, "clientRoot"));
+    if (!root.empty() && root != L"null" && folderUnder(folderKey(dir), folderKey(root))) p4Learn(root, p);
+    else p4Learn(dir, p);
+}
+}  // namespace
+
+std::wstring p4CmdFind(const std::wstring& dir) {
+    const VcsConnection c = vcsConnection();
+    if (dir.empty() || p4Settled(c, dir)) return p4Cmd(dir);
+    // Each in turn: the one whose workspace holds the folder.
+    for (const P4Connection& p : p4Candidates(c, dir)) {
+        const RunResult info = runProcess(p4CmdOf(p) + L" -ztag info", dir, 6000, false, 1 << 16);
+        if (!info.started) break;  // (no p4.exe: none will do)
+        const std::wstring client = widen(ztag(info.out, "clientName")), root = widen(ztag(info.out, "clientRoot"));
+        if (client.empty() || client == L"*unknown*" || root.empty() || root == L"null") continue;
+        if (!folderUnder(folderKey(dir), folderKey(root))) continue;
+        p4Learn(root, p);
+        return p4CmdOf(p);
+    }
+    return p4Cmd(dir);
 }
 
 // Perforce part of queryVcs.
@@ -335,8 +487,35 @@ VcsInfo queryPerforce(const std::wstring& path, const std::wstring& dir, size_t 
     VcsInfo v;
     // Perforce: ask the server about the file. This fails fast when p4.exe is
     // not installed and is bounded by the timeout when the server is away.
-    RunResult st = runProcess(p4Cmd() + L" -ztag fstat \"" + path + L"\"", dir, 6000, false, 1 << 16);
-    if (!st.started || st.timedOut || ztag(st.out, "depotFile").empty()) return v;
+    // With more than one connection and none known for the folder yet, each
+    // is asked in turn until one has the file. (Their errors too: when the
+    // file is no connection's, why not is shown.)
+    const VcsConnection c = vcsConnection();
+    const bool settled = p4Settled(c, dir);
+    const std::vector<P4Connection> tries = settled ? std::vector<P4Connection>{} : p4Candidates(c, dir);
+    RunResult st;
+    std::wstring errors;
+    bool found = false;
+    for (size_t i = 0; i < (settled ? 1 : tries.size()); i++) {
+        const std::wstring cmd = settled ? p4Cmd(dir) : p4CmdOf(tries[i]);
+        st = runProcess(cmd + L" -ztag fstat \"" + path + L"\"", dir, 6000, true, 1 << 16);
+        if (st.started && !st.timedOut && !ztag(st.out, "depotFile").empty()) {
+            found = true;
+            if (!settled) p4LearnFrom(tries[i], dir);  // (the commands below, and every later one here, use it)
+            break;
+        }
+        std::wstring why = !st.started ? std::wstring(L"p4.exe could not be started.")
+                         : st.timedOut ? std::wstring(L"the server did not answer in time.")
+                                       : widen(trim(st.out));
+        if (why.size() > 400) why.resize(400);
+        errors += (settled ? std::wstring() : connName(tries[i]) + L": ") + why + L"\n";
+        if (!st.started) break;
+    }
+    if (!found) {
+        while (!errors.empty() && errors.back() == L'\n') errors.pop_back();
+        v.why = errors;
+        return v;
+    }
     v.kind = VcsKind::Perforce;
     std::string have = ztag(st.out, "haveRev"), head = ztag(st.out, "headRev"), action = ztag(st.out, "action");
     std::string depot = ztag(st.out, "depotFile"), headAction = ztag(st.out, "headAction");
@@ -367,7 +546,7 @@ VcsInfo queryPerforce(const std::wstring& path, const std::wstring& dir, size_t 
     }
     if (action == "branch" || action == "integrate" || action == "add" || action == "move/add") {
         // Integrated / branched files: compare with the source of the pending resolve.
-        RunResult rs = runProcess(p4Cmd() + L" -ztag resolved \"" + path + L"\"", dir, 6000, false, 1 << 16);
+        RunResult rs = runProcess(p4Cmd(dir) + L" -ztag resolved \"" + path + L"\"", dir, 6000, false, 1 << 16);
         std::string from = ztag(rs.out, "fromFile"), endFrom = ztag(rs.out, "endFromRev");
         if (!from.empty()) candidates.push_back(from + (endFrom.empty() ? "" : "#" + endFrom));
     }
@@ -377,7 +556,7 @@ VcsInfo queryPerforce(const std::wstring& path, const std::wstring& dir, size_t 
     // lookup `p4 diff` and P4V use), then the newest depot revision.
     candidates.push_back(pathU8 + "#have");
     if (head.empty()) {
-        RunResult fl = runProcess(p4Cmd() + L" -ztag files \"" + widen(depot) + L"\"", dir, 6000, false, 1 << 16);
+        RunResult fl = runProcess(p4Cmd(dir) + L" -ztag files \"" + widen(depot) + L"\"", dir, 6000, false, 1 << 16);
         std::string rev = ztag(fl.out, "rev"), act = ztag(fl.out, "action");
         if (!rev.empty() && act.find("delete") == std::string::npos) candidates.push_back(depot + "#" + rev);
     }
@@ -391,7 +570,7 @@ VcsInfo queryPerforce(const std::wstring& path, const std::wstring& dir, size_t 
     std::string lastErr;
     for (const std::string& rev : candidates) {
         // Depot syntax, so the answer does not depend on the workspace mapping.
-        RunResult pr = runProcess(p4Cmd() + L" print -q \"" + widen(rev) + L"\"", dir, 20000, false, maxBase);
+        RunResult pr = runProcess(p4Cmd(dir) + L" print -q \"" + widen(rev) + L"\"", dir, 20000, false, maxBase);
         if (pr.started && !pr.timedOut && !pr.truncated && pr.exitCode == 0) {
             v.haveBase = true;
             v.baseFrom = widen(rev);
@@ -403,7 +582,7 @@ VcsInfo queryPerforce(const std::wstring& path, const std::wstring& dir, size_t 
             break;
         }
         // Re-run with stderr to learn why (rare path, so the extra call is fine).
-        RunResult why = runProcess(p4Cmd() + L" print -q \"" + widen(rev) + L"\"", dir, 20000, true, 4096);
+        RunResult why = runProcess(p4Cmd(dir) + L" print -q \"" + widen(rev) + L"\"", dir, 20000, true, 4096);
         lastErr = pr.timedOut ? "The Perforce server did not answer." : trim(why.out);
         if (lastErr.size() > 300) lastErr.resize(300);
     }
@@ -464,7 +643,7 @@ bool fileHistory(const std::wstring& path, VcsKind kind, std::vector<Revision>& 
     if (kind == VcsKind::Perforce) {
         wchar_t m[16];
         swprintf(m, 16, L"%d", max);
-        RunResult r = runProcess(p4Cmd() + L" -ztag filelog -l -m " + m + L" \"" + path + L"\"", dir, 30000, true, 16u << 20);
+        RunResult r = runProcess(p4Cmd(dir) + L" -ztag filelog -l -m " + m + L" \"" + path + L"\"", dir, 30000, true, 16u << 20);
         if (!r.started) return err = L"p4.exe could not be started.", false;
         if (r.timedOut) return err = L"The Perforce server did not answer.", false;
         const std::string depot = ztag(r.out, "depotFile");
@@ -540,13 +719,13 @@ bool fileHistory(const std::wstring& path, VcsKind kind, std::vector<Revision>& 
 bool fetchRevision(const std::wstring& path, VcsKind kind, const std::wstring& spec, size_t maxBytes,
                    std::vector<jnp::u8>& out, std::wstring& err) {
     const std::wstring dir = dirOf(path);
-    RunResult r = kind == VcsKind::Perforce ? runProcess(p4Cmd() + L" print -q \"" + spec + L"\"", dir, 30000, false, maxBytes)
+    RunResult r = kind == VcsKind::Perforce ? runProcess(p4Cmd(dir) + L" print -q \"" + spec + L"\"", dir, 30000, false, maxBytes)
                                             : runProcess(gitCmd() + L" show \"" + spec + L"\"", dir, 30000, false, maxBytes);
     if (!r.started) return err = L"The version control tool could not be started.", false;
     if (r.timedOut) return err = L"The server did not answer.", false;
     if (r.truncated) return err = L"That revision is too large to compare.", false;
     if (r.exitCode != 0) {
-        RunResult why = kind == VcsKind::Perforce ? runProcess(p4Cmd() + L" print -q \"" + spec + L"\"", dir, 30000, true, 4096)
+        RunResult why = kind == VcsKind::Perforce ? runProcess(p4Cmd(dir) + L" print -q \"" + spec + L"\"", dir, 30000, true, 4096)
                                                   : runProcess(gitCmd() + L" show \"" + spec + L"\"", dir, 30000, true, 4096);
         return err = widen(trimNl(why.out)), false;
     }
@@ -557,17 +736,6 @@ bool fetchRevision(const std::wstring& path, VcsKind kind, const std::wstring& s
 // ---------------------------------------------------------------- blame
 
 namespace {
-long long parseP4Date(const std::string& d) {  // "2026/11/20" -> seconds (UTC midnight)
-    int y = 0, m = 0, dd = 0;
-    if (sscanf_s(d.c_str(), "%d/%d/%d", &y, &m, &dd) != 3) return 0;
-    // Days from civil (Howard Hinnant), good for any Gregorian date.
-    y -= m <= 2;
-    const long long era = (y >= 0 ? y : y - 399) / 400;
-    const unsigned yoe = (unsigned)(y - era * 400);
-    const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + dd - 1;
-    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return (era * 146097 + (long long)doe - 719468) * 86400;
-}
 }  // namespace
 
 bool blameFile(const std::wstring& path, VcsKind kind, Blame& out, std::wstring& err) {
@@ -628,12 +796,12 @@ bool blameFile(const std::wstring& path, VcsKind kind, Blame& out, std::wstring&
     if (kind == VcsKind::Perforce) {
         // Change number per line (-c), no header (-q). Users and dates come
         // from filelog: works with every server, unlike annotate -u.
-        RunResult r = runProcess(p4Cmd() + L" annotate -c -q \"" + path + L"#have\"", dir, 60000, false, 256u << 20);
+        RunResult r = runProcess(p4Cmd(dir) + L" annotate -c -q \"" + path + L"#have\"", dir, 60000, false, 256u << 20);
         if (!r.started) return err = L"p4.exe could not be started.", false;
         if (r.timedOut) return err = L"p4 annotate timed out.", false;
         if (r.truncated) return err = L"The file is too large to annotate.", false;
         if (r.exitCode != 0) {
-            RunResult why = runProcess(p4Cmd() + L" annotate -c -q \"" + path + L"#have\"", dir, 30000, true, 4096);
+            RunResult why = runProcess(p4Cmd(dir) + L" annotate -c -q \"" + path + L"#have\"", dir, 30000, true, 4096);
             return err = widen(trimNl(why.out)), false;
         }
         std::vector<std::pair<std::string, int>> seen;
@@ -691,7 +859,7 @@ bool blameFile(const std::wstring& path, VcsKind kind, Blame& out, std::wstring&
         int asked = 0;
         for (BlameInfo& bi : out.infos) {
             if (!bi.who.empty() || ++asked > 40) continue;
-            RunResult d = runProcess(p4Cmd() + L" -ztag describe -s " + bi.change, dir, 15000, false, 1u << 20);
+            RunResult d = runProcess(p4Cmd(dir) + L" -ztag describe -s " + bi.change, dir, 15000, false, 1u << 20);
             bi.who = widen(ztag(d.out, "user"));
             bi.time = atoll(ztag(d.out, "time").c_str());
         }
