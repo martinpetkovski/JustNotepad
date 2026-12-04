@@ -23,6 +23,8 @@
 #include <thread>
 #include <vector>
 
+#include "vgdi.h"  // (last: from here on the GDI names are vgdi's)
+
 namespace {
 
 // ---- pseudo console API, looked up at run time (older Windows lacks it)

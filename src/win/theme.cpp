@@ -23,6 +23,29 @@ using std::min;
 }  // namespace Gdiplus
 #include <objidl.h>
 #include <gdiplus.h>
+
+#include <memory>
+
+#ifdef THEME_GDI_ONLY
+// The setup program uses this file too, and draws with GDI alone: there is no
+// renderer in it, and no virtual device context ever comes this way.
+namespace gfx {
+struct DrawList {
+    template <class... A> void triangle(A&&...) {}
+    template <class... A> void line(A&&...) {}
+    template <class... A> void disc(A&&...) {}
+    template <class... A> void ring(A&&...) {}
+    template <class... A> void rect(A&&...) {}
+};
+}  // namespace gfx
+namespace vg {
+inline bool isVirtual(HDC) { return false; }
+inline gfx::DrawList* target(HDC, int*, int*) { return nullptr; }
+}  // namespace vg
+#else
+#include "gfx.h"
+#include "vgdi.h"  // (last: from here on the GDI names are vgdi's)
+#endif
 #pragma comment(lib, "gdiplus.lib")
 
 #pragma comment(lib, "dwmapi.lib")
@@ -404,6 +427,175 @@ void gdiplusStop() {
 
 // The colour of a file type: families share one (C and C++ blue, scripts
 // green ...); any other extension gets a hue of its own from its letters.
+// ---------------------------------------------------------------- shapes with smooth edges
+//
+// What the glyphs and icons below are made of, on either kind of device
+// context: GDI+ draws them on a real one, the DirectX renderer on a virtual
+// one (vgdi.h). Coordinates are pixels with (0, 0) at the corner of the first.
+
+namespace {
+
+struct Fpt {
+    float x, y;
+};
+
+class Shapes {
+public:
+    // `half`: (0, 0) is the corner of the first pixel; false: its middle (GDI+ as it comes).
+    explicit Shapes(HDC dc, bool half = true) {
+        if (vg::isVirtual(dc)) {
+            int ox = 0, oy = 0;
+            list_ = vg::target(dc, &ox, &oy);
+            ox_ = (float)ox + (half ? 0.0f : 0.5f);
+            oy_ = (float)oy + (half ? 0.0f : 0.5f);
+        } else if (g_gdiplusToken) {
+            gr_.reset(new Gdiplus::Graphics(dc));
+            gr_->SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            if (half) gr_->SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        }
+    }
+    bool ok() const { return list_ || gr_; }
+
+    // A filled shape without dents (the corners in order).
+    void fill(const Fpt* p, int n, COLORREF c) {
+        if (n < 3) return;
+        if (gr_) {
+            Gdiplus::SolidBrush b(color(c));
+            gr_->FillPolygon(&b, (const Gdiplus::PointF*)p, n);
+            return;
+        }
+        if (!list_) return;
+        for (int i = 1; i + 1 < n; i++)
+            list_->triangle(ox_ + p[0].x, oy_ + p[0].y, ox_ + p[i].x, oy_ + p[i].y, ox_ + p[i + 1].x, oy_ + p[i + 1].y, c);
+        // The edges again as smooth lines, half a pixel inside, so that they are not jagged.
+        float mx = 0, my = 0;
+        for (int i = 0; i < n; i++) {
+            mx += p[i].x;
+            my += p[i].y;
+        }
+        mx /= (float)n;
+        my /= (float)n;
+        for (int i = 0; i < n; i++) {
+            const Fpt a = p[i], b = p[(i + 1) % n];
+            float nx = -(b.y - a.y), ny = b.x - a.x;
+            const float len = sqrtf(nx * nx + ny * ny);
+            if (len < 0.01f) continue;
+            nx /= len;
+            ny /= len;
+            if ((mx - a.x) * nx + (my - a.y) * ny < 0) {
+                nx = -nx;
+                ny = -ny;
+            }
+            list_->line(ox_ + a.x + nx * 0.5f, oy_ + a.y + ny * 0.5f, ox_ + b.x + nx * 0.5f, oy_ + b.y + ny * 0.5f, 1.0f, c);
+        }
+    }
+    // Lines from point to point, `w` thick; `closed`: and back to the first; `round`: with round ends and corners.
+    void stroke(const Fpt* p, int n, COLORREF c, float w, bool closed, bool round) {
+        if (n < 2) return;
+        if (gr_) {
+            Gdiplus::Pen pen(color(c), w);
+            if (round) {
+                pen.SetStartCap(Gdiplus::LineCapRound);
+                pen.SetEndCap(Gdiplus::LineCapRound);
+                pen.SetLineJoin(Gdiplus::LineJoinRound);
+            }
+            if (closed) gr_->DrawPolygon(&pen, (const Gdiplus::PointF*)p, n);
+            else gr_->DrawLines(&pen, (const Gdiplus::PointF*)p, n);
+            return;
+        }
+        if (!list_) return;
+        const int segments = closed ? n : n - 1;
+        for (int i = 0; i < segments; i++) {
+            const Fpt a = p[i], b = p[(i + 1) % n];
+            list_->line(ox_ + a.x, oy_ + a.y, ox_ + b.x, oy_ + b.y, w, c);
+        }
+        // Where two lines meet, a disc fills the notch between them.
+        for (int i = 0; i < n; i++) {
+            const bool end = !closed && (i == 0 || i == n - 1);
+            if (end && !round) continue;
+            list_->disc(ox_ + p[i].x, oy_ + p[i].y, w / 2.0f, c);
+        }
+    }
+    void line(float x0, float y0, float x1, float y1, COLORREF c, float w) {
+        const Fpt p[2] = {{x0, y0}, {x1, y1}};
+        stroke(p, 2, c, w, false, false);
+    }
+    void disc(float cx, float cy, float r, COLORREF c) {
+        if (gr_) {
+            Gdiplus::SolidBrush b(color(c));
+            gr_->FillEllipse(&b, cx - r, cy - r, 2 * r, 2 * r);
+        } else if (list_) {
+            list_->disc(ox_ + cx, oy_ + cy, r, c);
+        }
+    }
+    // A circle's outline, `w` thick, its middle at `r` from the centre.
+    void ring(float cx, float cy, float r, float w, COLORREF c) {
+        if (gr_) {
+            Gdiplus::Pen pen(color(c), w);
+            gr_->DrawEllipse(&pen, cx - r, cy - r, 2 * r, 2 * r);
+        } else if (list_) {
+            list_->ring(ox_ + cx, oy_ + cy, r + w / 2.0f, w, c);
+        }
+    }
+    void box(float x, float y, float w, float h, COLORREF c) {
+        if (gr_) {
+            Gdiplus::SolidBrush b(color(c));
+            gr_->FillRectangle(&b, x, y, w, h);
+        } else if (list_) {
+            list_->rect(ox_ + x, oy_ + y, w, h, c);
+        }
+    }
+    // The band between two curves that run from the left edge to the right
+    // one, each an S: `top` from (x0, a0) to (x1, b0), `bottom` from (x0, a1)
+    // to (x1, b1); filled, with a line `penW` thick just inside either curve.
+    void band(float x0, float x1, float a0, float a1, float b0, float b1, COLORREF fillC, COLORREF edgeC, float penW) {
+        const float mid = (x0 + x1) / 2.0f, h = penW / 2.0f;
+        if (gr_) {
+            Gdiplus::GraphicsPath path;
+            path.AddBezier(x0, a0, mid, a0, mid, b0, x1, b0);
+            path.AddLine(x1, b0, x1, b1);
+            path.AddBezier(x1, b1, mid, b1, mid, a1, x0, a1);
+            path.CloseFigure();
+            Gdiplus::SolidBrush br(color(fillC));
+            gr_->FillPath(&br, &path);
+            Gdiplus::Pen pen(color(edgeC), penW);
+            gr_->DrawBezier(&pen, x0, a0 + h, mid, a0 + h, mid, b0 + h, x1, b0 + h);
+            gr_->DrawBezier(&pen, x0, a1 - h, mid, a1 - h, mid, b1 - h, x1, b1 - h);
+            return;
+        }
+        if (!list_) return;
+        // Both curves have the same x at the same step, so the band is a row of upright strips.
+        const int steps = 32;
+        Fpt top[steps + 1], bottom[steps + 1];
+        for (int i = 0; i <= steps; i++) {
+            const float t = (float)i / (float)steps, u = 1.0f - t;
+            const float k0 = u * u * u, k1 = 3 * u * u * t, k2 = 3 * u * t * t, k3 = t * t * t;
+            const float x = k0 * x0 + (k1 + k2) * mid + k3 * x1;
+            top[i] = {x, (k0 + k1) * a0 + (k2 + k3) * b0};
+            bottom[i] = {x, (k0 + k1) * a1 + (k2 + k3) * b1};
+        }
+        for (int i = 0; i < steps; i++) {
+            const Fpt q[4] = {top[i], top[i + 1], bottom[i + 1], bottom[i]};
+            list_->triangle(ox_ + q[0].x, oy_ + q[0].y, ox_ + q[1].x, oy_ + q[1].y, ox_ + q[2].x, oy_ + q[2].y, fillC);
+            list_->triangle(ox_ + q[0].x, oy_ + q[0].y, ox_ + q[2].x, oy_ + q[2].y, ox_ + q[3].x, oy_ + q[3].y, fillC);
+        }
+        for (int i = 0; i <= steps; i++) {
+            top[i].y += h;
+            bottom[i].y -= h;
+        }
+        stroke(top, steps + 1, edgeC, penW, false, false);
+        stroke(bottom, steps + 1, edgeC, penW, false, false);
+    }
+
+private:
+    static Gdiplus::Color color(COLORREF c) { return Gdiplus::Color(255, GetRValue(c), GetGValue(c), GetBValue(c)); }
+    gfx::DrawList* list_ = nullptr;
+    float ox_ = 0, oy_ = 0;
+    std::unique_ptr<Gdiplus::Graphics> gr_;
+};
+
+}  // namespace
+
 static COLORREF fileTypeColor(const std::wstring& e) {
     struct Fam { const wchar_t* exts; COLORREF c; };
     static const Fam kFams[] = {
@@ -607,34 +799,19 @@ HICON themeFileTypeIcon(const std::wstring& extIn, int size) {
 }
 
 void drawDiffBand(HDC dc, int W, float a0, float a1, float b0, float b1, COLORREF fill, COLORREF edge, float penW) {
-    using namespace Gdiplus;
-    if (!g_gdiplusToken || W < 2) return;
-    Graphics gr(dc);
-    gr.SetSmoothingMode(SmoothingModeAntiAlias);
-    gr.SetPixelOffsetMode(PixelOffsetModeHalf);
-    // Run a little past both sides so the curves meet the panes' lines cleanly.
-    const float x0 = -1.0f, x1 = (float)W + 1.0f, mid = ((float)W) / 2.0f;
+    if (W < 2) return;
+    Shapes sh(dc);
+    if (!sh.ok()) return;
     if (a1 < a0 + penW) a1 = a0 + penW;
     if (b1 < b0 + penW) b1 = b0 + penW;
-    GraphicsPath path;
-    path.AddBezier(x0, a0, mid, a0, mid, b0, x1, b0);
-    path.AddLine(x1, b0, x1, b1);
-    path.AddBezier(x1, b1, mid, b1, mid, a1, x0, a1);
-    path.CloseFigure();
-    SolidBrush br(Color(255, GetRValue(fill), GetGValue(fill), GetBValue(fill)));
-    gr.FillPath(&br, &path);
-    // Borders sit just inside the band, exactly where the panes draw theirs.
-    Pen pen(Color(255, GetRValue(edge), GetGValue(edge), GetBValue(edge)), penW);
-    const float h = penW / 2.0f;
-    gr.DrawBezier(&pen, x0, a0 + h, mid, a0 + h, mid, b0 + h, x1, b0 + h);
-    gr.DrawBezier(&pen, x0, a1 - h, mid, a1 - h, mid, b1 - h, x1, b1 - h);
+    // Run a little past both sides so the curves meet the panes' lines cleanly;
+    // the borders sit just inside the band, exactly where the panes draw theirs.
+    sh.band(-1.0f, (float)W + 1.0f, a0, a1, b0, b1, fill, edge, penW);
 }
 
 // ---------------------------------------------------------------- buttons
 
 namespace {
-
-Gdiplus::Color gp(COLORREF c, BYTE a = 255) { return Gdiplus::Color(a, GetRValue(c), GetGValue(c), GetBValue(c)); }
 
 COLORREF mixc(COLORREF a, COLORREF b, float t) {  // t of a
     return RGB((int)(GetRValue(a) * t + GetRValue(b) * (1 - t)), (int)(GetGValue(a) * t + GetGValue(b) * (1 - t)),
@@ -679,52 +856,48 @@ void drawGhostButton(HDC dc, const RECT& rc, ButtonState st, const Palette& p) {
 }
 
 void drawGlyph(HDC dc, const RECT& rc, Glyph gl, COLORREF c1, COLORREF c2, bool pushed) {
-    using namespace Gdiplus;
-    if (!g_gdiplusToken) return;
-    Graphics gr(dc);
-    gr.SetSmoothingMode(SmoothingModeAntiAlias);
-    gr.SetPixelOffsetMode(PixelOffsetModeHalf);
+    Shapes sh(dc);
+    if (!sh.ok()) return;
     const float w = (float)(rc.right - rc.left), h = (float)(rc.bottom - rc.top);
     (void)pushed;  // flat buttons do not move their glyph
     const float cx = rc.left + w / 2.0f, cy = rc.top + h / 2.0f;
     const float s = (w < h ? w : h) * 0.40f;  // half the glyph's size
-    SolidBrush b1(gp(c1)), b2(gp(c2));
     // Triangles: the bounding box is centred, then nudged a little toward the
     // point, because the eye puts a triangle's middle nearer its flat side.
     const float nudge = s * 0.18f;
     switch (gl) {
     case GLYPH_LEFT: {
-        PointF pt[3] = {{cx + s * 0.85f - nudge, cy - s}, {cx + s * 0.85f - nudge, cy + s}, {cx - s * 0.85f - nudge, cy}};
-        gr.FillPolygon(&b1, pt, 3);
+        Fpt pt[3] = {{cx + s * 0.85f - nudge, cy - s}, {cx + s * 0.85f - nudge, cy + s}, {cx - s * 0.85f - nudge, cy}};
+        sh.fill(pt, 3, c1);
         break;
     }
     case GLYPH_RIGHT: {
-        PointF pt[3] = {{cx - s * 0.85f + nudge, cy - s}, {cx - s * 0.85f + nudge, cy + s}, {cx + s * 0.85f + nudge, cy}};
-        gr.FillPolygon(&b1, pt, 3);
+        Fpt pt[3] = {{cx - s * 0.85f + nudge, cy - s}, {cx - s * 0.85f + nudge, cy + s}, {cx + s * 0.85f + nudge, cy}};
+        sh.fill(pt, 3, c1);
         break;
     }
     case GLYPH_BOTH: {
-        PointF l[3] = {{cx, cy - s}, {cx, cy + s}, {cx - s, cy}};
-        PointF r[3] = {{cx, cy - s}, {cx + s, cy}, {cx, cy + s}};
-        gr.FillPolygon(&b1, l, 3);
-        gr.FillPolygon(&b2, r, 3);
+        Fpt l[3] = {{cx, cy - s}, {cx, cy + s}, {cx - s, cy}};
+        Fpt r[3] = {{cx, cy - s}, {cx + s, cy}, {cx, cy + s}};
+        sh.fill(l, 3, c1);
+        sh.fill(r, 3, c2);
         break;
     }
     case GLYPH_UP: {
-        PointF pt[3] = {{cx - s, cy + s * 0.6f - nudge}, {cx + s, cy + s * 0.6f - nudge}, {cx, cy - s * 0.6f - nudge}};
-        gr.FillPolygon(&b1, pt, 3);
+        Fpt pt[3] = {{cx - s, cy + s * 0.6f - nudge}, {cx + s, cy + s * 0.6f - nudge}, {cx, cy - s * 0.6f - nudge}};
+        sh.fill(pt, 3, c1);
         break;
     }
     case GLYPH_DOWN: {
-        PointF pt[3] = {{cx - s, cy - s * 0.6f + nudge}, {cx + s, cy - s * 0.6f + nudge}, {cx, cy + s * 0.6f + nudge}};
-        gr.FillPolygon(&b1, pt, 3);
+        Fpt pt[3] = {{cx - s, cy - s * 0.6f + nudge}, {cx + s, cy - s * 0.6f + nudge}, {cx, cy + s * 0.6f + nudge}};
+        sh.fill(pt, 3, c1);
         break;
     }
     case GLYPH_CLOSE: {
-        Pen pen(gp(c1), (w < 16 ? 1.3f : w / 11.0f));  // square ends
+        const float pen = w < 16 ? 1.3f : w / 11.0f;  // square ends
         float k = s * 0.75f;
-        gr.DrawLine(&pen, cx - k, cy - k, cx + k, cy + k);
-        gr.DrawLine(&pen, cx + k, cy - k, cx - k, cy + k);
+        sh.line(cx - k, cy - k, cx + k, cy + k, c1, pen);
+        sh.line(cx + k, cy - k, cx - k, cy + k, c1, pen);
         break;
     }
     }
@@ -734,52 +907,43 @@ void drawGlyph(HDC dc, const RECT& rc, Glyph gl, COLORREF c1, COLORREF c2, bool 
 
 // `markOnly`: just the mark of the state, for over an icon that is drawn already.
 static void statusIconDraw(HDC dc, const RECT& rc, StatusIcon icon, const Palette& p, bool markOnly) {
-    using namespace Gdiplus;
-    if (!g_gdiplusToken || icon == ICON_NONE) return;
+    if (icon == ICON_NONE) return;
     if (markOnly && (icon == ICON_FILE || icon == ICON_FILES || icon == ICON_CHANGELIST || icon == ICON_FOLDED || icon == ICON_UNFOLDED)) return;
-    Graphics gr(dc);
-    gr.SetSmoothingMode(SmoothingModeAntiAlias);
-    gr.SetPixelOffsetMode(PixelOffsetModeHalf);
+    Shapes sh(dc);
+    if (!sh.ok()) return;
     const float w = (float)(rc.right - rc.left), h = (float)(rc.bottom - rc.top);
     const float s = w < h ? w : h, u = s / 16.0f;  // one unit: a pixel at 100%
     const float x = rc.left + (w - s) / 2.0f, y = rc.top + (h - s) / 2.0f;
     const float line = u < 1.0f ? 1.0f : u;
 
     if (icon == ICON_FOLDED || icon == ICON_UNFOLDED) {
-        Pen pen(gp(p.dim), 1.3f * line);
-        pen.SetStartCap(LineCapRound);
-        pen.SetEndCap(LineCapRound);
-        pen.SetLineJoin(LineJoinRound);
         const float cx = x + 8 * u, cy = y + 8 * u, a = 2.5f * u, b = 4.5f * u;
-        PointF right[3] = {{cx - a * 0.6f, cy - b}, {cx + a, cy}, {cx - a * 0.6f, cy + b}};
-        PointF down[3] = {{cx - b, cy - a * 0.6f}, {cx, cy + a}, {cx + b, cy - a * 0.6f}};
-        gr.DrawLines(&pen, icon == ICON_FOLDED ? right : down, 3);
+        Fpt right[3] = {{cx - a * 0.6f, cy - b}, {cx + a, cy}, {cx - a * 0.6f, cy + b}};
+        Fpt down[3] = {{cx - b, cy - a * 0.6f}, {cx, cy + a}, {cx + b, cy - a * 0.6f}};
+        sh.stroke(icon == ICON_FOLDED ? right : down, 3, p.dim, 1.3f * line, false, true);
         return;
     }
     if (icon == ICON_CHANGELIST) {
         // P4V's sign for a pending changelist: a triangle.
-        PointF t[3] = {{x + 8 * u, y + 2.5f * u}, {x + 14 * u, y + 13.5f * u}, {x + 2 * u, y + 13.5f * u}};
-        SolidBrush fill(gp(mixc(p.depot, p.bg, 0.28f)));
-        Pen edge(gp(p.depot), 1.4f * line);
-        gr.FillPolygon(&fill, t, 3);
-        gr.DrawPolygon(&edge, t, 3);
+        Fpt t[3] = {{x + 8 * u, y + 2.5f * u}, {x + 14 * u, y + 13.5f * u}, {x + 2 * u, y + 13.5f * u}};
+        sh.fill(t, 3, mixc(p.depot, p.bg, 0.28f));
+        sh.stroke(t, 3, p.depot, 1.4f * line, true, false);
         return;
     }
 
     // The sheet of paper, corner folded; two of them for "several files".
     const bool ghost = icon == ICON_MISSING;
     auto sheet = [&](float dx, float dy) {
-        PointF pg[5] = {{x + dx + 3 * u, y + dy + 1.5f * u},
+        Fpt pg[5] = {{x + dx + 3 * u, y + dy + 1.5f * u},
                         {x + dx + 9 * u, y + dy + 1.5f * u},
                         {x + dx + 12.5f * u, y + dy + 5 * u},
                         {x + dx + 12.5f * u, y + dy + 14.5f * u},
                         {x + dx + 3 * u, y + dy + 14.5f * u}};
-        SolidBrush paper(gp(p.bg));
-        Pen edge(gp(ghost ? p.faint : p.dim), line);
-        if (!ghost) gr.FillPolygon(&paper, pg, 5);
-        gr.DrawPolygon(&edge, pg, 5);
-        PointF fold[3] = {{x + dx + 9 * u, y + dy + 1.5f * u}, {x + dx + 9 * u, y + dy + 5 * u}, {x + dx + 12.5f * u, y + dy + 5 * u}};
-        gr.DrawLines(&edge, fold, 3);
+        const COLORREF edge = ghost ? p.faint : p.dim;
+        if (!ghost) sh.fill(pg, 5, p.bg);
+        sh.stroke(pg, 5, edge, line, true, false);
+        Fpt fold[3] = {{x + dx + 9 * u, y + dy + 1.5f * u}, {x + dx + 9 * u, y + dy + 5 * u}, {x + dx + 12.5f * u, y + dy + 5 * u}};
+        sh.stroke(fold, 3, edge, line, false, false);
     };
     if (icon == ICON_FILES) {
         sheet(-1.5f * u, -1.0f * u);
@@ -804,49 +968,45 @@ static void statusIconDraw(HDC dc, const RECT& rc, StatusIcon icon, const Palett
     }
     const float r = 3.5f * u, cx = x + 16 * u - r - 0.5f * line, cy = y + r;
     const float v = u * (3.5f / 4.5f);  // the sign's unit: drawn for a disc of 4.5, scaled to this one
-    SolidBrush ring(gp(p.bg));  // a gap between the mark and the sheet
-    gr.FillEllipse(&ring, cx - r - line, cy - r - line, 2 * (r + line), 2 * (r + line));
+    sh.disc(cx, cy, r + line, p.bg);  // a gap between the mark and the sheet
     if (icon == ICON_WRITABLE) {  // open circle: nothing is wrong yet
-        Pen outline(gp(col), 1.4f * line);
-        gr.DrawEllipse(&outline, cx - r + line * 0.7f, cy - r + line * 0.7f, 2 * r - line * 1.4f, 2 * r - line * 1.4f);
+        sh.ring(cx, cy, r - line * 0.7f, 1.4f * line, col);
         return;
     }
-    SolidBrush disc(gp(col));
-    gr.FillEllipse(&disc, cx - r, cy - r, 2 * r, 2 * r);
-    Pen sign(gp(p.bg), 1.4f * line);
+    sh.disc(cx, cy, r, col);
+    const COLORREF sign = p.bg;
+    const float signW = 1.4f * line;
     const float k = 2.2f * v;
     switch (icon) {
     case ICON_EDIT: {  // a tick
-        PointF t[3] = {{cx - k, cy + 0.1f * v}, {cx - 0.5f * v, cy + k * 0.8f}, {cx + k, cy - k * 0.8f}};
-        gr.DrawLines(&sign, t, 3);
+        Fpt t[3] = {{cx - k, cy + 0.1f * v}, {cx - 0.5f * v, cy + k * 0.8f}, {cx + k, cy - k * 0.8f}};
+        sh.stroke(t, 3, sign, signW, false, false);
         break;
     }
     case ICON_ADD:  // a plus
-        gr.DrawLine(&sign, cx - k, cy, cx + k, cy);
-        gr.DrawLine(&sign, cx, cy - k, cx, cy + k);
+        sh.line(cx - k, cy, cx + k, cy, sign, signW);
+        sh.line(cx, cy - k, cx, cy + k, sign, signW);
         break;
     case ICON_DELETE:  // a minus
-        gr.DrawLine(&sign, cx - k, cy, cx + k, cy);
+        sh.line(cx - k, cy, cx + k, cy, sign, signW);
         break;
     case ICON_MISSING:  // a cross
-        gr.DrawLine(&sign, cx - k * 0.8f, cy - k * 0.8f, cx + k * 0.8f, cy + k * 0.8f);
-        gr.DrawLine(&sign, cx + k * 0.8f, cy - k * 0.8f, cx - k * 0.8f, cy + k * 0.8f);
+        sh.line(cx - k * 0.8f, cy - k * 0.8f, cx + k * 0.8f, cy + k * 0.8f, sign, signW);
+        sh.line(cx + k * 0.8f, cy - k * 0.8f, cx - k * 0.8f, cy + k * 0.8f, sign, signW);
         break;
     case ICON_BRANCH: {  // an arrow to the right
-        gr.DrawLine(&sign, cx - k, cy, cx + k, cy);
-        PointF t[3] = {{cx + 0.3f * v, cy - k * 0.8f}, {cx + k, cy}, {cx + 0.3f * v, cy + k * 0.8f}};
-        gr.DrawLines(&sign, t, 3);
+        sh.line(cx - k, cy, cx + k, cy, sign, signW);
+        Fpt t[3] = {{cx + 0.3f * v, cy - k * 0.8f}, {cx + k, cy}, {cx + 0.3f * v, cy + k * 0.8f}};
+        sh.stroke(t, 3, sign, signW, false, false);
         break;
     }
     case ICON_CHANGED: {  // an exclamation mark
-        gr.DrawLine(&sign, cx, cy - k, cx, cy + 0.4f * v);
-        SolidBrush dot(gp(p.bg));
-        gr.FillEllipse(&dot, cx - 0.8f * v, cy + 1.4f * v, 1.6f * v, 1.6f * v);
+        sh.line(cx, cy - k, cx, cy + 0.4f * v, sign, signW);
+        sh.disc(cx, cy + 2.2f * v, 0.8f * v, sign);
         break;
     }
     case ICON_UNTRACKED: {  // a dot: unknown to source control
-        SolidBrush dot(gp(p.bg));
-        gr.FillEllipse(&dot, cx - 1.3f * v, cy - 1.3f * v, 2.6f * v, 2.6f * v);
+        sh.disc(cx, cy, 1.3f * v, sign);
         break;
     }
     default: break;
@@ -1017,18 +1177,14 @@ void themeDrawMenuItem(DRAWITEMSTRUCT* di, HFONT font, const Palette& p) {
     if (checked) {
         // A tick, or a dot for one-of choices; square ends, centred in the check column.
         RECT cr = {r.left, r.top, r.left + check, r.bottom};
-        if (g_gdiplusToken) {
-            using namespace Gdiplus;
-            Graphics gr(dc);
-            gr.SetSmoothingMode(SmoothingModeAntiAlias);
+        Shapes sh(dc, false);
+        if (sh.ok()) {
             const float cx = (cr.left + cr.right) / 2.0f, cy = (cr.top + cr.bottom) / 2.0f, s = (float)MulDiv(4, dpi, 96);
             if (it->radio) {
-                SolidBrush b(gp(fg));
-                gr.FillRectangle(&b, cx - s * 0.6f, cy - s * 0.6f, s * 1.2f, s * 1.2f);  // square dot
+                sh.box(cx - s * 0.6f, cy - s * 0.6f, s * 1.2f, s * 1.2f, fg);  // square dot
             } else {
-                Pen pen(gp(fg), MulDiv(2, dpi, 96) * 0.9f);
-                PointF pts[3] = {{cx - s, cy}, {cx - s * 0.3f, cy + s * 0.7f}, {cx + s, cy - s * 0.8f}};
-                gr.DrawLines(&pen, pts, 3);
+                const Fpt pts[3] = {{cx - s, cy}, {cx - s * 0.3f, cy + s * 0.7f}, {cx + s, cy - s * 0.8f}};
+                sh.stroke(pts, 3, fg, MulDiv(2, dpi, 96) * 0.9f, false, false);
             }
         }
     }
@@ -1046,14 +1202,11 @@ void themeDrawMenuItem(DRAWITEMSTRUCT* di, HFONT font, const Palette& p) {
     DrawTextW(dc, label.c_str(), -1, &t, DT_LEFT | DT_VCENTER | DT_SINGLELINE | pre);
     if (!keys.empty()) DrawTextW(dc, keys.c_str(), -1, &t, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(dc, of);
-    if (it->sub && g_gdiplusToken) {
-        using namespace Gdiplus;
-        Graphics gr(dc);
-        gr.SetSmoothingMode(SmoothingModeAntiAlias);
+    if (it->sub) {
+        Shapes sh(dc, false);
         const float cx = (float)r.right - padR / 2.0f, cy = (r.top + r.bottom) / 2.0f, s = (float)MulDiv(3, dpi, 96);
-        SolidBrush b(gp(fg));
-        PointF pts[3] = {{cx - s * 0.6f, cy - s * 1.2f}, {cx - s * 0.6f, cy + s * 1.2f}, {cx + s * 0.8f, cy}};
-        gr.FillPolygon(&b, pts, 3);
+        const Fpt pts[3] = {{cx - s * 0.6f, cy - s * 1.2f}, {cx - s * 0.6f, cy + s * 1.2f}, {cx + s * 0.8f, cy}};
+        sh.fill(pts, 3, fg);
     }
     // Stop Windows from drawing its own submenu arrow over ours.
     ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom);

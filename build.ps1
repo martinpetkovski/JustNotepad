@@ -4,14 +4,21 @@
 #   .\build.ps1 -Run     build, then start the editor
 #   .\build.ps1 -Test    build and run the core tests and benchmark
 #   .\build.ps1 -Debug   unoptimized build with debug symbols
+#   .\build.ps1 -Gfx     build, then run the DirectX renderer's self-test (pictures and timings in build\gfx)
+#   .\build.ps1 -NoSetup          leave the installer out (quicker)
+#   .\build.ps1 -OutDir build\dev  build into another folder than build (tools\watch-build.ps1 does)
 param(
     [switch]$Run,
     [switch]$Test,
-    [switch]$Debug
+    [switch]$Debug,
+    [switch]$Gfx,
+    [switch]$NoSetup,
+    [string]$OutDir = 'build'
 )
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
-$out = Join-Path $root 'build'
+$out = Join-Path $root $OutDir
+New-Item -ItemType Directory -Force $out | Out-Null
 New-Item -ItemType Directory -Force (Join-Path $out 'obj') | Out-Null
 New-Item -ItemType Directory -Force (Join-Path $out 'test') | Out-Null
 
@@ -56,21 +63,37 @@ if ($LASTEXITCODE) { exit $LASTEXITCODE }
 $exe = Join-Path $out 'JustNotepad.exe'
 # comdlg32 and shell32 are only needed once a dialog opens or a file is
 # dropped, so they are delay-loaded to keep them out of the startup path.
-& cl @common @opt "/Fo:$objDir/obj/" "/Fd:$objDir/obj/" "/Fe:$exe" (Join-Path $root 'src\win\main.cpp') (Join-Path $root 'src\win\vcs.cpp') (Join-Path $root 'src\win\updater.cpp') (Join-Path $root 'src\win\theme.cpp') (Join-Path $root 'src\win\terminal.cpp') @core $res `
+# The same for the DirectX renderer (src\win\gfx.cpp) while only its self-test uses it.
+& cl @common @opt "/Fo:$objDir/obj/" "/Fd:$objDir/obj/" "/Fe:$exe" (Join-Path $root 'src\win\main.cpp') (Join-Path $root 'src\win\vcs.cpp') (Join-Path $root 'src\win\updater.cpp') (Join-Path $root 'src\win\theme.cpp') (Join-Path $root 'src\win\terminal.cpp') (Join-Path $root 'src\win\gfx.cpp') (Join-Path $root 'src\win\vgdi.cpp') (Join-Path $root 'src\win\dxui.cpp') @core $res `
     /link @link /SUBSYSTEM:WINDOWS /MANIFEST:NO user32.lib gdi32.lib comdlg32.lib shell32.lib winhttp.lib advapi32.lib comctl32.lib uxtheme.lib dwmapi.lib gdiplus.lib ole32.lib uuid.lib delayimp.lib `
-    /DELAYLOAD:comdlg32.dll /DELAYLOAD:shell32.dll
+    d3d11.lib d3dcompiler.lib dwrite.lib `
+    /DELAYLOAD:comdlg32.dll /DELAYLOAD:shell32.dll /DELAYLOAD:d3d11.dll /DELAYLOAD:d3dcompiler_47.dll /DELAYLOAD:dwrite.dll
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 Write-Host "Built $exe ($([math]::Round((Get-Item $exe).Length / 1KB)) KB)"
 
+if (-not $NoSetup) {
 # The installer: one exe that carries JustNotepad.exe inside it (see src\setup).
 New-Item -ItemType Directory -Force (Join-Path $out 'setupobj') | Out-Null
 $setupRes = Join-Path $out 'setup.res'
 & rc /nologo /i (Join-Path $root 'docs') /i $out /i (Join-Path $root 'src\win') /fo $setupRes (Join-Path $root 'src\setup\setup.rc')
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 $setupExe = Join-Path $out 'JustNotepad-Setup.exe'
-& cl @common @opt "/Fo:$objDir/setupobj/" "/Fd:$objDir/setupobj/" "/Fe:$setupExe" (Join-Path $root 'src\setup\setup.cpp') (Join-Path $root 'src\win\theme.cpp') $setupRes `
+& cl @common @opt "/Fo:$objDir/setupobj/" "/Fd:$objDir/setupobj/" "/Fe:$setupExe" /DTHEME_GDI_ONLY (Join-Path $root 'src\setup\setup.cpp') (Join-Path $root 'src\win\theme.cpp') $setupRes `
     /link @link /SUBSYSTEM:WINDOWS /MANIFEST:NO user32.lib gdi32.lib shell32.lib ole32.lib advapi32.lib comctl32.lib uxtheme.lib dwmapi.lib gdiplus.lib
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 Write-Host "Built $setupExe ($([math]::Round((Get-Item $setupExe).Length / 1KB)) KB)"
+}
+if ($Gfx) {
+    # The renderer's self-test: the same scenes drawn with DirectX and with GDI, and what took how long.
+    $gfxDir = Join-Path $out 'gfx'
+    $gfxReport = Join-Path $gfxDir 'report.txt'
+    Remove-Item -ErrorAction SilentlyContinue $gfxReport  # (so that an old one is not taken for this run's)
+    $gfxRun = Start-Process -FilePath $exe -ArgumentList @('--gfxtest', "`"$gfxDir`"") -PassThru
+    if (-not $gfxRun.WaitForExit(120000)) {  # (it takes a second or two; a run that hangs must not hold the build up for ever)
+        $gfxRun.Kill()
+        Write-Host 'The self-test did not finish within two minutes and was stopped.'
+    }
+    if (Test-Path $gfxReport) { Get-Content -Encoding UTF8 $gfxReport } else { Write-Host "The self-test wrote no report to $gfxDir" }
+}
 if ($Run) { & $exe }

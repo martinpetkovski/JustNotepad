@@ -51,12 +51,17 @@
 #include "../core/layout.h"
 #include "../core/lineindex.h"
 #include "../core/utf.h"
+#include "gfx.h"
+#include <map>
+
 #include "resource.h"
 #include "terminal.h"
 #include "theme.h"
 #include "updater.h"
 #include "vcs.h"
 #include "version.h"
+#include "dxui.h"
+#include "vgdi.h"  // (last: from here on the GDI names are vgdi's)
 
 using namespace jnp;
 
@@ -474,6 +479,13 @@ void showHideTerminal();
 void toggleFolderView();
 void updateMenu();
 void fvInitGitHub(const std::wstring& folder);
+void fvShellMenu(const std::wstring& path, POINT screen);
+// Every menu on a file ends with this item: Windows' own menu for the file.
+const UINT kShellMenuCmd = 0x7E00;
+void addShellMenuItem(HMENU m, bool enabled = true) {
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (enabled ? 0 : MF_GRAYED), kShellMenuCmd, L"&Windows Context Menu...");
+}
 void fvStartSearch();
 void fvFollow(bool force);
 void fvShowProject();
@@ -505,6 +517,7 @@ std::wstring p4Into(const std::wstring& change);
 void marksRefreshSoon();
 void marksReset();
 void fileDragStart(HWND from, const std::vector<std::wstring>& paths, const std::vector<std::pair<int, int>>& clFiles, bool folder);
+void fileDropFromOutside(const std::vector<std::wstring>& files);
 bool fileDragging();
 void cmdLayoutSave();
 void cmdLayouts();
@@ -2876,8 +2889,15 @@ void startVcsQuery(bool samePath) {
     }).detach();
 }
 
+// Set by onVcsResult: the answer says something else about a file than was
+// known (checked out, reverted, moved to another changelist): the Changelists
+// panel is behind. A first answer about a file is no change. And: Source
+// Control > Refresh was chosen, which reads the panels again whatever came.
+bool g_vcsStateChanged = false, g_scRefreshAsked = false;
+
 void onVcsResult(unsigned gen, VcsInfo* raw) {
     std::unique_ptr<VcsInfo> info(raw);
+    g_vcsStateChanged = false;
     // The answer may be for a tab in the background; apply it to that tab.
     DocState* t = tabByVcsGen(gen);
     if (!t) return;  // the file was closed or asked again since
@@ -2888,6 +2908,8 @@ void onVcsResult(unsigned gen, VcsInfo* raw) {
     oldBase.swap(g.d->baseText);
     g.d->baseDoc.reset(nullptr, 0, nullptr);
     g.d->baseHash.clear();
+    g_vcsStateChanged = g.d->vcs.kind != VcsKind::None &&
+                        (g.d->vcs.action != info->action || g.d->vcs.change != info->change || g.d->vcs.opened != info->opened);
     g.d->vcs = std::move(*info);
     if (g.d->vcs.haveBase) {
         // Bring the base revision into the same form the document is held in.
@@ -5836,11 +5858,11 @@ HFONT scBold() {
 bool scListSpinning(HWND lv);
 
 LRESULT CALLBACK scListProc(HWND lv, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
-    if (msg == WM_ERASEBKGND && scListSpinning(lv)) return 1;
-    if (msg == WM_PAINT && scListSpinning(lv)) {
-        // Something is being read for it: a spinner, in the middle while it is
-        // empty, else at the top right over the rows. The rows and the spinner
-        // are drawn off screen and put up in one go (no flicker).
+    // Something is being read for it while it has no rows: a spinner in the
+    // middle. (With rows, the spinner is in the panel's status strip: the
+    // list then draws itself as always.)
+    if (msg == WM_ERASEBKGND && scListSpinning(lv) && ListView_GetItemCount(lv) == 0) return 1;
+    if (msg == WM_PAINT && scListSpinning(lv) && ListView_GetItemCount(lv) == 0) {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(lv, &ps);
         RECT rc;
@@ -5849,12 +5871,7 @@ LRESULT CALLBACK scListProc(HWND lv, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, D
         HBITMAP bmp = CreateCompatibleBitmap(dc, std::max(1, (int)rc.right), std::max(1, (int)rc.bottom));
         HGDIOBJ old = SelectObject(mem, bmp);
         fillRect(mem, 0, 0, rc.right, rc.bottom, g.pal.bg);
-        DefSubclassProc(lv, WM_PRINTCLIENT, (WPARAM)mem, PRF_CLIENT);
-        const int m = MulDiv(14, g.dpi, 96);
-        const bool empty = ListView_GetItemCount(lv) == 0;
-        const int cx = empty ? rc.right / 2 : rc.right - m - MulDiv(6, g.dpi, 96), cy = empty ? rc.bottom / 3 : m;
-        if (!empty) fillRect(mem, cx - m + 2, cy - m + 2, cx + m - 2, cy + m - 2, g.pal.bg);
-        drawSpinner(mem, cx, cy, g.pal.bg);
+        drawSpinner(mem, rc.right / 2, rc.bottom / 3, g.pal.bg);
         BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old);
         DeleteObject(bmp);
@@ -6033,7 +6050,7 @@ RECT scIconBox(const RECT& r, int x) {
 }
 
 // The strip along the bottom: what is shown on the left, where it is from on the right.
-void scStatusStrip(HDC dc, const RECT& r, const std::wstring& left, const std::wstring& right) {
+void scStatusStrip(HDC dc, const RECT& r, const std::wstring& left, const std::wstring& right, bool spin = false) {
     fillRect(dc, r.left, r.top, r.right, r.bottom, g.pal.face);
     fillRect(dc, r.left, r.top, r.right, r.top + edgeW(), g.pal.border);
     HGDIOBJ of = SelectObject(dc, g.uiFont);
@@ -6048,6 +6065,11 @@ void scStatusStrip(HDC dc, const RECT& r, const std::wstring& left, const std::w
         SetTextColor(dc, g.pal.faceDim);
         DrawTextW(dc, right.c_str(), (int)right.size(), &rr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS);
         t.right -= w + 2 * pad;
+    }
+    if (spin) {  // something is being read: a spinner before the text
+        const int rad = MulDiv(5, g.dpi, 96) + MulDiv(2, g.dpi, 96);
+        drawSpinner(dc, t.left + rad, (t.top + t.bottom) / 2, g.pal.face);
+        t.left += 2 * rad + pad;
     }
     scText(dc, t, left, g.pal.faceText);
     SelectObject(dc, of);
@@ -7057,9 +7079,37 @@ void clMoveTo(HWND w, const std::vector<std::pair<int, int>>& files, const std::
 // Files from another panel (as paths on disk) go into changelist `target`:
 // Perforce checks out the depot's files into it, adds the new ones to it and
 // moves there the ones open elsewhere. Git stages them.
-void clTakeFiles(HWND w, const std::vector<std::wstring>& paths, const std::wstring& target) {
+void walkDisk(const std::wstring& root, std::vector<std::string>& paths, std::wstring& note, size_t max,
+              bool (*keep)(const wchar_t* name));
+std::wstring joinPath(const std::wstring& dir, const std::wstring& name);
+
+void clTakeFiles(HWND w, const std::vector<std::wstring>& given, const std::wstring& target) {
     ClState& c = g_cl;
+    // A folder stands for every file under it (found on disk, in the background).
+    std::vector<std::wstring> paths;
+    for (const std::wstring& p : given) {
+        const DWORD a = GetFileAttributesW(p.c_str());
+        if (a == INVALID_FILE_ATTRIBUTES) continue;
+        if (!(a & FILE_ATTRIBUTE_DIRECTORY)) {
+            paths.push_back(p);
+            continue;
+        }
+        const std::vector<std::wstring> under = awaitWork(L"Looking for files", [p]() {
+            std::vector<std::string> rel;
+            std::wstring note;
+            walkDisk(p, rel, note, 200000, nullptr);
+            std::vector<std::wstring> out;
+            out.reserve(rel.size());
+            for (const std::string& r : rel) out.push_back(joinPath(p, widenUtf8(r)));
+            return out;
+        });
+        paths.insert(paths.end(), under.begin(), under.end());
+    }
     if (paths.empty()) return;
+    if (paths.size() > 200 &&
+        msgBox(w, (L"Put " + std::to_wstring(paths.size()) + L" files into this changelist?").c_str(), kAppName,
+               MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
+        return;
     const ClBusy busy;
     if (c.git) clRunOn(w, gitCmd() + L" add --", paths, c.top);
     else p4OpenInto(w, paths, target, dirOf(paths[0]));
@@ -7315,6 +7365,7 @@ void clMenu(HWND w, POINT pt) {
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING | none, CLM_COPY, L"&Copy Path\tCtrl+C");
         AppendMenuW(m, MF_STRING | none, CLM_EXPLORER, L"Show in &Explorer");
+        addShellMenuItem(m, files.size() == 1);
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         if (li >= 0) {
             const ClList& l = c.lists[(size_t)li];
@@ -7343,6 +7394,11 @@ void clMenu(HWND w, POINT pt) {
     case CLM_EXPLORER: {
         const std::vector<std::wstring> paths = clLocalPaths(files);
         if (!paths.empty()) scShowInExplorer(w, paths[0]);
+        break;
+    }
+    case kShellMenuCmd: {
+        const std::vector<std::wstring> paths = clLocalPaths(files);
+        if (!paths.empty()) fvShellMenu(paths[0], pt);
         break;
     }
     case CLM_SUBMIT: clSubmit(w); break;
@@ -7397,6 +7453,7 @@ LRESULT CALLBACK clProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         std::unique_ptr<ClData> d((ClData*)lp);
         g_clReading = false;
         InvalidateRect(clTree(w), nullptr, FALSE);  // (the spinner goes)
+        InvalidateRect(w, nullptr, FALSE);
         if (d->gen != g_clGen.load() || g_clBusy || c.dragging) return 0;  // not the latest, or in the way right now
         HWND t = clTree(w);
         const int top = ListView_GetTopIndex(t), page = ListView_GetCountPerPage(t);
@@ -7428,7 +7485,7 @@ LRESULT CALLBACK clProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         else
             left = std::to_wstring(c.lists.size()) + (c.lists.size() == 1 ? L" changelist" : L" changelists") + L"   \x00B7   " +
                    std::to_wstring(files) + (files == 1 ? L" file checked out" : L" files checked out");
-        scStatusStrip(dc, scStatusRect(w), left, c.where);
+        scStatusStrip(dc, scStatusRect(w), left, c.where, scListSpinning(clTree(w)));
         EndPaint(w, &ps);
         return 0;
     }
@@ -7998,6 +8055,7 @@ void wsMenu(HWND w, POINT pt, bool onFiles) {
         AppendMenuW(m, MF_STRING | (onDisk ? 0 : MF_GRAYED), WSM_OPEN, L"&Open\tEnter");
         AppendMenuW(m, MF_STRING | (onDisk ? 0 : MF_GRAYED), WSM_EXPLORER, L"Show in &Explorer");
         AppendMenuW(m, MF_STRING, WSM_COPY, L"&Copy Path\tCtrl+C");
+        addShellMenuItem(m, onDisk && sel.size() == 1);
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         if (!s.git) {
             AppendMenuW(m, MF_STRING | (canEdit ? 0 : MF_GRAYED), WSM_EDIT, L"Check Ou&t");
@@ -8019,6 +8077,11 @@ void wsMenu(HWND w, POINT pt, bool onFiles) {
         break;
     }
     case WSM_COPY: scCopyPaths(wsSelectedPaths(w, false)); break;
+    case kShellMenuCmd: {
+        const std::vector<std::wstring> paths = wsSelectedPaths(w, true);
+        if (!paths.empty()) fvShellMenu(paths[0], pt);
+        break;
+    }
     case WSM_EDIT: wsCheckOut(w); break;
     case WSM_RECONCILE: wsReconcile(w); break;
     case WSM_READONLY: wsReadOnly(w); break;
@@ -8084,7 +8147,7 @@ LRESULT CALLBACK wsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             left = std::to_wstring(s.shown.size()) + L" of " + std::to_wstring(s.files.size()) + L" files";
             if (!s.note.empty()) left += L"   \x00B7   " + s.note;
         }
-        scStatusStrip(dc, st, left, s.root);
+        scStatusStrip(dc, st, left, s.root, scListSpinning(wsFileList(w)));
         EndPaint(w, &ps);
         return 0;
     }
@@ -8108,8 +8171,8 @@ LRESULT CALLBACK wsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if (i >= 0 && (size_t)i < s.files.size() && !(s.files[(size_t)i].flags & kWsOpened)) s.files[(size_t)i].flags |= kWsModified;
         for (int i : m->unchecked)
             if (i >= 0 && (size_t)i < s.files.size() && !(s.files[(size_t)i].flags & kWsOpened)) s.files[(size_t)i].flags |= kWsUnchecked;
-        InvalidateRect(wsFileList(w), nullptr, FALSE);
         s.comparing = false;
+        InvalidateRect(w, nullptr, FALSE);  // (the spinner in the strip goes)
         wsViews(w);
         // The rows change only where the comparison decides who is in the view.
         if (s.view == 1) wsApply(w);
@@ -8463,7 +8526,12 @@ void hiMenu(HWND w, POINT pt) {
     AppendMenuW(m, MF_STRING | none, HIM_COPYDESC, L"Copy D&escription");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, HIM_REFRESH, L"&Refresh\tCtrl+R");
+    addShellMenuItem(m, !g_hi.path.empty() && GetFileAttributesW(g_hi.path.c_str()) != INVALID_FILE_ATTRIBUTES);
     const UINT cmd = scMenu(w, m, pt);
+    if (cmd == kShellMenuCmd) {
+        fvShellMenu(g_hi.path, pt);
+        return;
+    }
     if (cmd && g_hiWnd == w) hiCommand(w, cmd);
 }
 
@@ -12095,6 +12163,8 @@ LRESULT onTreeNotify(NMHDR* nm) {
 
 bool wantDark() { return g.themeMode == 2 || (g.themeMode == 0 && systemUsesDarkMode()); }
 
+void dxColors();  // (below, with the DirectX drawing)
+
 void applyTheme() {
     const bool dark = wantDark();
     g.pal = makePalette(dark);
@@ -12114,6 +12184,7 @@ void applyTheme() {
     if (g.sidePreview) InvalidateRect(g.sidePreview, nullptr, FALSE);
     DrawMenuBar(g.frame);
     RedrawWindow(g.frame, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+    dxColors();
 }
 
 // Shared by our dialogs: dark controls on WM_INITDIALOG, colours on WM_CTLCOLOR*.
@@ -12801,7 +12872,7 @@ const wchar_t* const kDockBarClass = L"JustNotepadDockDivider";
 const wchar_t* const kDockBackClass = L"JustNotepadDockEmpty";
 // A floating window is an ordinary window: title bar, minimise, maximise, close,
 // its own button on the taskbar.
-const DWORD kFloatStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, kFloatEx = 0;
+const DWORD kFloatStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, kFloatEx = WS_EX_ACCEPTFILES;
 
 const UINT_PTR kTimerDockSave = 24;  // the layout changed: it is saved once things have stopped moving
 
@@ -14157,7 +14228,8 @@ LRESULT CALLBACK dockFloatProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     DockRoot* root = (DockRoot*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     switch (msg) {
     case WM_NOTIFY:
-    case WM_COMMAND: return SendMessageW(g.frame, msg, wp, lp);
+    case WM_COMMAND:
+    case WM_DROPFILES: return SendMessageW(g.frame, msg, wp, lp);
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: {  // (the groups and dividers cover it; this is for the moments between)
         PAINTSTRUCT ps;
@@ -14448,9 +14520,14 @@ void paintPassive(DocState* d) {
     g.view = d->view;
     g.diffOn = false;  // the comparison is shown for the file being edited only
     g.focused = false; // no caret here
+    // Its minimap is not the editor's: the mouse goes by what g_mm was last laid
+    // out for, and every frame paints every file that is on screen.
+    static Minimap passive;
+    std::swap(g_mm, passive);
     relayout();
     updateScrollbars();
     paintView(d->view);
+    std::swap(g_mm, passive);
     d->topFill = fill0;
     g.d = d0;
     g.view = v0;
@@ -14687,7 +14764,7 @@ void dockWrite(DockNode* n, std::wstring& out) {
                 out += L'd';
             } else {
                 out += std::to_wstring(p->id);
-                out += dockPanelOpen(p->id) ? L'+' : L'-';
+                out += (dockPanelOpen(p->id) || (D.openLater & (1 << p->id))) ? L'+' : L'-';  // (open, or waiting to be: see dockOpenLater)
                 if (p == front) out += L'*';
             }
         }
@@ -15302,7 +15379,14 @@ void dockOpenLater() {
     const int mask = D.openLater;
     D.openLater = 0;  // first: opening them waits for git / p4, and more answers arrive meanwhile
     HWND keys = GetFocus();
+    const bool triedHistory = g.d->vcs.kind != VcsKind::None && !g.d->vcs.toolMissing && !g.d->path.empty() && g.d->vcs.tracked;
     dockOpenScPanels(mask);
+    // What could not be opened for this file (it is not under source control,
+    // or has no history) stays wanted: it opens with the first file in front
+    // that it can show, and until then the layout is saved with it open.
+    if ((mask & (1 << DP_CHANGES)) && !g_clWnd) D.openLater |= 1 << DP_CHANGES;
+    if ((mask & (1 << DP_WORKSPACE)) && !g_wsWnd) D.openLater |= 1 << DP_WORKSPACE;
+    if ((mask & (1 << DP_HISTORY)) && !g_hiWnd && !triedHistory) D.openLater |= 1 << DP_HISTORY;
     dockRefront();
     if (keys && IsWindow(keys) && IsWindowVisible(keys) && GetFocus() != keys) SetFocus(keys);
 }
@@ -15700,6 +15784,7 @@ void activateTab(int i) {
     docFocus();
     PostMessageW(g.frame, WM_APP_DISKCHECK, 0, 0);  // changed on disk while in the background?
     termFollowFile();
+    dockOpenLater();  // source-control panels of the layout that wait for a file they can show
     scFollowFile();
 }
 
@@ -15891,6 +15976,8 @@ void showTabMenu(int tab, POINT screen) {
         item(T_FOLDERVIEW, L"Show in &Folder View", file);
         item(T_TERMINAL, L"Open Term&inal Here");
         sep();
+        item(kShellMenuCmd, L"&Windows Context Menu...", file && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES);
+        sep();
         item(T_LEFT, L"Move &Left\tCtrl+Shift+PgUp", tab > 0);
         item(T_RIGHT, L"Move Ri&ght\tCtrl+Shift+PgDn", tab < n - 1);
     }
@@ -15914,6 +16001,7 @@ void showTabMenu(int tab, POINT screen) {
     case T_REOPEN: onCommand(IDM_REOPENTAB); break;
     case T_COPYPATH: setClipboard(path, false); break;
     case T_COPYNAME: setClipboard(fileNameOf(path), false); break;
+    case kShellMenuCmd: fvShellMenu(path, screen); break;
     case T_EXPLORER:
         ShellExecuteW(g.frame, L"open", L"explorer.exe", (L"/select,\"" + path + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
         break;
@@ -16408,6 +16496,45 @@ void fvActivate(size_t n, bool open) {
 IContextMenu2* g_shellMenu2 = nullptr;
 IContextMenu3* g_shellMenu3 = nullptr;
 
+// Right-click on a file or folder of the folder view: what JustNotepad does
+// with it, and at the bottom Windows' own menu for it.
+void fvMenu(size_t n, POINT screen) {
+    if (n >= g_fv.nodes.size()) return;
+    const std::wstring path = g_fv.nodes[n].path;
+    const bool folder = g_fv.nodes[n].kind == 1;
+    enum { F_OPEN = 1, F_TERMINAL, F_EXPLORER, F_COPYPATH, F_COPYNAME, F_GITHUB };
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, F_OPEN, folder ? L"&Open" : L"&Open\tEnter");
+    AppendMenuW(m, MF_STRING, F_TERMINAL, L"Open Term&inal Here");
+    AppendMenuW(m, MF_STRING, F_EXPLORER, L"Show in File &Explorer");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, F_COPYPATH, L"Copy Full &Path");
+    AppendMenuW(m, MF_STRING, F_COPYNAME, folder ? L"Copy Folder Na&me" : L"Copy File Na&me");
+    if (folder) {
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, F_GITHUB, L"Create &GitHub Repository Here...");
+    }
+    addShellMenuItem(m);
+    const UINT cmd = scMenu(g.frame, m, screen);
+    switch (cmd) {
+    case F_OPEN: PostMessageW(g.frame, WM_APP_FOLDER, (WPARAM)n, 1); break;
+    case F_TERMINAL: {
+        const std::wstring dir = folder ? path : dirOf(path);
+        if (!g.termOn) showHideTerminal();
+        std::wstring q;
+        for (wchar_t c : dir) q += c == L'\'' ? std::wstring(L"''") : std::wstring(1, c);
+        termRun(L"Set-Location -LiteralPath '" + q + L"'");
+        SetFocus(g.term);
+        break;
+    }
+    case F_EXPLORER: scShowInExplorer(g.frame, path); break;
+    case F_COPYPATH: setClipboard(path, false); break;
+    case F_COPYNAME: setClipboard(leafName(path), false); break;
+    case F_GITHUB: fvInitGitHub(path); break;
+    case kShellMenuCmd: fvShellMenu(path, screen); break;
+    }
+}
+
 void fvShellMenu(const std::wstring& path, POINT screen) {
     PIDLIST_ABSOLUTE pidl = nullptr;
     if (FAILED(SHParseDisplayName(path.c_str(), nullptr, &pidl, 0, nullptr))) return;
@@ -16461,8 +16588,12 @@ void fvShellMenu(const std::wstring& path, POINT screen) {
             cm->InvokeCommand((LPCMINVOKECOMMANDINFO)&ci);
             // It may have renamed, deleted or added something: show the folder again.
             const std::wstring sel = path;
-            fvSetRoot(g_fv.root);
-            if (GetFileAttributesW(sel.c_str()) != INVALID_FILE_ATTRIBUTES) fvReveal(sel);
+            if (g_fv.tree && !g_fv.root.empty() && !g_fv.proj) {
+                fvSetRoot(g_fv.root);
+                if (GetFileAttributesW(sel.c_str()) != INVALID_FILE_ATTRIBUTES) fvReveal(sel);
+            }
+            scTabsChanged();
+            clRefreshSoon();
         }
     }
     DestroyMenu(m);
@@ -16479,19 +16610,119 @@ bool shellMenuMessage(UINT msg, WPARAM wp, LPARAM lp, LRESULT& out) {
     return msg != WM_MENUCHAR && SUCCEEDED(g_shellMenu2->HandleMenuMsg(msg, wp, lp));
 }
 
+// ---- several files picked in the folder view
+//
+// Ctrl+click adds a file to those picked or takes it out; Shift+click picks
+// every file from the row the keyboard is on to the one clicked. A click
+// without either, or moving with the keyboard, is one file again. What is
+// picked is dragged together. (The tree is Windows' own and knows one selected
+// row only: the picked rows are kept here, by path, and coloured as it draws.)
+std::vector<std::wstring> g_fvPicked;
+
+bool fvPicked(const std::wstring& path) {
+    for (const std::wstring& p : g_fvPicked)
+        if (_wcsicmp(p.c_str(), path.c_str()) == 0) return true;
+    return false;
+}
+
+void fvPickClear() {
+    if (g_fvPicked.empty()) return;
+    g_fvPicked.clear();
+    if (g_fv.tree) InvalidateRect(g_fv.tree, nullptr, FALSE);
+}
+
+// The file of a row (empty: a folder, or no row).
+std::wstring fvFileAt(HTREEITEM item) {
+    if (!item) return std::wstring();
+    const size_t n = fvNodeOf(item);
+    return n < g_fv.nodes.size() && g_fv.nodes[n].kind == 0 ? g_fv.nodes[n].path : std::wstring();
+}
+
+LRESULT CALLBACK fvTreeProc(HWND tree, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_LBUTTONDOWN) {
+        TVHITTESTINFO ht = {};
+        ht.pt.x = GET_X_LPARAM(lp);
+        ht.pt.y = GET_Y_LPARAM(lp);
+        HTREEITEM item = TreeView_HitTest(tree, &ht);
+        const bool onRow = item && (ht.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT));
+        const std::wstring file = onRow ? fvFileAt(item) : std::wstring();
+        const bool ctrl = (wp & MK_CONTROL) != 0, shift = (wp & MK_SHIFT) != 0;
+        if ((ctrl || shift) && !file.empty()) {
+            HTREEITEM at = TreeView_GetSelection(tree);
+            if (g_fvPicked.empty()) {  // the file the keyboard is on was the one picked so far
+                const std::wstring first = fvFileAt(at);
+                if (!first.empty()) g_fvPicked.push_back(first);
+            }
+            if (shift) {
+                // Every file between the two rows, in the order they are shown (whichever of them is higher).
+                HTREEITEM from = at ? at : item;
+                std::vector<std::wstring> range;
+                bool found = false;
+                for (int pass = 0; pass < 2 && !found; pass++) {
+                    range.clear();
+                    HTREEITEM a = pass == 0 ? from : item, b = pass == 0 ? item : from;
+                    for (HTREEITEM it = a; it; it = TreeView_GetNextVisible(tree, it)) {
+                        const std::wstring f = fvFileAt(it);
+                        if (!f.empty()) range.push_back(f);
+                        if (it == b) {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if (found) {
+                    if (!ctrl) g_fvPicked.clear();
+                    for (const std::wstring& f : range)
+                        if (!fvPicked(f)) g_fvPicked.push_back(f);
+                }
+            } else if (fvPicked(file)) {
+                for (size_t i = 0; i < g_fvPicked.size(); i++)
+                    if (_wcsicmp(g_fvPicked[i].c_str(), file.c_str()) == 0) {
+                        g_fvPicked.erase(g_fvPicked.begin() + (ptrdiff_t)i);
+                        break;
+                    }
+            } else {
+                g_fvPicked.push_back(file);
+            }
+            SetFocus(tree);
+            InvalidateRect(tree, nullptr, FALSE);
+            return 0;  // (the tree's own selected row stays where it is)
+        }
+        if (file.empty() || !fvPicked(file)) fvPickClear();  // elsewhere: one file again. (On a picked one: they may be dragged.)
+    } else if (msg == WM_KEYDOWN && (wp == VK_UP || wp == VK_DOWN || wp == VK_HOME || wp == VK_END || wp == VK_PRIOR || wp == VK_NEXT)) {
+        fvPickClear();
+    } else if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(tree, fvTreeProc, 2);
+    }
+    return DefSubclassProc(tree, msg, wp, lp);
+}
+
 LRESULT onFolderNotify(NMHDR* h) {
     switch (h->code) {
     case NM_CUSTOMDRAW: {  // a file's state in source control, over its icon
-        const size_t n = (size_t)((const NMTVCUSTOMDRAW*)h)->nmcd.lItemlParam;
-        const bool file = ((const NMTVCUSTOMDRAW*)h)->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT && n < g_fv.nodes.size() && g_fv.nodes[n].kind == 0;
-        return treeMarksDraw(g_fv.tree, h, file ? g_fv.nodes[n].path : std::wstring());
+        NMTVCUSTOMDRAW* cd = (NMTVCUSTOMDRAW*)h;
+        const size_t n = (size_t)cd->nmcd.lItemlParam;
+        const bool file = cd->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT && n < g_fv.nodes.size() && g_fv.nodes[n].kind == 0;
+        LRESULT res = treeMarksDraw(g_fv.tree, h, file ? g_fv.nodes[n].path : std::wstring());
+        if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT && !g_fvPicked.empty() && n < g_fv.nodes.size() && g_fv.nodes[n].kind == 0 &&
+            fvPicked(g_fv.nodes[n].path) && cd->nmcd.rc.bottom > cd->nmcd.rc.top) {
+            // One of the files picked: its whole row in the colour of a selection.
+            fillRect(cd->nmcd.hdc, cd->nmcd.rc.left, cd->nmcd.rc.top, cd->nmcd.rc.right, cd->nmcd.rc.bottom, g.pal.selection);
+            cd->clrTextBk = g.pal.selection;
+            cd->clrText = g.pal.fg;
+            res |= CDRF_NEWFONT;
+        }
+        return res;
     }
     case TVN_BEGINDRAGW: {  // a file (or a folder) is picked up: see fileDragRun for where it can go
         const auto* nm = (const NMTREEVIEWW*)h;
         const size_t n = (size_t)nm->itemNew.lParam;
-        if (n < g_fv.nodes.size() && g_fv.nodes[n].kind != 2 && !g_fv.nodes[n].path.empty())
-            fileDragStart(g_fv.tree, std::vector<std::wstring>(1, g_fv.nodes[n].path), std::vector<std::pair<int, int>>(),
-                          g_fv.nodes[n].kind == 1);
+        if (n < g_fv.nodes.size() && g_fv.nodes[n].kind != 2 && !g_fv.nodes[n].path.empty()) {
+            std::vector<std::wstring> paths(1, g_fv.nodes[n].path);
+            // One of several files picked: all of them go along.
+            if (g_fv.nodes[n].kind == 0 && g_fvPicked.size() > 1 && fvPicked(g_fv.nodes[n].path)) paths = g_fvPicked;
+            fileDragStart(g_fv.tree, paths, std::vector<std::pair<int, int>>(), g_fv.nodes[n].kind == 1);
+        }
         return 0;
     }
     case TVN_ITEMEXPANDINGW: {
@@ -16502,6 +16733,7 @@ LRESULT onFolderNotify(NMHDR* h) {
     }
     case NM_CLICK:
     case NM_DBLCLK: {
+        fvPickClear();  // a click that picked nothing more and dragged nothing: one file again
         TVHITTESTINFO ht = {};
         GetCursorPos(&ht.pt);
         ScreenToClient(g_fv.tree, &ht.pt);
@@ -16525,7 +16757,7 @@ LRESULT onFolderNotify(NMHDR* h) {
         const size_t n = fvNodeOf(item);
         if (n >= g_fv.nodes.size() || g_fv.nodes[n].kind == 2) return 1;
         TreeView_SelectItem(g_fv.tree, item);
-        fvShellMenu(g_fv.nodes[n].path, screen);
+        fvMenu(n, screen);
         return 1;  // handled: no WM_CONTEXTMENU
     }
     case TVN_KEYDOWN: {
@@ -17406,9 +17638,108 @@ std::wstring scWorkspaceOf(bool git, const std::wstring& path) {
     return std::wstring();
 }
 
-// The file in front changed (or what source control says about it came):
-// the source-control panels that show another workspace than the file's
-// read the file's one instead, without taking the focus. Two keys that are
+// ---- what the source-control panels show is kept
+//
+// The panels are tied to the file in front: Changelists and Workspace Files
+// show its workspace, History its history. Going to a file of a workspace that
+// was shown before reads nothing: the panels show what they showed then, as
+// they were left. Things are read when the app starts, when a file comes to
+// the front whose workspace (or history) has not been shown yet, when
+// something done here changes them, and on Source Control > Refresh.
+std::map<std::wstring, ClState> g_scKeptCl;  // by workspace (scKeyOf): the ones not shown now
+std::map<std::wstring, WsState> g_scKeptWs;
+std::map<std::wstring, std::vector<Revision>> g_hiKept;  // by file (lower case)
+bool g_hiStale = false;  // Refresh was chosen: the history shown is read again
+
+// What a file, or the folder a panel reads from, belongs to: the Git
+// repository, the Perforce workspace when its root is known, the folder until then.
+std::wstring scKeyOf(bool git, const std::wstring& path) {
+    const std::wstring root = scWorkspaceOf(git, path);
+    if (!root.empty()) return (git ? L"g:" : L"p:") + root;
+    const DWORD at = GetFileAttributesW(path.c_str());
+    const bool dir = at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY);
+    return L"d:" + lowerW(dir ? path : dirOf(path));
+}
+
+// The History panel shows the history of the file in front. It is read on a
+// worker thread (it can take a moment) and shown when it arrives, if that file
+// is still in front. A file that has no history leaves the panel as it is.
+const UINT WM_APP_HISTORY = WM_APP + 66;
+struct HiDone {
+    unsigned gen = 0;
+    std::wstring path;
+    VcsKind kind = VcsKind::None;
+    bool ok = false;
+    std::vector<Revision> revs;
+};
+unsigned g_hiFollowGen = 0;
+std::wstring g_hiAsked;  // the file whose history is being read: asked for once
+
+void hiFollow() {
+    if (!g_hiWnd || !g.d || g.d->path.empty() || g.d->vcsPending) return;
+    const VcsInfo& v = g.d->vcs;
+    if (v.kind == VcsKind::None || v.toolMissing || !v.tracked) return;
+    if (!g_hiStale) {
+        if (g_hi.kind == v.kind && lstrcmpiW(g_hi.path.c_str(), g.d->path.c_str()) == 0) return;  // shown already
+        const auto kept = g_hiKept.find(lowerW(g.d->path));
+        if (kept != g_hiKept.end()) {  // shown before: as it was then
+            if (!g_hi.path.empty() && !g_history.empty()) g_hiKept[lowerW(g_hi.path)] = g_history;
+            g_hi.path = g.d->path;
+            g_hi.kind = v.kind;
+            g_history = g_hiKept[lowerW(g.d->path)];
+            ++g_hiFollowGen;  // (what is being read for another file is not wanted any more)
+            g_hiAsked.clear();
+            hiFill(g_hiWnd);
+            dockInvalidate();  // the caption names the file
+            return;
+        }
+    }
+    if (lstrcmpiW(g_hiAsked.c_str(), g.d->path.c_str()) == 0) return;  // on its way
+    g_hiAsked = g.d->path;
+    const unsigned gen = ++g_hiFollowGen;
+    const std::wstring path = g.d->path;
+    const VcsKind kind = v.kind;
+    const HWND frame = g.frame;
+    std::thread([gen, path, kind, frame]() {
+        HiDone* d = new HiDone;
+        d->gen = gen;
+        d->path = path;
+        d->kind = kind;
+        std::wstring err;
+        d->ok = fileHistory(path, kind, d->revs, err);
+        if (!PostMessageW(frame, WM_APP_HISTORY, 0, (LPARAM)d)) delete d;
+    }).detach();
+}
+
+void onHistoryRead(HiDone* raw) {
+    std::unique_ptr<HiDone> d(raw);
+    if (d->gen != g_hiFollowGen) return;  // another file came to the front since, and was asked for
+    g_hiAsked.clear();
+    if (!d->ok || !g_hiWnd || !g.d || lstrcmpiW(g.d->path.c_str(), d->path.c_str()) != 0) return;
+    g_hiStale = false;
+    if (!g_hi.path.empty() && !g_history.empty()) g_hiKept[lowerW(g_hi.path)] = g_history;  // what it showed, for coming back
+    g_hi.path = d->path;
+    g_hi.kind = d->kind;
+    g_history = std::move(d->revs);
+    hiFill(g_hiWnd);
+    dockInvalidate();  // the caption names the file
+}
+
+// Source Control > Refresh: nothing that was kept is trusted any more, and what is shown is read again.
+void scRefreshAsked() {
+    g_scKeptCl.clear();
+    g_scKeptWs.clear();
+    g_hiKept.clear();
+    g_hiAsked.clear();
+    g_hiStale = true;
+    g_scRefreshAsked = true;  // (the Changelists panel and History follow when source control has answered for the file)
+    if (g_wsWnd && !g_ws.loading && !g_ws.cwd.empty()) wsStart(g_wsWnd);
+}
+
+// The file in front changed (or what source control says about it came, or
+// which workspace it belongs to): the Changelists and Workspace panels that
+// show another workspace than the file's read the file's one instead, and the
+// History panel reads the file's history, all without taking the focus. Two keys that are
 // not both known count as the same (nothing is read again on a guess).
 void scFollowFile() {
     if (!g.d || g.d->path.empty() || g.d->vcsPending) return;
@@ -17419,11 +17750,55 @@ void scFollowFile() {
     auto other = [&](bool panelGit, const std::wstring& panelPath) {
         if (panelGit != git) return true;
         const std::wstring theirs = scWorkspaceOf(panelGit, panelPath);
-        return !mine.empty() && !theirs.empty() && mine != theirs;
+        if (!mine.empty() && !theirs.empty()) return mine != theirs;
+        // Which workspace is not known for one of them (Perforce, before its
+        // root is found, or where it has none): the folder decides. The same
+        // folder is the same connection; another one is read anew.
+        const DWORD at = GetFileAttributesW(panelPath.c_str());
+        const bool dir = at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY);
+        return lstrcmpiW(dirOf(g.d->path).c_str(), (dir ? panelPath : dirOf(panelPath)).c_str()) != 0;
     };
-    if (g_clWnd && other(g_cl.git, g_cl.git ? g_cl.top : g_cl.cwd)) cmdChangelistFiles(false);
-    if (g_wsWnd && other(g_ws.git, g_ws.cwd)) cmdWorkspaceFiles(false);
-    if (g_hiWnd && v.tracked && !g_hi.path.empty() && other(g_hi.kind == VcsKind::Git, g_hi.path)) cmdHistory(false);
+    const std::wstring now = scKeyOf(git, g.d->path);
+    if (g_clWnd && other(g_cl.git, g_cl.git ? g_cl.top : g_cl.cwd)) {
+        // What it shows is kept for coming back (unless it is still being read, or something is open over it).
+        if (!g_clReading && !g_clBusy && !g_cl.dragging && !g_cl.lists.empty())
+            g_scKeptCl[scKeyOf(g_cl.git, g_cl.git ? g_cl.top : g_cl.cwd)] = std::move(g_cl);
+        const auto kept = g_scKeptCl.find(now);
+        if (kept != g_scKeptCl.end() && kept->second.git == git) {
+            ++g_clGen;  // (what is still being read for the other workspace is not wanted here)
+            g_clReading = false;
+            g_cl = std::move(kept->second);
+            g_scKeptCl.erase(kept);
+            g_cl.dragging = false;
+            g_cl.dragged.clear();
+            g_cl.dropList = -1;
+            g_clFirst = false;
+            g_clLoaded = GetTickCount64();
+            clFill(g_clWnd, -1);
+            RedrawWindow(g_clWnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        } else {
+            cmdChangelistFiles(false);  // not shown before: read
+        }
+    }
+    if (g_wsWnd && other(g_ws.git, g_ws.cwd)) {
+        if (!g_ws.loading && !g_ws.comparing && !g_ws.files.empty()) g_scKeptWs[scKeyOf(g_ws.git, g_ws.cwd)] = std::move(g_ws);
+        const auto kept = g_scKeptWs.find(now);
+        if (kept != g_scKeptWs.end() && kept->second.git == git) {
+            ++g_wsGen;
+            g_ws = std::move(kept->second);
+            g_scKeptWs.erase(kept);
+            g_ws.loading = false;
+            g_ws.comparing = false;
+            g_ws.filter.clear();
+            if (g_wsBar.edit) SetWindowTextW(g_wsBar.edit, L"");
+            wsViews(g_wsWnd);
+            wsApply(g_wsWnd);
+            RedrawWindow(g_wsWnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        } else {
+            cmdWorkspaceFiles(false);
+        }
+    }
+    hiFollow();
 }
 
 void fvRebuildKeep();
@@ -17443,6 +17818,7 @@ void onProjRoot(ProjRoot* raw) {
     if (!(isUnder(r->dir, root) || _wcsicmp(r->dir.c_str(), root.c_str()) == 0)) return;
     if (!projFind(r->dir)) projAdd(VcsKind::Perforce, root, r->tool, r->dir, r->client);
     fvFollow(false);
+    scFollowFile();  // which workspace the file in front belongs to may be known only now
 }
 
 void onProjList(ProjList* raw) {
@@ -17706,16 +18082,63 @@ void fvProjectSearch() {
 // answered): show its project, or its folder when it has none. Untitled tabs
 // leave the view as it is. `force`: build the tree again even if the project
 // is the one shown (the view was hidden while its list changed).
+// What the folder view had open, selected and at its top, for every place it
+// has shown (a project, or a folder on disk): coming back to a place finds it
+// as it was left.
+struct FvKeep {
+    std::vector<std::wstring> open;
+    std::wstring sel, top;
+};
+std::map<std::wstring, FvKeep> g_fvKeep;
+
+std::wstring fvKeepKey() {
+    if (g_fv.proj) return L"p:" + lowerW(projRoot(g_fv.proj));
+    return g_fv.root.empty() ? std::wstring() : L"d:" + lowerW(g_fv.root);
+}
+
+FvKeep fvCapture() {
+    FvKeep k;
+    std::function<void(HTREEITEM)> walk = [&](HTREEITEM it) {
+        for (; it; it = TreeView_GetNextSibling(g_fv.tree, it))
+            if (TreeView_GetItemState(g_fv.tree, it, TVIS_EXPANDED) & TVIS_EXPANDED) {
+                k.open.push_back(g_fv.nodes[fvNodeOf(it)].path);
+                walk(TreeView_GetChild(g_fv.tree, it));
+            }
+    };
+    walk(TreeView_GetRoot(g_fv.tree));
+    if (HTREEITEM s = TreeView_GetSelection(g_fv.tree)) k.sel = g_fv.nodes[fvNodeOf(s)].path;
+    if (HTREEITEM t = TreeView_GetFirstVisible(g_fv.tree)) k.top = g_fv.nodes[fvNodeOf(t)].path;
+    return k;
+}
+
+void fvRestore(const FvKeep& k) {
+    g_fv.revealing = true;
+    for (const std::wstring& f : k.open)
+        if (HTREEITEM it = fvWalkTo(f)) fvOpen(it);
+    if (!k.sel.empty())
+        if (HTREEITEM it = fvWalkTo(k.sel)) TreeView_SelectItem(g_fv.tree, it);
+    if (!k.top.empty())
+        if (HTREEITEM it = fvWalkTo(k.top)) TreeView_SelectSetFirstVisible(g_fv.tree, it);
+    g_fv.revealing = false;
+    InvalidateRect(g_fv.tree, nullptr, FALSE);
+}
+
 void fvFollow(bool force) {
     Project* p = projectOf(g.d, true);  // indexed whether or not the view shows
     if (!g_fv.on || !g_fv.tree || g_fv.revealing || g.d->path.empty()) return;
-    if (p != g_fv.proj || force) {
+    // Neither this file nor the one before is in a project, and this one is not below the folder shown: its folder.
+    const bool moved = !p && !g_fv.proj && !g_fv.root.empty() && !isUnder(g.d->path, g_fv.root);
+    if (p != g_fv.proj || force || moved) {
+        const std::wstring was = fvKeepKey();
+        if (!was.empty() && TreeView_GetRoot(g_fv.tree)) g_fvKeep[was] = fvCapture();
         g_fv.proj = p;
         g_fvBar.placeholder = p ? L"Search project files" : L"Search files";
         InvalidateRect(g_fvBar.edit, nullptr, TRUE);
         g_fvPq = FvProjQuery();
         if (p) fvSetRoot(p->root);
         else fvSetRoot(parentFolder(g.d->path));
+        const auto kept = g_fvKeep.find(fvKeepKey());
+        if (kept != g_fvKeep.end() && !g_fv.searching) fvRestore(kept->second);
         if (g_fv.searching) {
             fvStartSearch();  // the same words, in the new place
             return;
@@ -17751,6 +18174,7 @@ void toggleFolderView() {
                                         TVS_TRACKSELECT,
                                     0, 0, 0, 0, g.frame, (HMENU)(INT_PTR)2, g.inst, nullptr);
         TreeView_SetExtendedStyle(g_fv.tree, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
+        SetWindowSubclass(g_fv.tree, fvTreeProc, 2, 0);  // Ctrl+click and Shift+click pick several files
         keepLeft(g_fv.tree);
         SHFILEINFOW sfi = {};
         (void)sfi;
@@ -18035,6 +18459,37 @@ LRESULT onScriptsNotify(NMHDR* h) {
         if (it && (ht.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT))) runSel(it);
         return 1;
     }
+    if (h->code == NM_RCLICK) {  // a script: run, edit, ... and Windows' menu for it
+        TVHITTESTINFO ht = {};
+        GetCursorPos(&ht.pt);
+        const POINT screen = ht.pt;
+        ScreenToClient(g_scripts.tree, &ht.pt);
+        HTREEITEM it = TreeView_HitTest(g_scripts.tree, &ht);
+        if (!it || !(ht.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT))) return 1;
+        TreeView_SelectItem(g_scripts.tree, it);
+        TVITEMW tv = {};
+        tv.mask = TVIF_PARAM;
+        tv.hItem = it;
+        TreeView_GetItem(g_scripts.tree, &tv);
+        if (tv.lParam < 0 || (size_t)tv.lParam >= g_scripts.paths.size()) return 1;
+        const std::wstring path = g_scripts.paths[(size_t)tv.lParam];
+        enum { S_RUN = 1, S_EDIT, S_EXPLORER, S_COPYPATH };
+        HMENU m = CreatePopupMenu();
+        AppendMenuW(m, MF_STRING, S_RUN, L"&Run\tEnter");
+        AppendMenuW(m, MF_STRING, S_EDIT, L"&Edit");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, S_EXPLORER, L"Show in File &Explorer");
+        AppendMenuW(m, MF_STRING, S_COPYPATH, L"Copy Full &Path");
+        addShellMenuItem(m);
+        switch (scMenu(g.frame, m, screen)) {
+        case S_RUN: runScript(path); break;
+        case S_EDIT: openInTab(path); break;
+        case S_EXPLORER: scShowInExplorer(g.frame, path); break;
+        case S_COPYPATH: setClipboard(path, false); break;
+        case kShellMenuCmd: fvShellMenu(path, screen); break;
+        }
+        return 1;
+    }
     if (h->code == TVN_KEYDOWN) {
         const auto* k = (NMTVKEYDOWN*)h;
         if (k->wVKey == VK_RETURN) runSel(TreeView_GetSelection(g_scripts.tree));
@@ -18302,7 +18757,7 @@ bool allowedWhileBusy(int id) {
 // The drag is a loop of its own (fileDragRun), started by a posted message:
 // by then the list the drag began in has finished with the mouse.
 
-enum FdTarget { FDROP_NONE, FDROP_CHANGELIST, FDROP_EDITOR, FDROP_TERMINAL, FDROP_FOLDER };
+enum FdTarget { FDROP_NONE, FDROP_CHANGELIST, FDROP_EDITOR, FDROP_TERMINAL, FDROP_FOLDER, FDROP_SHOWFOLDER };
 
 struct FileDrag {
     bool waiting = false, on = false;
@@ -18393,11 +18848,16 @@ void fdOver(POINT scr) {
     DockGroup* group = nullptr;
     HTREEITEM item = nullptr;
     std::wstring dest;
-    HWND w = WindowFromPoint(scr);
+    HWND w = dxui::windowAt(scr);
     if (w && GetWindowThreadProcessId(w, nullptr) != GetCurrentThreadId()) w = nullptr;  // not ours
     if (w) {
-        if (g_clWnd && (w == g_clWnd || IsChild(g_clWnd, w))) {
-            if (!d.folder) list = clListAt(g_clWnd, scr);
+        if (g_clWnd && (w == g_clWnd || IsChild(g_clWnd, w)) && !g_cl.lists.empty()) {
+            list = clListAt(g_clWnd, scr);
+            if (list < 0 && d.clFiles.empty()) {
+                // Below the rows (or on the strip): the default changelist / Git's changes.
+                for (size_t i = 0; i < g_cl.lists.size(); i++)
+                    if (g_cl.lists[i].id == (g_cl.git ? L"changes" : L"default")) list = (int)i;
+            }
             if (list >= 0 && clCanDrop(list)) target = FDROP_CHANGELIST;
             else list = -1;
         } else if (g.term && (w == g.term || IsChild(g.term, w))) {
@@ -18407,9 +18867,12 @@ void fdOver(POINT scr) {
             if (item && fdCanMoveTo(dest)) target = FDROP_FOLDER;
             else item = nullptr;
         } else if (!d.folder) {
+            // Anywhere else of ours: the files open, in the group under the mouse if it holds files.
             group = fdGroupOf(w);
             if (group && !fdGroupHasFiles(group)) group = nullptr;
-            if (group || w == D.back || isDocView(w)) target = FDROP_EDITOR;
+            target = FDROP_EDITOR;
+        } else if (w != g_fv.tree) {
+            target = FDROP_SHOWFOLDER;  // a folder anywhere else: shown in the folder view
         }
     }
     if (g_clWnd) clDropMark(g_clWnd, list);
@@ -18572,6 +19035,12 @@ void fileDrop(const FileDrag& d) {
     case FDROP_FOLDER:
         if (!d.dest.empty()) fdMoveFiles(d.dest, fdPaths(d));
         return;
+    case FDROP_SHOWFOLDER:
+        if (d.paths.empty()) return;
+        if (!g_fv.on) toggleFolderView();
+        fvReveal(d.paths[0]);
+        dockFront(DP_FOLDER);
+        return;
     default: return;
     }
 }
@@ -18605,6 +19074,7 @@ void fileDragRun() {
             if (m.message == WM_MOUSEMOVE) {
                 GetCursorPos(&at);
                 fdOver(at);
+                dxui::touch();  // a frame: what is dragged is drawn beside the mouse
                 continue;
             }
             if (m.message == WM_RBUTTONDOWN) break;
@@ -18626,6 +19096,37 @@ void fileDragRun() {
     g_fd = FileDrag();
     SetCursor(LoadCursorW(nullptr, IDC_ARROW));
     if (drop && done.target != FDROP_NONE) fileDrop(done);
+}
+
+// Files dropped from another program (Explorer ...): they land where the
+// mouse is, as a drag inside would (a changelist, the terminal, a folder of
+// the folder view, a folder shown there); anywhere else they open.
+void fileDropFromOutside(const std::vector<std::wstring>& files) {
+    if (files.empty()) return;
+    if (busy() || g_fd.on || g_fd.waiting) {
+        for (const std::wstring& f : files) openInTab(f);
+        return;
+    }
+    bool allDirs = true;
+    for (const std::wstring& f : files) {
+        const DWORD a = GetFileAttributesW(f.c_str());
+        if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) allDirs = false;
+    }
+    g_fd = FileDrag();
+    g_fd.paths = files;
+    g_fd.folder = allDirs && files.size() == 1;
+    g_fd.on = true;  // (so that the changelists take files from outside)
+    POINT at;
+    GetCursorPos(&at);
+    fdOver(at);
+    const FileDrag done = g_fd;
+    if (g_clWnd) clDropMark(g_clWnd, -1);
+    if (g_fv.tree) TreeView_SelectDropTarget(g_fv.tree, nullptr);
+    g_fd = FileDrag();
+    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+    if (done.target != FDROP_NONE) fileDrop(done);
+    else
+        for (const std::wstring& f : files) openInTab(f);
 }
 
 // ====================================================================== the palette (Ctrl+Shift+F)
@@ -19416,11 +19917,15 @@ void spinTick() {
         InvalidateRect(g_spBar.wnd, nullptr, FALSE);
         any = true;
     }
-    for (HWND lv : {g_clWnd ? clTree(g_clWnd) : nullptr, g_wsWnd ? wsFileList(g_wsWnd) : nullptr})
-        if (lv && scListSpinning(lv)) {
-            InvalidateRect(lv, nullptr, FALSE);
-            any = true;
-        }
+    for (HWND pw : {g_clWnd, g_wsWnd}) {
+        if (!pw) continue;
+        HWND lv = pw == g_clWnd ? clTree(pw) : wsFileList(pw);
+        if (!scListSpinning(lv)) continue;
+        const RECT st = scStatusRect(pw);
+        InvalidateRect(pw, &st, FALSE);
+        if (ListView_GetItemCount(lv) == 0) InvalidateRect(lv, nullptr, FALSE);
+        any = true;
+    }
     if (!any) KillTimer(g.frame, kTimerSpin);
 }
 
@@ -19598,6 +20103,7 @@ void onCommand(int id) {
     case IDM_CHECKUPDATES: cmdCheckUpdates(); break;
     case IDM_VCS_REFRESH:
         g.d->p4Asked = false;  // a failed automatic checkout is tried again on the next edit
+        scRefreshAsked();
         if (!g.d->path.empty()) startVcsQuery(true);
         break;
     case IDM_SIDEVIEW: toggleSidePane(); break;
@@ -20533,6 +21039,72 @@ bool titleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT& out) {
 
 // ====================================================================== frame window
 
+// ====================================================================== drawing with DirectX
+//
+// The app's windows are shown by the DirectX renderer (dxui.h): every frame is
+// the whole window, built from the paint code of every window in it, which
+// runs on a virtual device context (vgdi.h). A frame follows every message
+// that is handled, so nothing on the screen is older than the state it shows.
+
+void dxColors() {
+    dxui::Colors c;
+    c.back = g.pal.face;
+    c.track = g.pal.bg;
+    c.thumb = g.pal.ctlBorder;
+    c.thumbHot = g.pal.dim;
+    c.caret = g.pal.fg;
+    dxui::colors(c);
+}
+
+// Drawn over everything in every frame: the files being dragged, beside the
+// mouse, with an edge in the accent colour where they can be dropped.
+void dxOverlay(HWND top, HDC dc) {
+    const FileDrag& d = g_fd;
+    if (!d.on) return;
+    POINT pt;
+    GetCursorPos(&pt);
+    ScreenToClient(top, &pt);
+    RECT cr;
+    GetClientRect(top, &cr);
+    if (!PtInRect(&cr, pt)) return;
+    const size_t count = d.paths.empty() ? d.clFiles.size() : d.paths.size();
+    if (!count) return;
+    std::wstring text = count == 1 && !d.paths.empty() ? fileNameOf(d.paths[0]) : std::to_wstring(count) + (count == 1 ? L" file" : L" files");
+    HGDIOBJ of = SelectObject(dc, g.uiFont);
+    SIZE sz = {};
+    GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &sz);
+    const int pad = MulDiv(8, g.dpi, 96), icon = d.paths.empty() ? 0 : fileIconPx();
+    const int w = pad + (icon ? icon + pad / 2 : 0) + (int)sz.cx + pad, h = std::max((int)sz.cy, icon) + pad;
+    int x = pt.x + MulDiv(16, g.dpi, 96), y = pt.y + MulDiv(18, g.dpi, 96);
+    if (x + w > cr.right) x = std::max(0, (int)cr.right - w);
+    if (y + h > cr.bottom) y = std::max(0, (int)pt.y - h - MulDiv(6, g.dpi, 96));
+    fillRect(dc, x, y, x + w, y + h, d.target == FDROP_NONE ? g.pal.ctlBorder : g.pal.accent);
+    fillRect(dc, x + 1, y + 1, x + w - 1, y + h - 1, g.pal.ctl);
+    int tx = x + pad;
+    if (icon) {
+        const RECT ib = {tx, y + (h - icon) / 2, tx + icon, y + (h - icon) / 2 + icon};
+        drawFileIcon(dc, ib, d.paths[0], ICON_NONE);
+        tx += icon + pad / 2;
+    }
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, g.pal.faceText);
+    RECT tr = {tx, y, x + w - pad, y + h};
+    DrawTextW(dc, text.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, of);
+}
+
+// (Before the first window: each is taken over when it is first measured or painted.)
+bool dxStart() {
+    std::wstring err;
+    if (dxui::start(&err)) {
+        dxui::overlay(dxOverlay);
+        return true;
+    }
+    MessageBoxW(nullptr, (L"JustNotepad draws with DirectX 11, and that could not be started.\n\n" + err).c_str(), L"JustNotepad",
+                MB_OK | MB_ICONERROR);
+    return false;
+}
+
 LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     LRESULT handled = 0;
     if (shellMenuMessage(msg, wp, lp, handled)) return handled;
@@ -20814,7 +21386,7 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (DragQueryFileW(drop, k, file, 32768)) files.push_back(file);
         DragFinish(drop);
         SetForegroundWindow(hwnd);
-        for (const std::wstring& f : files) openInTab(f);
+        fileDropFromOutside(files);
         return 0;
     }
     case WM_APP_INDEX:
@@ -20830,13 +21402,15 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_APP_VCS:
         onVcsResult((unsigned)wp, (VcsInfo*)lp);
-        clRefreshSoon();  // a file's state changed: the Changelists panel may be behind
+        if (g_vcsStateChanged || g_scRefreshAsked) clRefreshSoon();  // the file's state changed (or Refresh): the Changelists panel is behind
+        g_scRefreshAsked = false;
         marksRefreshSoon();  // and the marks on the icons
         dockOpenLater();  // source-control panels of the layout that waited for this
         scFollowFile();   // the file's workspace is known now
         return 0;
     case WM_APP_FILEMARKS: onFileMarks((MarksDone*)lp); return 0;
     case WM_APP_FILEDRAG: fileDragRun(); return 0;
+    case WM_APP_HISTORY: onHistoryRead((HiDone*)lp); return 0;
     case WM_APP_SCRIPTS: onScriptsFound((ScriptsFound*)lp); return 0;
     case WM_APP_STARTPANELS: {
         // Right after the first frame: the panels of the layout open (each
@@ -21132,6 +21706,7 @@ void textBoxDeleteWord(HWND h, bool left) {
 // One message of the app's loop: shortcuts, the keys each kind of window
 // keeps for itself, then the window. Waits (see awaitWork) run it too.
 void dispatchAppMessage(MSG& msg) {
+    if (dxui::paint(msg)) return;  // a window asking to be painted: answered with a frame of the whole window
     if ((msg.message == WM_KEYDOWN || msg.message == WM_CHAR) && isTextBox(msg.hwnd)) {
         if (msg.message == WM_CHAR && msg.wParam == 0x7F) return;  // the box character of Ctrl+Backspace
         if (msg.message == WM_KEYDOWN && (msg.wParam == VK_BACK || msg.wParam == VK_DELETE) && GetKeyState(VK_CONTROL) < 0 &&
@@ -21201,7 +21776,9 @@ void dispatchAppMessage(MSG& msg) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g.inst = inst;
+    if (const int gfxDone = gfxCommandLine()) return gfxDone - 1;  // --gfxtest, --gfxwindow: the DirectX renderer on its own (gfx.h)
     if (handToRunningCopy()) return 0;
+    if (!dxStart()) return 1;
     loadSettings();
     INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_LINK_CLASS | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES};
     InitCommonControlsEx(&icc);
@@ -21326,7 +21903,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     PostMessageW(g.frame, WM_APP_STARTPANELS, 0, 0);
 
     MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) dispatchAppMessage(msg);
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        dispatchAppMessage(msg);
+        dxui::touch(&msg);  // whatever the message changed is in the next frame
+    }
     gdiplusStop();
     return (int)msg.wParam;
 }
