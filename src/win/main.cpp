@@ -77,6 +77,7 @@ const wchar_t* const kFrameClass = L"JustNotepadFrame";
 const wchar_t* const kViewClass = L"JustNotepadView";
 const wchar_t* const kDiffClass = L"JustNotepadDiff";
 const wchar_t* const kStripClass = L"JustNotepadDiffStrip";
+const wchar_t* const kDiffHeadClass = L"JustNotepadDiffHeader";  // the bar above the two sides of a diff
 const wchar_t* const kPreviewClass = L"JustNotepadPreview";
 const wchar_t* const kSplitClass = L"JustNotepadSplitter";
 const wchar_t* const kHexClass = L"JustNotepadHex";
@@ -296,6 +297,7 @@ struct App {
 
     // version control and diff
     HWND diffPane = nullptr, strip = nullptr;
+    HWND diffHead = nullptr;  // the diff's header: what each side is, and previous / next change (under the file's tab)
     std::vector<u8> rowFill;         // parallel to rows: 1 = filler row
     Palette pal = makePalette(false);
     int themeMode = 0;               // 0 system, 1 light, 2 dark
@@ -327,7 +329,7 @@ struct App {
     int navHover = 0, navPress = 0;        // header arrows: 1 previous, 2 next
     int tabClosePress = -1;                // tab whose close button is held down
     std::wstring hint;               // shown in the status bar while hovering a button
-    RECT navPrev = {}, navNext = {}; // previous / next change arrows in the header
+    RECT navPrev = {}, navNext = {}; // previous / next change arrows in the header (g.diffHead's coordinates)
     bool diffOn = false, wrapBeforeDiff = false;
     int updatePct = -1;        // update download progress, -1 when none
 
@@ -1063,6 +1065,7 @@ void refresh(bool followCaret) {
         InvalidateRect(g.diffPane, nullptr, FALSE);
         InvalidateRect(g.strip, nullptr, FALSE);
         RECT hd = {0, 0, 32767, titleH() + tabBarH() + headerH()};
+        if (g.diffHead) InvalidateRect(g.diffHead, nullptr, FALSE);  // (the diff's header is its own window)
         InvalidateRect(g.frame, &hd, FALSE);
         // Paint all three now, together. Otherwise, while the scroll bar
         // thumb is dragged, Windows repaints the editor (it owns the scroll
@@ -1442,6 +1445,7 @@ void onBlame(unsigned gen, Blame* raw) {
         if (t == g.d) {
             InvalidateRect(g.view, nullptr, FALSE);
             RECT hd = {0, 0, 32767, titleH() + tabBarH() + headerH()};  // the header names the file's creator
+            if (g.diffHead) InvalidateRect(g.diffHead, nullptr, FALSE);  // (the diff's header is its own window)
             InvalidateRect(g.frame, &hd, FALSE);
         }
         return;
@@ -2368,7 +2372,7 @@ RECT glyphBox(const RECT& r) {
 }
 int headerH() { return g.diffOn ? stripH() : 0; }
 int tabBarH() { return 0; }  // the tabs are in the dock groups now: the editor's window has no tab row of its own
-int stripW() { return MulDiv(112, g.dpi, 96); }
+int stripW() { return MulDiv(22, g.dpi, 96); }  // thin: a column of the three choice buttons
 int splitW() { return MulDiv(8, g.dpi, 96); }
 
 struct Slot {
@@ -2499,14 +2503,14 @@ const wchar_t* diffNote() {
 // Title bar above the two sides: what each side is, and the change navigator.
 void paintHeader(HDC dc) {
     RECT rc;
-    GetClientRect(g.frame, &rc);
+    GetClientRect(g.diffHead, &rc);
     // Follow the strip where it really is (the middle can be dragged).
     RECT strip;
     GetWindowRect(g.strip, &strip);
-    MapWindowPoints(nullptr, g.frame, (POINT*)&strip, 2);
+    MapWindowPoints(nullptr, g.diffHead, (POINT*)&strip, 2);
     RECT viewR;
     GetWindowRect(g.view, &viewR);
-    MapWindowPoints(nullptr, g.frame, (POINT*)&viewR, 2);
+    MapWindowPoints(nullptr, g.diffHead, (POINT*)&viewR, 2);
     const int H = headerH(), sw = stripW(), left = std::max(0, (int)strip.left);
     const int editorRight = viewR.right;  // the side pane may follow the editor
     const COLORREF face = g.pal.face, text = g.pal.faceText;
@@ -2530,12 +2534,16 @@ void paintHeader(HDC dc) {
     // Who created the file (from the blame, fetched when the diff opens).
     if (g.d->blameLoaded && !g.d->blame.creator.empty())
         base += L"   \x00B7   created by " + g.d->blame.creator + (g.d->blame.created ? L", " + ago(g.d->blame.created) : L"");
-    side(0, left, g.pal.depot, base);
-    side(left + sw, editorRight, g.pal.yours, std::wstring(L"Yours  ") + (g.d->doc.modified() ? L"(unsaved)  " : L"") + g.d->path);
-
-    // Previous / next change: two buttons above the strip.
+    // Previous / next change: two buttons over the strip between the sides, as
+    // wide as they need (the strip itself is thinner); the two labels end
+    // and start beside them.
     const int bs = std::min(H - MulDiv(8, g.dpi, 96), MulDiv(20, g.dpi, 96)), gap = MulDiv(4, g.dpi, 96);
-    const int bx = left + (sw - 2 * bs - gap) / 2, by = (H - bs) / 2;
+    const int navW = 2 * bs + gap;
+    const int bx = std::clamp(left + sw / 2 - navW / 2, 0, std::max(0, (int)rc.right - navW)), by = (H - bs) / 2;
+    side(0, bx - gap + pad, g.pal.depot, base);
+    side(bx + navW + gap - pad, editorRight, g.pal.yours,
+         std::wstring(L"Yours  ") + (g.d->doc.modified() ? L"(unsaved)  " : L"") + g.d->path);
+
     g.navPrev = {bx, by, bx + bs, by + bs};
     g.navNext = {bx + bs + gap, by, bx + 2 * bs + gap, by + bs};
     const bool any = !g.d->hunks.empty() || !g.d->choices.empty();
@@ -2546,6 +2554,74 @@ void paintHeader(HDC dc) {
         drawButton(dc, r, held ? BTN_PRESSED : hot ? BTN_HOT : BTN_NORMAL, g.pal, 0);
         drawGlyph(dc, glyphBox(r), k == 1 ? GLYPH_UP : GLYPH_DOWN, arrow, arrow, false);
     }
+}
+
+void gotoChange(bool next);
+
+// The diff's header (g.diffHead): what each side is, and the previous / next change buttons.
+LRESULT CALLBACK diffHeadProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        if (g.d && g.diffOn) {
+            HGDIOBJ of = SelectObject(dc, g.uiFont);
+            paintHeader(dc);
+            SelectObject(dc, of);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        const POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        const int nav = PtInRect(&g.navPrev, pt) ? 1 : PtInRect(&g.navNext, pt) ? 2 : 0;
+        if (nav != g.navHover) {
+            g.navHover = nav;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (g.navHover && GetCapture() != hwnd) {
+            g.navHover = 0;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK: {
+        const POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        g.navPress = PtInRect(&g.navPrev, pt) ? 1 : PtInRect(&g.navNext, pt) ? 2 : 0;
+        if (!g.navPress) {
+            if (g.view) SetFocus(g.view);
+            return 0;
+        }
+        SetCapture(hwnd);  // (it acts when let go over the same button)
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        if (GetCapture() != hwnd) return 0;
+        const POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        const int nav = g.navPress;
+        g.navPress = 0;
+        ReleaseCapture();
+        if (nav == 1 && PtInRect(&g.navPrev, pt)) gotoChange(false);
+        else if (nav == 2 && PtInRect(&g.navNext, pt)) gotoChange(true);
+        if (g.view) SetFocus(g.view);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if (g.navPress) {
+            g.navPress = 0;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 void paintStatus(HWND hwnd) {
@@ -2602,24 +2678,6 @@ void paintStatus(HWND hwnd) {
             int y = cy + n * 3 * k;
             fillRect(dc, cx - k / 2, y, cx - k / 2 + k, y + k, g.pal.faceFaint);
         }
-    }
-    if (g.diffOn) {
-        // Drawn off-screen at (0, 0), then copied below the tab bar.
-        RECT cr;
-        GetClientRect(hwnd, &cr);
-        const int hh = headerH();
-        HDC mdc = CreateCompatibleDC(dc);
-        HBITMAP mb = CreateCompatibleBitmap(dc, std::max(1, (int)cr.right), std::max(1, hh));
-        HGDIOBJ ob = SelectObject(mdc, mb);
-        HGDIOBJ of2 = SelectObject(mdc, g.uiFont);
-        paintHeader(mdc);
-        BitBlt(dc, 0, titleH() + tabBarH(), cr.right, hh, mdc, 0, 0, SRCCOPY);
-        SelectObject(mdc, of2);
-        SelectObject(mdc, ob);
-        DeleteObject(mb);
-        DeleteDC(mdc);
-        OffsetRect(&g.navPrev, 0, titleH() + tabBarH());
-        OffsetRect(&g.navNext, 0, titleH() + tabBarH());
     }
     SelectObject(dc, old);
     BitBlt(wdc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left, ps.rcPaint.bottom - ps.rcPaint.top, dc,
@@ -3590,6 +3648,7 @@ void paintStrip(HWND hwnd) {
     // Same background as the panes, so the bands flow straight into them.
     fillRect(dc, 0, 0, W, H, bg);
     (void)face;
+    (void)fg;
 
     if (!diffNote()) {
         const u64 top = alignedTop();
@@ -3609,40 +3668,22 @@ void paintStrip(HWND hwnd) {
             drawDiffBand(dc, W, (float)a0, (float)a1, (float)b0, (float)b1, settled ? fillTintOf(col) : tintOf(col),
                          edgeOf(col), (float)edgeW());
 
-            // The three choices as buttons, centred on the band. The one in
-            // effect is tinted and outlined in its colour, like a toggle that is on.
-            const int bs = MulDiv(20, g.dpi, 96), bgap = MulDiv(4, g.dpi, 96);
-            int cy = (int)std::lround((std::min(a0, b0) + std::max(a1, b1)) / 2);
-            if (cy < bs || cy > H - bs) continue;
+            // The three choices as buttons, one above the other, centred on the
+            // band. The one in effect is tinted and outlined in its colour, like
+            // a toggle that is on. (Who made the change is in the status bar
+            // while the mouse is on them: see setHover.)
+            const int bs = std::min(W - MulDiv(4, g.dpi, 96), MulDiv(18, g.dpi, 96)), bgap = MulDiv(2, g.dpi, 96);
             const int total = 3 * bs + 2 * bgap;
-            int x = (W - total) / 2;
-            // Who made the change, right above its buttons.
-            if (g.d->vcs.kind != VcsKind::None) {
-                const Owner o = changeOwner({sl.aStart, sl.aCount, sl.bStart, sl.bCount});
-                if (!o.who.empty()) {
-                    HGDIOBJ of = SelectObject(dc, g.uiFont);
-                    TEXTMETRICW tm;
-                    GetTextMetricsW(dc, &tm);
-                    const int lh = tm.tmHeight, lines = o.detail.empty() ? 1 : 2;
-                    int ty = cy - bs / 2 - MulDiv(3, g.dpi, 96) - lines * lh;
-                    SetBkMode(dc, TRANSPARENT);
-                    RECT r1 = {MulDiv(2, g.dpi, 96), ty, W - MulDiv(2, g.dpi, 96), ty + lh};
-                    SetTextColor(dc, fg);
-                    DrawTextW(dc, o.who.c_str(), -1, &r1, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-                    if (lines == 2) {
-                        RECT r2 = {MulDiv(2, g.dpi, 96), ty + lh, W - MulDiv(2, g.dpi, 96), ty + 2 * lh};
-                        SetTextColor(dc, g.pal.dim);
-                        DrawTextW(dc, o.detail.c_str(), -1, &r2, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-                    }
-                    SelectObject(dc, of);
-                }
-            }
+            const int cy = (int)std::lround((std::min(a0, b0) + std::max(a1, b1)) / 2);
+            if (cy + total / 2 < 0 || cy - total / 2 > H) continue;
+            const int x = (W - bs) / 2;
+            int by = cy - total / 2;  // (the top of the next button)
             const int order[3] = {kUseDepot, kUseBoth, kKeepYours};
             const Glyph glyphs[3] = {GLYPH_LEFT, GLYPH_BOTH, GLYPH_RIGHT};
             const COLORREF tints[3] = {g.pal.depot, g.pal.added, g.pal.yours};
             for (int k = 0; k < 3; k++) {
                 const int choice = order[k];
-                RECT r = {x, cy - bs / 2, x + bs, cy - bs / 2 + bs};
+                RECT r = {x, by, x + bs, by + bs};
                 const bool hot = g.hoverHunk == (int)i && g.hoverChoice == choice;
                 const bool held = hot && g.pressHunk == (int)i && g.pressChoice == choice;
                 const bool on = sl.choice == choice;
@@ -3651,7 +3692,7 @@ void paintStrip(HWND hwnd) {
                 drawGlyph(dc, glyphBox(r), glyphs[k], choice == kKeepYours ? g.pal.yours : g.pal.depot, g.pal.yours,
                           false);
                 g.icons.push_back({r, (int)i, choice});
-                x += bs + bgap;
+                by += bs + bgap;
             }
         }
     }
@@ -3677,6 +3718,12 @@ void setHover(int hunk, int choice) {
     g.hoverHunk = hunk;
     g.hoverChoice = choice;
     g.hint = hunk >= 0 ? choiceHint(choice) : L"";
+    // And who made the change (the strip is too thin to say it).
+    if (hunk >= 0 && hunk < (int)g_slots.size() && g.d && g.d->vcs.kind != VcsKind::None) {
+        const Slot& sl = g_slots[(size_t)hunk];
+        const Owner o = changeOwner({sl.aStart, sl.aCount, sl.bStart, sl.bCount});
+        if (!o.who.empty()) g.hint += L"   \x00B7   " + o.who + (o.detail.empty() ? std::wstring() : L", " + o.detail);
+    }
     InvalidateRect(g.strip, nullptr, FALSE);
     updateStatus();
 }
@@ -7734,6 +7781,10 @@ LRESULT CALLBACK clProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_NOTIFY: {
         const NMHDR* nm = (const NMHDR*)lp;
+        if (nm->idFrom == IDC_CL_FILES && nm->code == UILVN_ONCONTENT) {
+            // A row's own part is its icon and name: a drag there moves its files; from the folder or the action on, a box selects.
+            return ((const NMLISTVIEW*)lp)->ptAction.x < c.xFolder ? 1 : 2;
+        }
         if (nm->idFrom != IDC_CL_FILES || g_clFilling) break;
         if (nm->code == LVN_BEGINDRAG) {
             fileDragStart(w, std::vector<std::wstring>(), clPickedFiles(w), false);
@@ -8492,6 +8543,22 @@ LRESULT CALLBACK wsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 lstrcpynW(di->item.pszText, t.c_str(), di->item.cchTextMax);
             }
             return 0;
+        }
+        if (nm->idFrom == IDC_WS_FILES && nm->code == UILVN_ONCONTENT) {
+            // A row's own part is its icon and the file's name (as Explorer's Name): a drag there moves
+            // the files; from the folder after it on, a box selects.
+            const NMLISTVIEW* q = (const NMLISTVIEW*)lp;
+            if (q->iItem < 0 || (size_t)q->iItem >= s.shown.size()) return 2;
+            const std::wstring rel = widenUtf8(s.files[(size_t)s.shown[(size_t)q->iItem]].rel);
+            const size_t cut = rel.find_last_of(L"\\/");
+            const std::wstring name = cut == std::wstring::npos ? rel : rel.substr(cut + 1);
+            HDC dc = GetDC(nm->hwndFrom);
+            HGDIOBJ of = SelectObject(dc, g.uiFont);
+            SIZE sz = {};
+            GetTextExtentPoint32W(dc, name.c_str(), (int)name.size(), &sz);
+            SelectObject(dc, of);
+            ReleaseDC(nm->hwndFrom, dc);
+            return q->ptAction.x < scPx(36) + sz.cx + scPx(6) ? 1 : 2;
         }
         if (g_wsFilling) break;
         if (nm->idFrom == IDC_WS_VIEWS && nm->code == LVN_ITEMCHANGED) {
@@ -13981,9 +14048,43 @@ struct DockDrag {
     RECT preview = {};          // screen
     int hotGuide = -1;
     HWND overlay = nullptr;
+    bool sliding = false;       // a tab is being moved along its own row (it changes place among the tabs)
 };
 DockDrag g_dd;
 bool g_ddReparenting = false;  // capture moves while a group changes windows
+
+// A tab held and moved along its row: it takes the place of the tab under
+// the mouse once the mouse is far enough over it that, moved, it would still
+// be under the mouse (no going back and forth between tabs of other widths).
+void dockSlideTab(DockGroup* gr, DockPanel* p, int x) {
+    int from = -1, to = -1;
+    for (size_t i = 0; i < gr->tabPanels.size(); i++) {
+        if (gr->tabPanels[i] == p) from = (int)i;
+        if (x >= gr->tabRc[i].left && x < gr->tabRc[i].right) to = (int)i;
+    }
+    if (from < 0 || to < 0 || from == to) return;
+    const RECT& pr = gr->tabRc[(size_t)from];
+    const RECT& tr = gr->tabRc[(size_t)to];
+    const int pw = pr.right - pr.left;
+    if (to > from ? x < tr.right - pw : x >= tr.left + pw) return;
+    DockPanel* t = gr->tabPanels[(size_t)to];
+    DockPanel* front = activePanel(gr);
+    auto at = std::find(gr->panels.begin(), gr->panels.end(), p);
+    if (at == gr->panels.end()) return;
+    gr->panels.erase(at);
+    auto ta = std::find(gr->panels.begin(), gr->panels.end(), t);
+    if (ta == gr->panels.end()) {
+        gr->panels.push_back(p);
+    } else {
+        gr->panels.insert(to > from ? ta + 1 : ta, p);
+    }
+    for (size_t i = 0; i < gr->panels.size(); i++)
+        if (gr->panels[i] == front) gr->active = (int)i;
+    // (The tabs' places are measured as the row is drawn: drawn now, the next move sees where they are.)
+    InvalidateRect(gr->wnd, nullptr, FALSE);
+    dxui::drawNow(GetAncestor(gr->wnd, GA_ROOT));
+    dockNoteChange();
+}
 
 void dragReset() {
     const HWND ov = g_dd.overlay;
@@ -14317,9 +14418,23 @@ LRESULT CALLBACK dockGroupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             POINT scr = pt;
             ClientToScreen(hwnd, &scr);
             if (!g_dd.active) {
-                if (std::abs(scr.x - g_dd.start.x) >= GetSystemMetrics(SM_CXDRAG) * 2 ||
-                    std::abs(scr.y - g_dd.start.y) >= GetSystemMetrics(SM_CYDRAG) * 2)
+                // A tab moved along its row changes place among the tabs; out of the row (up or
+                // down, or past either end) it is torn out, and the guides show where it can go.
+                RECT cr;
+                GetClientRect(hwnd, &cr);
+                const int slack = dockPx(14);
+                const bool canSlide = g_dd.tab && g_dd.src == gr && wantedPanels(gr).size() > 1;
+                const bool inRow = pt.y >= -slack && pt.y < groupTabH(gr) + slack && pt.x >= 0 && pt.x < cr.right;
+                if (canSlide && inRow) {
+                    if (g_dd.sliding || std::abs(scr.x - g_dd.start.x) >= GetSystemMetrics(SM_CXDRAG) * 2) {
+                        g_dd.sliding = true;
+                        dockSlideTab(gr, g_dd.tab, pt.x);
+                    }
+                } else if (g_dd.sliding || std::abs(scr.x - g_dd.start.x) >= GetSystemMetrics(SM_CXDRAG) * 2 ||
+                           std::abs(scr.y - g_dd.start.y) >= GetSystemMetrics(SM_CYDRAG) * 2) {
+                    g_dd.sliding = false;
                     dragBegin(scr);
+                }
             } else {
                 dragMove(scr);
             }
@@ -14773,11 +14888,24 @@ void docAttach(DocState* d) {
             if (d == g.d && g.diffPane && g.strip) {
                 v.push_back(g.diffPane);
                 v.push_back(g.strip);
+                if (g.diffHead) v.push_back(g.diffHead);
             }
             if (d->view) v.push_back(d->view);
             return v;
         };
-        p->place = [d](const RECT& r) {
+        p->place = [d](const RECT& whole) {
+            RECT r = whole;
+            // A diff: its header first, right under the file's tab, across both sides.
+            if (d == g.d && g.diffHead) {
+                if (g.diffOn) {
+                    const int hh = std::min<int>(headerH(), std::max(0, (int)(r.bottom - r.top)));
+                    MoveWindow(g.diffHead, r.left, r.top, std::max(0, (int)(r.right - r.left)), hh, TRUE);
+                    ShowWindow(g.diffHead, SW_SHOWNA);
+                    r.top += hh;
+                } else {
+                    ShowWindow(g.diffHead, SW_HIDE);
+                }
+            }
             int left = r.left;
             const int h = std::max(0, (int)(r.bottom - r.top));
             if (d == g.d && g.diffPane && g.strip) {
@@ -16044,7 +16172,7 @@ void layoutFrame() {
     RECT rc;
     GetClientRect(g.frame, &rc);
     const int statusTop = std::max<int>(0, rc.bottom - g.statusH);
-    const int headerTop = titleH() + tabBarH() + headerH();
+    const int headerTop = titleH() + tabBarH();  // (the diff's header is the file's: see docAttach)
     // The find bar sits right above the panels, across the window.
     const int fb = barHeight(g_findBar);
     if (g_findBar.wnd && fb) MoveWindow(g_findBar.wnd, 0, headerTop, rc.right, fb, TRUE);
@@ -16958,7 +17086,8 @@ LRESULT CALLBACK fvTreeProc(HWND tree, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR,
             InvalidateRect(tree, nullptr, FALSE);
             return 0;  // (the tree's own selected row stays where it is)
         }
-        if (file.empty() || !fvPicked(file)) fvPickClear();  // elsewhere: one file again. (On a picked one: they may be dragged.)
+        // Elsewhere: one file again. (On a picked one: they may be dragged. Ctrl beside the rows: a box adds to them.)
+        if (!(ctrl && !onRow) && (file.empty() || !fvPicked(file))) fvPickClear();
     } else if (msg == WM_KEYDOWN && (wp == VK_UP || wp == VK_DOWN || wp == VK_HOME || wp == VK_END || wp == VK_PRIOR || wp == VK_NEXT)) {
         fvPickClear();
     } else if (msg == WM_NCDESTROY) {
@@ -16969,6 +17098,26 @@ LRESULT CALLBACK fvTreeProc(HWND tree, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR,
 
 LRESULT onFolderNotify(NMHDR* h) {
     switch (h->code) {
+    case UITVN_BOX: {  // a box drawn over the rows: its files are picked (with Ctrl, as well as those picked before)
+        static bool boxing = false;
+        static std::vector<std::wstring> base;
+        const NMUIBOX* b = (const NMUIBOX*)h;
+        if (!boxing) {
+            boxing = true;
+            base = b->add ? g_fvPicked : std::vector<std::wstring>();
+        }
+        g_fvPicked = base;
+        for (int i = 0; i < b->count; i++) {
+            const std::wstring f = fvFileAt(b->items[i]);
+            if (!f.empty() && !fvPicked(f)) g_fvPicked.push_back(f);
+        }
+        if (b->done) {
+            boxing = false;
+            base.clear();
+        }
+        InvalidateRect(g_fv.tree, nullptr, FALSE);
+        return 0;
+    }
     case NM_CUSTOMDRAW: {  // a file's state in source control, over its icon
         NMTVCUSTOMDRAW* cd = (NMTVCUSTOMDRAW*)h;
         const size_t n = (size_t)cd->nmcd.lItemlParam;
@@ -18380,6 +18529,7 @@ void toggleFolderView() {
                                         TVS_TRACKSELECT,
                                     0, 0, 0, 0, g.frame, (HMENU)(INT_PTR)2, g.inst, nullptr);
         SetWindowSubclass(g_fv.tree, fvTreeProc, 2, 0);  // Ctrl+click and Shift+click pick several files
+        SendMessageW(g_fv.tree, UITVM_SETBOX, 1, 0);       // and so does a box (UITVN_BOX)
         SendMessageW(g_fv.tree, UITVM_SETICONSIZE, (WPARAM)fileIconPx(), 0);
         g_fv.splitter = CreateWindowExW(0, kSplitClass, L"", WS_CHILD, 0, 0, 0, 0, g.frame, nullptr, g.inst, nullptr);
         SetWindowLongPtrW(g_fv.splitter, GWLP_USERDATA, 1);  // the folder view's divider
@@ -18907,7 +19057,10 @@ struct FileDrag {
     DockGroup* group = nullptr;                // FDROP_EDITOR: the group of files there (null: where files open anyway)
     HTREEITEM item = nullptr;                  // FDROP_FOLDER: its row in the folder view
     std::wstring dest;                         // FDROP_FOLDER: the folder
+    DockPanel* hoverTab = nullptr;             // the tab of a panel the mouse rests on (it comes to the front after a moment)
+    ULONGLONG hoverSince = 0;
 };
+const UINT_PTR kTimerFdHover = 27;  // while dragging: what is under a mouse that rests is looked at again
 FileDrag g_fd;
 const UINT WM_APP_FILEDRAG = WM_APP + 65, WM_APP_STARTPANELS = WM_APP + 82;
 
@@ -18987,7 +19140,33 @@ void fdOver(POINT scr) {
     std::wstring dest;
     HWND w = dxui::windowAt(scr);
     if (w && GetWindowThreadProcessId(w, nullptr) != GetCurrentThreadId()) w = nullptr;  // not ours
-    if (w) {
+    // On a panel's tab: after a moment the panel comes to the front (to drop on what it shows); dropped
+    // on the tab itself, the files go where they would on the panel (Changelists: the default changelist).
+    DockPanel* tab = nullptr;
+    if (DockGroup* tg = w ? fdGroupOf(w) : nullptr; tg && w == tg->wnd) {
+        POINT cp = scr;
+        ScreenToClient(tg->wnd, &cp);
+        if (cp.y >= 0 && cp.y < groupTabH(tg)) tab = groupTabAt(tg, cp, nullptr);
+        if (tab && tab == d.hoverTab && activePanel(tg) != tab && GetTickCount64() - d.hoverSince >= 600) {
+            dockShowPanel(tab);
+            d.hoverSince = GetTickCount64();
+        }
+    }
+    if (tab != d.hoverTab) {
+        d.hoverTab = tab;
+        d.hoverSince = GetTickCount64();
+    }
+    if (tab && tab == &D.panels[DP_CHANGES] && g_clWnd && !g_cl.lists.empty() && d.clFiles.empty()) {
+        for (size_t i = 0; i < g_cl.lists.size(); i++)
+            if (g_cl.lists[i].id == (g_cl.git ? L"changes" : L"default")) list = (int)i;
+        if (list >= 0 && clCanDrop(list)) target = FDROP_CHANGELIST;
+        else list = -1;
+    } else if (tab && tab->doc && !d.folder) {  // a file's tab: they open in its group
+        group = tab->group;
+        target = FDROP_EDITOR;
+    } else if (tab) {
+        // (another panel's tab: nothing lands there; it comes to the front to be dropped on)
+    } else if (w) {
         if (g_clWnd && (w == g_clWnd || IsChild(g_clWnd, w)) && !g_cl.lists.empty()) {
             list = clListAt(g_clWnd, scr);
             if (list < 0 && d.clFiles.empty()) {
@@ -19194,6 +19373,7 @@ void fileDragRun() {
         g_cl.dragged = d.clFiles;
         g_cl.dropList = -1;
         SetCapture(g.frame);
+        SetTimer(g.frame, kTimerFdHover, 100, nullptr);
         POINT at;
         GetCursorPos(&at);
         fdOver(at);
@@ -19208,7 +19388,7 @@ void fileDragRun() {
                 drop = true;
                 break;
             }
-            if (m.message == WM_MOUSEMOVE) {
+            if (m.message == WM_MOUSEMOVE || (m.message == WM_TIMER && m.hwnd == g.frame && m.wParam == kTimerFdHover)) {
                 GetCursorPos(&at);
                 fdOver(at);
                 dxui::touch();  // a frame: what is dragged is drawn beside the mouse
@@ -19221,6 +19401,7 @@ void fileDragRun() {
             DispatchMessageW(&m);
         }
         if (GetCapture() == g.frame) ReleaseCapture();
+        KillTimer(g.frame, kTimerFdHover);
     }
     // The signs of where it would land are put away, then it lands.
     const FileDrag done = d;
@@ -21287,6 +21468,7 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // (No view here: every file gets its own when it is opened, see docAttach.)
         g.diffPane = CreateWindowExW(0, kDiffClass, L"", WS_CHILD, 0, 0, 0, 0, hwnd, nullptr, g.inst, nullptr);
         g.strip = CreateWindowExW(0, kStripClass, L"", WS_CHILD, 0, 0, 0, 0, hwnd, nullptr, g.inst, nullptr);
+        g.diffHead = CreateWindowExW(0, kDiffHeadClass, L"", WS_CHILD, 0, 0, 0, 0, hwnd, nullptr, g.inst, nullptr);
         g.sideTree = CreateWindowExW(0, UI_TREE, L"",
                                      WS_CHILD | WS_TABSTOP | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_FULLROWSELECT |
                                          TVS_SHOWSELALWAYS | TVS_EDITLABELS | TVS_INFOTIP,
@@ -21404,7 +21586,7 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         bool onX = false;
         int i = tabAt(pt, &onX);
         int x = onX ? i : -1;
-        int nav = !g.diffOn ? 0 : PtInRect(&g.navPrev, pt) ? 1 : PtInRect(&g.navNext, pt) ? 2 : 0;
+        const int nav = 0;  // (the diff's header has its own window now)
         if (i != g.tabHover || x != g.tabCloseHover || nav != g.navHover) {
             g.tabHover = i;
             g.tabCloseHover = x;
@@ -21469,8 +21651,6 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         // Buttons go in while held and act on release over the same button.
         if (ti >= 0 && onX) g.tabClosePress = ti;
-        else if (g.diffOn && PtInRect(&g.navPrev, pt)) g.navPress = 1;
-        else if (g.diffOn && PtInRect(&g.navNext, pt)) g.navPress = 2;
         else {
             RECT cr;
             GetClientRect(hwnd, &cr);
@@ -21512,8 +21692,7 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         bool onX = false;
         int ti = tabAt(pt, &onX);
         if (closeTabIdx >= 0 && ti == closeTabIdx && onX) closeTab(closeTabIdx);
-        else if (nav == 1 && PtInRect(&g.navPrev, pt)) gotoChange(false);
-        else if (nav == 2 && PtInRect(&g.navNext, pt)) gotoChange(true);
+        (void)nav;
         SetFocus(g.view);
         RECT r = {0, 0, 32767, titleH() + tabBarH() + headerH()};
         InvalidateRect(hwnd, &r, FALSE);
@@ -21733,6 +21912,7 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 InvalidateRect(g.diffPane, nullptr, FALSE);
                 InvalidateRect(g.strip, nullptr, FALSE);
                 RECT hd = {0, 0, 32767, titleH() + tabBarH() + headerH()};
+                if (g.diffHead) InvalidateRect(g.diffHead, nullptr, FALSE);  // (the diff's header is its own window)
                 InvalidateRect(hwnd, &hd, FALSE);
             }
             updateStatus();
@@ -22006,6 +22186,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     dcl.hInstance = inst;
     dcl.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     dcl.lpszClassName = kDiffClass;
+    RegisterClassExW(&dcl);
+    dcl.lpfnWndProc = diffHeadProc;
+    dcl.lpszClassName = kDiffHeadClass;
     RegisterClassExW(&dcl);
     dcl.lpfnWndProc = stripProc;
     dcl.lpszClassName = kStripClass;

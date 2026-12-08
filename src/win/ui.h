@@ -41,6 +41,25 @@ void uiMenuShower(UINT (*show)(HMENU menu, HWND owner, const RECT& under));
 // A tree's icons (TVITEM::iImage) are drawn this many pixels square (wParam); 0: none.
 #define UITVM_SETICONSIZE (0x1100 + 0x70)
 
+// Box selection: a drag that starts on the empty part of a list (or of a
+// row, see below) draws a box, and the rows it touches are selected (Ctrl:
+// added to the selection). A list asks its parent (WM_NOTIFY, an NMLISTVIEW
+// with iItem and ptAction) whether a press on a row is on what the row shows:
+// 1 yes (a drag from there is the row's own: LVN_BEGINDRAG), 2 no (a box);
+// 0, not answered: the whole row is its own. A tree draws a box from the
+// empty part beside or below its rows and tells its parent the rows it
+// touches (UITVN_BOX, an NMUIBOX) as the box changes.
+#define UILVN_ONCONTENT (LVN_FIRST - 90)
+#define UITVM_SETBOX (0x1100 + 0x71)  // wParam 1: the tree draws boxes (its parent takes UITVN_BOX)
+#define UITVN_BOX (TVN_FIRST - 90)
+struct NMUIBOX {
+    NMHDR hdr;
+    struct _TREEITEM* const* items;  // top to bottom (HTREEITEMs: commctrl.h need not be included before this)
+    int count;
+    bool add;      // Ctrl was held: they are added to what was picked before
+    bool done;     // the button was let go
+};
+
 // How a file or a folder is drawn in the file dialog (the app's file icons).
 void uiFileIcons(void (*paint)(HDC dc, const RECT& box, const std::wstring& path, bool folder));
 // The colour of a JNStatic's text (CLR_INVALID: the palette's again).

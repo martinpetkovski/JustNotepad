@@ -64,9 +64,15 @@ struct Tree {
     HoverTip tip;
     Node* tipFor = nullptr;
     bool bordered = false;
+    // box selection (UITVM_SETBOX): corners in content coordinates (y from the top of the first row)
+    bool boxOn = false, boxing = false, boxMoved = false, boxAdd = false;
+    POINT boxFrom = {}, boxTo = {}, boxLast = {};
+    Node* boxDown = nullptr;  // the row pressed beside (a click on it if no box comes)
+    int boxA = -1, boxB = -2;
 };
 std::unordered_map<HWND, Tree> g_trees;
 const UINT_PTR kTipTimer = 7;
+const UINT_PTR kBoxTimer = 0x4A42;
 
 LONG tvStyle(HWND h) { return GetWindowLongW(h, GWL_STYLE); }
 Tree* treeOf(HWND h) {
@@ -620,7 +626,58 @@ void paintTree(HWND h, Tree& t, HDC dc, const RECT& rc) {
             if (!tt) return;
         }
     }
+    if (tt->boxing && tt->boxMoved) {  // the box: see-through, with an edge
+        int ox = 0, oy = 0;
+        if (gfx::DrawList* L = vg::target(dc, &ox, &oy)) {
+            const int ih = itemH(*tt);
+            const float x0 = (float)std::min(tt->boxFrom.x, tt->boxTo.x), x1 = (float)std::max(tt->boxFrom.x, tt->boxTo.x);
+            const float y0 = (float)(std::min(tt->boxFrom.y, tt->boxTo.y) - tt->top * ih), y1 = (float)(std::max(tt->boxFrom.y, tt->boxTo.y) - tt->top * ih);
+            const float w = std::max(1.0f, x1 - x0), hh = std::max(1.0f, y1 - y0), e = (float)edge();
+            L->pushClip(RECT{ox + rc.left, oy + rc.top, ox + rc.right, oy + rc.bottom});
+            L->rect(ox + x0, oy + y0, w, hh, P.accent, 0.18f);
+            L->rect(ox + x0, oy + y0, w, e, P.accent);
+            L->rect(ox + x0, oy + y1 - e, w, e, P.accent);
+            L->rect(ox + x0, oy + y0, e, hh, P.accent);
+            L->rect(ox + x1 - e, oy + y0, e, hh, P.accent);
+            L->popClip();
+        }
+    }
     if (tt->bordered) frame(dc, rc, P.ctlBorder);
+}
+
+// The rows the box covers go to the parent (UITVN_BOX).
+void boxTell(HWND h, Tree& t, bool done) {
+    buildVis(t);
+    const int ih = itemH(t), n = (int)t.vis.size();
+    const int y0 = std::min(t.boxFrom.y, t.boxTo.y), y1 = std::max(t.boxFrom.y, t.boxTo.y);
+    int a = std::max(0, y0 / ih), b = std::min(n - 1, y1 / ih);
+    if (y1 < 0 || a > n - 1) {
+        a = -1;
+        b = -2;
+    }
+    if (!done && a == t.boxA && b == t.boxB) {
+        redraw(h);
+        return;
+    }
+    t.boxA = a;
+    t.boxB = b;
+    std::vector<HTREEITEM> items;
+    for (int k = std::max(0, a); k <= b; k++) items.push_back((HTREEITEM)t.vis[(size_t)k]);
+    NMUIBOX nm = {};
+    nm.items = items.data();
+    nm.count = (int)items.size();
+    nm.add = t.boxAdd;
+    nm.done = done;
+    notify(h, UITVN_BOX, &nm.hdr);
+    redraw(h);
+}
+
+void boxMove(HWND h, Tree& t, POINT pt) {
+    t.boxLast = pt;
+    t.boxTo = {pt.x, pt.y + t.top * itemH(t)};
+    if (!t.boxMoved && (abs(t.boxTo.x - t.boxFrom.x) > GetSystemMetrics(SM_CXDRAG) || abs(t.boxTo.y - t.boxFrom.y) > GetSystemMetrics(SM_CYDRAG)))
+        t.boxMoved = true;
+    if (t.boxMoved) boxTell(h, t, false);
 }
 
 void setHot(HWND h, Tree& t, Node* n) {
@@ -704,6 +761,10 @@ LRESULT CALLBACK treeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_MOUSEMOVE: {
         const POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (t.boxing) {
+            boxMove(h, t, pt);
+            return 0;
+        }
         if (!t.tracking) {
             TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, h, 0};
             TrackMouseEvent(&tme);
@@ -742,6 +803,16 @@ LRESULT CALLBACK treeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         t.tip.hide();
         return 0;
     case WM_TIMER:
+        if (wp == kBoxTimer && t.boxing) {  // past the top or the bottom: the tree scrolls under the box
+            RECT rc;
+            GetClientRect(h, &rc);
+            const int was = t.top;
+            if (t.boxLast.y < 0) t.top--;
+            else if (t.boxLast.y >= rc.bottom) t.top++;
+            scrollbar(h, t);
+            if (t.top != was) boxMove(h, t, t.boxLast);
+            return 0;
+        }
         if (wp == kTipTimer) {
             KillTimer(h, kTipTimer);
             if (!t.tipFor || !valid(t, (HTREEITEM)t.tipFor)) return 0;
@@ -784,6 +855,21 @@ LRESULT CALLBACK treeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             expand(h, *tt, n, TVE_TOGGLE, true);
             return 0;
         }
+        // Beside a row's label, or below the rows: a box (a click, if it never comes).
+        if (tt->boxOn && (!n || (f & (TVHT_ONITEMRIGHT | TVHT_ONITEMINDENT)))) {
+            tt->boxing = true;
+            tt->boxMoved = false;
+            tt->boxAdd = GetKeyState(VK_CONTROL) < 0;
+            tt->boxDown = n;
+            tt->boxA = -1;
+            tt->boxB = -2;
+            tt->boxFrom = {pt.x, pt.y + tt->top * itemH(*tt)};
+            tt->boxTo = tt->boxFrom;
+            tt->boxLast = pt;
+            SetCapture(h);
+            SetTimer(h, kBoxTimer, 40, nullptr);
+            return 0;
+        }
         if (n && (f & (TVHT_ONITEM | TVHT_ONITEMRIGHT | TVHT_ONITEMINDENT))) {
             selectNode(h, *tt, n, TVC_BYMOUSE);
             tt = treeOf(h);
@@ -801,6 +887,23 @@ LRESULT CALLBACK treeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_LBUTTONUP:
+        if (t.boxing) {
+            t.boxing = false;
+            KillTimer(h, kBoxTimer);
+            if (GetCapture() == h) ReleaseCapture();
+            if (t.boxMoved) {
+                boxTell(h, t, true);
+            } else {
+                Node* n = t.boxDown && valid(t, (HTREEITEM)t.boxDown) ? t.boxDown : nullptr;
+                if (n) selectNode(h, t, n, TVC_BYMOUSE);
+                if (Tree* tt = treeOf(h)) {
+                    NMHDR nm = {};
+                    notify(h, NM_CLICK, &nm);
+                    if ((tt = treeOf(h))) redraw(h);
+                }
+            }
+            return 0;
+        }
         if (t.down) {
             t.down = false;
             ReleaseCapture();
@@ -808,7 +911,15 @@ LRESULT CALLBACK treeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             notify(h, NM_CLICK, &nm);
         }
         return 0;
-    case WM_CAPTURECHANGED: t.down = false; return 0;
+    case WM_CAPTURECHANGED:
+        t.down = false;
+        if (t.boxing && (HWND)lp != h) {
+            t.boxing = false;
+            KillTimer(h, kBoxTimer);
+            if (t.boxMoved) boxTell(h, t, true);
+            redraw(h);
+        }
+        return 0;
     case WM_RBUTTONDOWN:
         if (t.edit) endEdit(h, false);
         if (IsWindow(h)) SetFocus(h);
@@ -1025,6 +1136,7 @@ LRESULT CALLBACK treeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         t.iconSize = (int)wp;
         redraw(h);
         return 0;
+    case UITVM_SETBOX: t.boxOn = wp != 0; return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
 }

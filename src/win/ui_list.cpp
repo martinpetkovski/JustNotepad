@@ -9,6 +9,7 @@
 #endif
 #include <windows.h>
 
+#include <climits>
 #include <unordered_map>
 
 #include "ui_internal.h"
@@ -37,8 +38,16 @@ struct Lv {
     bool bordered = false;
     POINT downPt = {};
     int downItem = -1;
+    // A box being drawn (box selection): its corners in content coordinates
+    // (y from the top of the first row), the rows it covered last, and what
+    // was selected before (Ctrl: the box adds to it).
+    bool boxing = false, boxMoved = false, boxAdd = false;
+    POINT boxFrom = {}, boxTo = {}, boxLast = {};  // boxLast: the mouse, in the window
+    int boxA = -1, boxB = -2;
+    std::vector<bool> boxBase;
 };
 std::unordered_map<HWND, Lv> g_lvs;
+const UINT_PTR kBoxTimer = 0x4A42;  // the box scrolls the list while the mouse is past its top or bottom
 
 LONG lvStyle(HWND h) { return GetWindowLongW(h, GWL_STYLE); }
 bool ownerData(HWND h) { return (lvStyle(h) & LVS_OWNERDATA) != 0; }
@@ -157,6 +166,66 @@ void lvPick(HWND h, Lv& l, int i, bool range, bool toggle) {
     lvEnsure(h, l, i);
 }
 
+// The rows the box covers, selected (on top of what was, with Ctrl); those it left, as they were.
+void lvBoxApply(HWND h, Lv& l) {
+    const int rh = lvRowH(h, l), n = count(l);
+    const int y0 = std::min(l.boxFrom.y, l.boxTo.y), y1 = std::max(l.boxFrom.y, l.boxTo.y);
+    int a = std::max(0, y0 / rh), b = std::min(n - 1, y1 / rh);
+    if (y1 < 0 || a > n - 1) {
+        a = -1;
+        b = -2;
+    }
+    const int lo = std::min(a >= 0 ? a : INT_MAX, l.boxA >= 0 ? l.boxA : INT_MAX);
+    const int hi = std::max(b, l.boxB);
+    for (int k = std::max(0, lo); k <= hi && k < n; k++) {
+        const bool base = l.boxAdd && k < (int)l.boxBase.size() && l.boxBase[(size_t)k];
+        const bool in = k >= a && k <= b;
+        const bool want = in ? true : base;
+        if (((l.items[(size_t)k].state & LVIS_SELECTED) != 0) != want) lvSetState(h, l, k, want ? LVIS_SELECTED : 0, LVIS_SELECTED);
+    }
+    l.boxA = a;
+    l.boxB = b;
+    redraw(h);
+}
+
+void lvBoxMove(HWND h, Lv& l, POINT pt) {
+    l.boxLast = pt;
+    const int rh = lvRowH(h, l);
+    l.boxTo = {pt.x, pt.y + l.top * rh};
+    if (!l.boxMoved && (abs(l.boxTo.x - l.boxFrom.x) > GetSystemMetrics(SM_CXDRAG) || abs(l.boxTo.y - l.boxFrom.y) > GetSystemMetrics(SM_CYDRAG)))
+    {
+        l.boxMoved = true;
+        // A row was pressed and the box starts now: only what it covers (unless Ctrl or Shift add to it).
+        if (!l.boxAdd && GetKeyState(VK_SHIFT) >= 0 && l.downItem >= 0) lvSetState(h, l, -1, 0, LVIS_SELECTED);
+    }
+    if (l.boxMoved) lvBoxApply(h, l);
+}
+
+int lvHit(HWND h, Lv& l, POINT pt);
+
+void lvBoxEnd(HWND h, Lv& l, bool click, bool shift, bool ctrl) {
+    if (!l.boxing) return;
+    l.boxing = false;
+    KillTimer(h, kBoxTimer);
+    if (GetCapture() == h) ReleaseCapture();
+    if (l.boxMoved) {
+        if (l.boxA >= 0) {  // the keyboard goes on from the row the box ended on
+            const int rh = lvRowH(h, l);
+            const int to = std::clamp((int)(l.boxTo.y / rh), l.boxA, l.boxB), from = std::clamp((int)(l.boxFrom.y / rh), l.boxA, l.boxB);
+            lvSetState(h, l, to, LVIS_FOCUSED, LVIS_FOCUSED);
+            l.anchor = from;
+        }
+    } else if (click && l.downItem >= 0) {  // no box after all: a click on the row
+        lvPick(h, l, l.downItem, shift, ctrl);
+        NMITEMACTIVATE na = {};
+        na.iItem = l.downItem;
+        na.ptAction = l.downPt;
+        notify(h, NM_CLICK, &na.hdr);
+    }
+    l.boxBase.clear();
+    redraw(h);
+}
+
 int lvHit(HWND h, Lv& l, POINT pt) {
     RECT rc;
     GetClientRect(h, &rc);
@@ -220,6 +289,21 @@ void lvPaint(HWND h, Lv& l, HDC dc, const RECT& rc) {
         }
         text(dc, RECT{x, r.top, r.right - px(6), r.bottom}, lvText(h, l, i), l.fg != CLR_INVALID ? l.fg : P.fg);
     }
+    if (l.boxing && l.boxMoved) {  // the box: see-through, with an edge
+        int ox = 0, oy = 0;
+        if (gfx::DrawList* L = vg::target(dc, &ox, &oy)) {
+            const float x0 = (float)std::min(l.boxFrom.x, l.boxTo.x), x1 = (float)std::max(l.boxFrom.x, l.boxTo.x);
+            const float y0 = (float)(std::min(l.boxFrom.y, l.boxTo.y) - l.top * rh), y1 = (float)(std::max(l.boxFrom.y, l.boxTo.y) - l.top * rh);
+            const float w = std::max(1.0f, x1 - x0), hh = std::max(1.0f, y1 - y0), e = (float)edge();
+            L->pushClip(RECT{ox + rc.left, oy + rc.top, ox + rc.right, oy + rc.bottom});
+            L->rect(ox + x0, oy + y0, w, hh, P.accent, 0.18f);
+            L->rect(ox + x0, oy + y0, w, e, P.accent);
+            L->rect(ox + x0, oy + y1 - e, w, e, P.accent);
+            L->rect(ox + x0, oy + y0, e, hh, P.accent);
+            L->rect(ox + x1 - e, oy + y0, e, hh, P.accent);
+            L->popClip();
+        }
+    }
     if (l.bordered) frame(dc, rc, P.ctlBorder);
 }
 
@@ -279,12 +363,41 @@ LRESULT CALLBACK listProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             notify(h, NM_DBLCLK, &na.hdr);
             return 0;
         }
-        if (i < 0) {  // the empty part: nothing selected
+        if (i >= 0 && checks(l) && pt.x < px(26)) {
+            lvToggleCheck(h, l, i);
+            return 0;
+        }
+        // The empty part, or a row beside what it shows (its parent says): a box.
+        bool box = i < 0;
+        if (i >= 0 && !single(h)) {
+            NMLISTVIEW q = {};
+            q.iItem = i;
+            q.ptAction = pt;
+            box = notify(h, UILVN_ONCONTENT, &q.hdr) == 2;
+            if (g_lvs.find(h) == g_lvs.end()) return 0;
+        }
+        if (box && single(h)) {  // (one row at a time: no box; the empty part selects nothing)
             if (!ctrl && !shift) lvSetState(h, l, -1, 0, LVIS_SELECTED);
             return 0;
         }
-        if (checks(l) && pt.x < px(26)) {
-            lvToggleCheck(h, l, i);
+        if (box) {
+            l.boxing = true;
+            l.boxMoved = false;
+            l.boxAdd = ctrl;
+            l.downItem = i;
+            l.downPt = pt;
+            l.boxA = -1;
+            l.boxB = -2;
+            l.boxBase.clear();
+            if (ctrl)
+                for (const LvItem& it : l.items) l.boxBase.push_back((it.state & LVIS_SELECTED) != 0);
+            else if (!shift && i < 0)
+                lvSetState(h, l, -1, 0, LVIS_SELECTED);  // (on a row it is a click if the box never comes: decided when let go)
+            l.boxFrom = {pt.x, pt.y + l.top * lvRowH(h, l)};
+            l.boxTo = l.boxFrom;
+            l.boxLast = pt;
+            SetCapture(h);
+            SetTimer(h, kBoxTimer, 40, nullptr);
             return 0;
         }
         l.deferSelect = !ctrl && !shift && (l.items[(size_t)i].state & LVIS_SELECTED) && !single(h);
@@ -297,7 +410,23 @@ LRESULT CALLBACK listProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SetCapture(h);
         return 0;
     }
+    case WM_TIMER:
+        if (wp == kBoxTimer && l.boxing) {  // past the top or the bottom: the list scrolls under the box
+            RECT rc;
+            GetClientRect(h, &rc);
+            const int was = l.top;
+            if (l.boxLast.y < 0) l.top--;
+            else if (l.boxLast.y >= rc.bottom) l.top++;
+            lvScrollbar(h, l);
+            if (l.top != was) lvBoxMove(h, l, l.boxLast);
+            return 0;
+        }
+        break;
     case WM_MOUSEMOVE:
+        if (l.boxing) {
+            lvBoxMove(h, l, POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+            return 0;
+        }
         if (l.down && !l.dragged) {
             const POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             if (abs(pt.x - l.downPt.x) > GetSystemMetrics(SM_CXDRAG) || abs(pt.y - l.downPt.y) > GetSystemMetrics(SM_CYDRAG)) {
@@ -313,6 +442,10 @@ LRESULT CALLBACK listProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_LBUTTONUP: {
+        if (l.boxing) {
+            lvBoxEnd(h, l, true, shift, ctrl);
+            return 0;
+        }
         if (!l.down) return 0;
         l.down = false;
         ReleaseCapture();
@@ -326,6 +459,7 @@ LRESULT CALLBACK listProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_CAPTURECHANGED:
         l.down = false;
+        if (l.boxing && (HWND)lp != h) lvBoxEnd(h, l, false, false, false);
         return 0;
     case WM_RBUTTONDOWN: {
         SetFocus(h);
