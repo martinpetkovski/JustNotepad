@@ -301,6 +301,8 @@ bool p4ConnectionFor(const VcsConnection& c, const std::wstring& dir, P4Connecti
             }
     }
     if (!best) best = anyFile;
+    // A folder no connection is for: still one of the settings' (the first), never p4's own settings.
+    if (!best && !c.p4.empty()) best = &c.p4[0];
     if (!best) return false;
     out = *best;
     return true;
@@ -334,7 +336,7 @@ bool p4Settled(const VcsConnection& c, const std::wstring& dir) {
 }
 
 // The connections to try for a folder: the one it would get first, then the
-// others, then p4's own settings (when no connection is just those).
+// others. (Only the settings' own: not p4's own settings.)
 std::vector<P4Connection> p4Candidates(const VcsConnection& c, const std::wstring& dir) {
     std::vector<P4Connection> v;
     P4Connection first;
@@ -344,10 +346,17 @@ std::vector<P4Connection> p4Candidates(const VcsConnection& c, const std::wstrin
         for (const P4Connection& q : v) have = have || sameConnection(p, q);
         if (!have) v.push_back(p);
     }
-    bool own = false;
-    for (const P4Connection& q : v) own = own || (q.port.empty() && q.user.empty() && q.client.empty());
-    if (!own) v.push_back(P4Connection());
     return v;
+}
+
+// Did p4 fail to reach the server (rather than say the file is not its)?
+bool connFailed(const std::wstring& why) {
+    std::wstring w = why;
+    for (wchar_t& ch : w) ch = (wchar_t)towlower(ch);
+    for (const wchar_t* k : {L"connect to server failed", L"authenticity", L"p4 trust", L"p4passwd", L"password", L"session has expired",
+                             L"please login", L"ssl", L"tcp", L"did not answer", L"check $p4port", L"network"})
+        if (w.find(k) != std::wstring::npos) return true;
+    return false;
 }
 
 std::wstring connName(const P4Connection& p) {
@@ -452,6 +461,7 @@ VcsInfo queryVcs(const std::wstring& path, size_t maxBase) {
     VcsInfo p4 = queryPerforce(path, dir, maxBase);
     if (p4.kind == VcsKind::Perforce || git.kind == VcsKind::None) return p4;
     git.why = p4.why;
+    git.connError = p4.connError;
     return git;  // untracked in Git and unknown to Perforce: a new Git file
 }
 
@@ -494,7 +504,7 @@ VcsInfo queryPerforce(const std::wstring& path, const std::wstring& dir, size_t 
     const bool settled = p4Settled(c, dir);
     const std::vector<P4Connection> tries = settled ? std::vector<P4Connection>{} : p4Candidates(c, dir);
     RunResult st;
-    std::wstring errors;
+    std::wstring errors, unreached;
     bool found = false;
     for (size_t i = 0; i < (settled ? 1 : tries.size()); i++) {
         const std::wstring cmd = settled ? p4Cmd(dir) : p4CmdOf(tries[i]);
@@ -508,9 +518,15 @@ VcsInfo queryPerforce(const std::wstring& path, const std::wstring& dir, size_t 
                          : st.timedOut ? std::wstring(L"the server did not answer in time.")
                                        : widen(trim(st.out));
         if (why.size() > 400) why.resize(400);
-        errors += (settled ? std::wstring() : connName(tries[i]) + L": ") + why + L"\n";
+        P4Connection used;
+        const bool known = settled ? p4ConnectionFor(c, dir, used) : (used = tries[i], true);
+        const std::wstring name = known ? connName(used) : std::wstring(L"p4's own settings");
+        errors += (settled ? std::wstring() : name + L": ") + why + L"\n";
+        if (st.started && (st.timedOut || connFailed(why))) unreached += name + L": " + why + L"\n";
         if (!st.started) break;
     }
+    while (!unreached.empty() && unreached.back() == L'\n') unreached.pop_back();
+    v.connError = unreached;
     if (!found) {
         while (!errors.empty() && errors.back() == L'\n') errors.pop_back();
         v.why = errors;

@@ -375,6 +375,7 @@ LRESULT CALLBACK listProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             q.ptAction = pt;
             box = notify(h, UILVN_ONCONTENT, &q.hdr) == 2;
             if (g_lvs.find(h) == g_lvs.end()) return 0;
+            if (l.items[(size_t)i].state & LVIS_SELECTED) box = false;  // a selected row is picked up from anywhere on it (with the others)
         }
         if (box && single(h)) {  // (one row at a time: no box; the empty part selects nothing)
             if (!ctrl && !shift) lvSetState(h, l, -1, 0, LVIS_SELECTED);

@@ -271,6 +271,17 @@ struct App {
     std::vector<Row> rows;
     int cliW = 0, cliH = 0, visRows = 1, visCols = 1, gutterPx = 0, vshift = 0;
     bool caretOn = true, focused = false, selecting = false;
+    // Selecting with the mouse (as in VS Code): by characters, by words (a
+    // double click and drag) or by lines (a triple click, or the line numbers),
+    // around what the first click took; and dragging the selection to move it
+    // (Ctrl: copy). Past an edge the view scrolls, faster the further out.
+    int selUnit = 0;                 // 0 characters, 1 words, 2 lines
+    u64 selOrigA = 0, selOrigB = 0;  // what the first click took (a word, a line)
+    ULONGLONG dblAt = 0;             // when the last double click was (a click soon after, near it: a triple click)
+    POINT dblPt = {};
+    bool dndPending = false, dndOn = false;  // pressed in the selection / dragging it
+    POINT dndDown = {};
+    u64 dndAt = 0;                   // where it would land
     int wheelAcc = 0;
     wchar_t pendingHigh = 0;
     bool inScrollUpdate = false;
@@ -489,12 +500,26 @@ void toggleFolderView();
 void updateMenu();
 void fvInitGitHub(const std::wstring& folder);
 void fvShellMenu(const std::wstring& path, POINT screen);
-// Every menu on a file ends with this item: Windows' own menu for the file.
-const UINT kShellMenuCmd = 0x7E00;
-void addShellMenuItem(HMENU m, bool enabled = true) {
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING | (enabled ? 0 : MF_GRAYED), kShellMenuCmd, L"&Windows Context Menu...");
-}
+
+// ---- the file menu: what can be done with files, the same in every window
+// that shows them (tabs, the folder view, Workspace Files, Changelists, the
+// scripts). Each window adds it to its own menu (fileMenuAdd) and hands the
+// command back (fileMenuRun). Its commands are FM_FIRST and up.
+enum FileMenuCmd : UINT {
+    FM_FIRST = 0x7C00, FM_OPEN = FM_FIRST, FM_DIFF, FM_HISTORY, FM_P4OPEN, FM_GITADD, FM_REVERT, FM_RENAME, FM_DELETE,
+    FM_COPYPATH, FM_COPYNAME, FM_FOLDERVIEW, FM_EXPLORER, FM_TERMINAL, FM_SHELL, FM_LAST
+};
+struct FileMenu {
+    size_t count = 0;           // how many files
+    std::wstring first;         // the first of them (empty: not known yet, see fileMenuRun's paths)
+    int kind = -1;              // 0 no source control, 1 Git, 2 Perforce; -1: found out from `first`
+    bool folder = false;        // a folder, not files
+    bool open = true;           // with Open (not on a tab: it is open)
+    bool vcs = true;            // with the source-control commands (not in Changelists: it has its own)
+    bool onDisk = true;
+};
+void fileMenuAdd(HMENU m, FileMenu& f);
+bool fileMenuRun(UINT cmd, const FileMenu& f, const std::function<std::vector<std::wstring>()>& paths, HWND owner, POINT screen);
 void fvStartSearch();
 void fvFollow(bool force);
 void fvShowProject();
@@ -2203,6 +2228,7 @@ void paintView(HWND hwnd) {
     std::vector<std::pair<u64, u64>> selList = multi() ? selRanges() : std::vector<std::pair<u64, u64>>{{selMin(), selMax()}};
     std::vector<std::pair<u64, int>> caretList{{g.d->caret, g.d->caretPad}};
     for (auto& x : g.d->extra) caretList.push_back({x.caret, x.pad});
+    if (g.dndOn) caretList.push_back({g.dndAt, 0});  // where a dragged selection would land
     u64 brA = NPOS, brB = NPOS;  // the bracket at the caret and its partner
     if (!hasSel() && !multi() && !bracketPair(brA, brB)) brA = brB = NPOS;
     if (g.diffOn) startBlame();
@@ -2332,7 +2358,7 @@ void paintView(HWND hwnd) {
 
         for (const auto& cp : caretList) {
             const u64 cpos = cp.first;
-            if (!(g.focused && g.caretOn && rowHas(g.d->doc, r, cpos))) continue;
+            if (!(g.focused && (g.caretOn || g.dndOn) && rowHas(g.d->doc, r, cpos))) continue;
             int col = colOf(g.d->doc, r, cpos, c) + cp.second;
             int x = g.gutterPx + (col - g.d->hcol) * g.cw;
             if (x >= g.gutterPx && x < g.cliW) {
@@ -4598,10 +4624,12 @@ std::string specWithoutFiles(const std::string& spec) {
 // Perforce: a new, empty pending changelist. Returns its number, "" on failure.
 // (`cwd`: a folder of the workspace; empty for the one the Changelists panel shows.)
 std::wstring clNewChangelist(HWND owner, const std::wstring& desc, const std::wstring& cwd = std::wstring()) {
+    // (The connection is the one for that folder: with none given, the panel's.)
+    const std::wstring dir = cwd.empty() ? g_cl.cwd : cwd;
     std::string spec;
-    if (!clRun(owner, p4Cmd(cwd) + L" change -o", cwd, std::string(), &spec)) return L"";
+    if (!clRun(owner, p4Cmd(dir) + L" change -o", dir, std::string(), &spec)) return L"";
     std::string out;
-    if (!clRun(owner, p4Cmd(cwd) + L" change -i", cwd, specWithDescription(specWithoutFiles(spec), desc), &out)) return L"";
+    if (!clRun(owner, p4Cmd(dir) + L" change -i", dir, specWithDescription(specWithoutFiles(spec), desc), &out)) return L"";
     std::wstring num;  // "Change 1234 created."
     const size_t p = out.find("Change ");
     for (size_t i = p == std::string::npos ? out.size() : p + 7; i < out.size() && isdigit((unsigned char)out[i]); i++)
@@ -5314,6 +5342,21 @@ void onP4Edited(unsigned gen, RunResult* raw) {
 }
 // ---- connection dialog
 
+// A connection of the settings could not be reached (not logged in, the
+// server's key not trusted, the server away ...): said once, until the
+// settings change, and not again while another such message is up.
+std::vector<std::wstring> g_p4Told;
+void p4Unreached(const std::wstring& what) {
+    static bool showing = false;
+    if (showing || std::find(g_p4Told.begin(), g_p4Told.end(), what) != g_p4Told.end()) return;
+    g_p4Told.push_back(what);
+    showing = true;
+    const std::wstring msg = L"Could not connect to Perforce:\n\n" + what +
+                             L"\n\nCheck the connection in Source Control > Connect (Test shows what the server says).";
+    msgBox(g.frame, msg.c_str(), kAppName, MB_OK | MB_ICONWARNING);
+    showing = false;
+}
+
 // The dialog's connections as they are being edited (the settings change only on OK).
 struct ConnectEdit {
     VcsConnection c;
@@ -5507,6 +5550,7 @@ INT_PTR CALLBACK connectProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
                 for (P4Connection& p : c.p4)
                     if (p.root.empty() && !p.client.empty()) p.root = connRoot(c, p);
             setVcsConnection(c);
+            g_p4Told.clear();  // (new settings: what cannot be reached is said again)
             marksReset();
             EndDialog(dlg, 1);
             return TRUE;
@@ -6833,17 +6877,21 @@ std::wstring p4Into(const std::wstring& change) {
     return change.empty() || change == L"default" ? std::wstring() : L" -c " + change;
 }
 
-// Perforce: puts files on disk into changelist `change`, whatever state they
-// are in: the depot's files are checked out into it, files open in another
-// changelist move to it, and files the depot does not have are added to it.
+// Perforce: puts files into changelist `change`, whatever state they are in
+// (as Reconcile would, and more): the depot's files are checked out into it
+// (changed or not), those deleted from the disk are marked for delete in it,
+// files open in another changelist move to it, and files the depot does not
+// have are added to it.
 bool p4OpenInto(HWND owner, const std::vector<std::wstring>& paths, const std::wstring& change, const std::wstring& cwd) {
-    std::vector<std::wstring> edit, add, reopen;
+    std::vector<std::wstring> edit, add, reopen, del;
+    std::unordered_map<std::wstring, bool> gone;  // markKey -> not on disk
     for (size_t i = 0; i < paths.size(); i += 40) {
         std::wstring cmd = p4Cmd(cwd) + L" -ztag fstat";
         std::vector<std::wstring> batch;
         for (size_t k = i; k < paths.size() && k < i + 40; k++) {
             const DWORD a = GetFileAttributesW(paths[k].c_str());
-            if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            gone[markKey(paths[k])] = a == INVALID_FILE_ATTRIBUTES;
             batch.push_back(paths[k]);
             cmd += L" " + quoted(paths[k]);
         }
@@ -6863,13 +6911,19 @@ bool p4OpenInto(HWND owner, const std::vector<std::wstring>& paths, const std::w
         }
         for (const std::wstring& p : batch) {
             const auto it = state.find(markKey(p));
-            if (it == state.end()) add.push_back(p);
-            else if (it->second == 1) edit.push_back(p);
-            else if (it->second == 3) reopen.push_back(p);
+            const bool missing = gone[markKey(p)];
+            if (it == state.end()) {
+                if (!missing) add.push_back(p);  // (not the depot's, and not on disk: nothing to do)
+            } else if (it->second == 1) {
+                (missing ? del : edit).push_back(p);
+            } else if (it->second == 3) {
+                reopen.push_back(p);
+            }
         }
     }
     bool ok = true;
     if (!reopen.empty()) ok = clRunOn(owner, p4Cmd(cwd) + L" reopen -c " + change, reopen, cwd) && ok;
+    if (!del.empty()) ok = clRunOn(owner, p4Cmd(cwd) + L" delete" + p4Into(change), del, cwd) && ok;
     if (!edit.empty()) ok = clRunOn(owner, p4Cmd(cwd) + L" edit" + p4Into(change), edit, cwd) && ok;
     if (!add.empty()) ok = clRunOn(owner, p4Cmd(cwd) + L" add" + p4Into(change), add, cwd) && ok;
     return ok;
@@ -7323,14 +7377,15 @@ void walkDisk(const std::wstring& root, std::vector<std::string>& paths, std::ws
               bool (*keep)(const wchar_t* name));
 std::wstring joinPath(const std::wstring& dir, const std::wstring& name);
 
+void wsMarkOpened(const std::vector<std::wstring>& paths, const std::wstring& change);
+
 void clTakeFiles(HWND w, const std::vector<std::wstring>& given, const std::wstring& target) {
     ClState& c = g_cl;
     // A folder stands for every file under it (found on disk, in the background).
     std::vector<std::wstring> paths;
     for (const std::wstring& p : given) {
         const DWORD a = GetFileAttributesW(p.c_str());
-        if (a == INVALID_FILE_ATTRIBUTES) continue;
-        if (!(a & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) {  // (a file deleted from the disk: marked for delete)
             paths.push_back(p);
             continue;
         }
@@ -7353,6 +7408,7 @@ void clTakeFiles(HWND w, const std::vector<std::wstring>& given, const std::wstr
     const ClBusy busy;
     if (c.git) clRunOn(w, gitCmd() + L" add --", paths, c.top);
     else p4OpenInto(w, paths, target, dirOf(paths[0]));
+    wsMarkOpened(paths, target);  // Workspace Files shows them in the changelist now
     scTabsChanged();
     clReload(w, target);  // and show where they went
 }
@@ -7570,7 +7626,7 @@ void clDrawRow(const DRAWITEMSTRUCT* di) {
     SelectObject(dc, of);
 }
 
-enum ClMenuIds { CLM_OPEN = 1, CLM_ADD, CLM_REVERT, CLM_COPY, CLM_EXPLORER, CLM_SUBMIT, CLM_NEW, CLM_DELETE, CLM_FOLDALL, CLM_UNFOLDALL,
+enum ClMenuIds { CLM_OPEN = 1, CLM_ADD, CLM_REVERT, CLM_SUBMIT, CLM_NEW, CLM_DELETE, CLM_FOLDALL, CLM_UNFOLDALL,
                  CLM_REFRESH, CLM_MOVENEW, CLM_MOVE0 = 100 };
 
 // The right-click menu: what can be done with the selected files and the
@@ -7589,6 +7645,7 @@ void clMenu(HWND w, POINT pt) {
     }
     const UINT none = files.empty() ? MF_GRAYED : 0;
     HMENU m = CreatePopupMenu();
+    FileMenu fm;
     if (!sel.empty()) {
         AppendMenuW(m, MF_STRING | none, CLM_OPEN, onList ? L"&Open All Files\tEnter" : L"&Open\tEnter");
         if (c.git) {
@@ -7605,10 +7662,12 @@ void clMenu(HWND w, POINT pt) {
             AppendMenuW(m, MF_POPUP | none, (UINT_PTR)mv, L"&Move to Changelist");
         }
         AppendMenuW(m, MF_STRING | (tracked ? 0 : MF_GRAYED), CLM_REVERT, L"Re&vert...\tDel");
-        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(m, MF_STRING | none, CLM_COPY, L"&Copy Path\tCtrl+C");
-        AppendMenuW(m, MF_STRING | none, CLM_EXPLORER, L"Show in &Explorer");
-        addShellMenuItem(m, files.size() == 1);
+        // What can be done with the files, as everywhere files are shown (source control is above, as Changelists has it).
+        fm.count = files.size();
+        fm.kind = c.git ? 1 : 2;
+        fm.open = false;
+        fm.vcs = false;
+        fileMenuAdd(m, fm);
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         if (li >= 0) {
             const ClList& l = c.lists[(size_t)li];
@@ -7629,21 +7688,14 @@ void clMenu(HWND w, POINT pt) {
     AppendMenuW(m, MF_STRING, CLM_REFRESH, L"&Refresh\tCtrl+R");
     const UINT cmd = scMenu(w, m, pt);
     if (!cmd || g_clWnd != w) return;
+    if (fileMenuRun(cmd, fm, [&files]() { return clLocalPaths(files); }, w, pt)) {
+        if (cmd == FM_DELETE || cmd == FM_RENAME) clReload(w);
+        return;
+    }
     switch (cmd) {
     case CLM_OPEN: clOpen(w); break;
     case CLM_ADD: clMoveTo(w, files, L"changes"); break;
     case CLM_REVERT: clRevert(w); break;
-    case CLM_COPY: scCopyPaths(clLocalPaths(files)); break;
-    case CLM_EXPLORER: {
-        const std::vector<std::wstring> paths = clLocalPaths(files);
-        if (!paths.empty()) scShowInExplorer(w, paths[0]);
-        break;
-    }
-    case kShellMenuCmd: {
-        const std::vector<std::wstring> paths = clLocalPaths(files);
-        if (!paths.empty()) fvShellMenu(paths[0], pt);
-        break;
-    }
     case CLM_SUBMIT: clSubmit(w); break;
     case CLM_NEW: clMoveNew(w, {}); break;
     case CLM_DELETE: clDelete(w); break;
@@ -8213,37 +8265,64 @@ std::vector<std::wstring> wsSelectedPaths(HWND w, bool onDiskOnly) {
     return paths;
 }
 
+std::wstring lowerW(std::wstring s);
+
+// Files dropped on the panel: shown in it (all files, the filter cleared), selected.
+void wsReveal(const std::vector<std::wstring>& paths) {
+    if (!g_wsWnd || paths.empty()) return;
+    WsState& s = g_ws;
+    std::vector<std::wstring> want;
+    for (const std::wstring& p : paths) want.push_back(lowerW(p));
+    std::sort(want.begin(), want.end());
+    s.filter.clear();
+    if (g_wsBar.edit) SetWindowTextW(g_wsBar.edit, L"");
+    s.view = 0;
+    wsViews(g_wsWnd);
+    wsApply(g_wsWnd);
+    HWND fl = wsFileList(g_wsWnd);
+    ListView_SetItemState(fl, -1, 0, LVIS_SELECTED);
+    int first = -1;
+    for (size_t i = 0; i < s.shown.size(); i++) {
+        if (!std::binary_search(want.begin(), want.end(), lowerW(wsLocal(s.files[(size_t)s.shown[i]])))) continue;
+        ListView_SetItemState(fl, (int)i, LVIS_SELECTED, LVIS_SELECTED);
+        if (first < 0) first = (int)i;
+    }
+    if (first >= 0) {
+        ListView_SetItemState(fl, first, LVIS_FOCUSED, LVIS_FOCUSED);
+        ListView_EnsureVisible(fl, first, FALSE);
+    }
+    dockFront(DP_WORKSPACE);
+    SetFocus(fl);
+}
+
 void wsOpen(HWND w) {
     std::vector<std::wstring> paths = wsSelectedPaths(w, true);
     scOpenFiles(w, paths);
 }
 
-// Check Out: p4 edit, into the changelist that is picked.
-void wsCheckOut(HWND w) {
+// Files were put into a changelist from elsewhere (dropped on it): the list
+// shows them there without reading the workspace again.
+void wsMarkOpened(const std::vector<std::wstring>& paths, const std::wstring& change) {
+    if (!g_wsWnd || g_ws.git || g_ws.loading || paths.empty()) return;
     WsState& s = g_ws;
-    std::vector<int> pick;
-    std::vector<std::wstring> names;
-    for (int i : wsSelected(w)) {
-        const WsFile& f = s.files[(size_t)i];
-        if (f.flags & (kWsOpened | kWsMissing | kWsUntracked)) continue;
-        pick.push_back(i);
-        names.push_back(wsLocal(f));
+    std::vector<std::wstring> want;
+    for (const std::wstring& p : paths) want.push_back(lowerW(p));
+    std::sort(want.begin(), want.end());
+    int edit = -1, del = -1;
+    for (WsFile& f : s.files) {
+        if (f.flags & (kWsOpened | kWsUntracked)) continue;
+        if (!std::binary_search(want.begin(), want.end(), lowerW(wsLocal(f)))) continue;
+        const bool gone = (f.flags & kWsMissing) != 0;
+        int& e = gone ? del : edit;
+        if (e < 0) {
+            s.extras.push_back({gone ? L"delete" : L"edit", change});
+            e = (int)s.extras.size() - 1;
+        }
+        f.flags = (unsigned char)((f.flags | kWsOpened | (gone ? 0 : kWsWritable)) & ~(kWsModified | kWsUnchecked));
+        f.extra = e;
     }
-    if (names.empty() || wsTooMany(w, names.size())) return;
-    const std::wstring cl = pickChangelist(
-        w, s.cwd, L"Check out " + (names.size() == 1 ? fileNameOf(names[0]) : std::to_wstring(names.size()) + L" files") + L" into:");
-    if (cl.empty()) return;
-    if (!clRunOn(w, s.tool + L" edit" + p4Into(cl), names, s.cwd)) return;
-    s.extras.push_back({L"edit", cl});
-    for (int i : pick) {
-        if (i < 0 || (size_t)i >= s.files.size()) continue;  // (the list was read again meanwhile)
-        WsFile& f = s.files[(size_t)i];
-        f.flags = (unsigned char)((f.flags | kWsOpened | kWsWritable) & ~(kWsModified | kWsUnchecked));
-        f.extra = (int)s.extras.size() - 1;
-    }
-    scTabsChanged();
-    wsViews(w);
-    wsApply(w);
+    wsViews(g_wsWnd);
+    wsApply(g_wsWnd);
 }
 
 // Reconcile: files changed or deleted outside Perforce are opened for edit or
@@ -8370,12 +8449,13 @@ void wsDrawFile(const DRAWITEMSTRUCT* di) {
     SelectObject(dc, of);
 }
 
-enum WsMenuIds { WSM_OPEN = 1, WSM_EXPLORER, WSM_COPY, WSM_EDIT, WSM_RECONCILE, WSM_READONLY, WSM_FOLDER, WSM_REFRESH };
+enum WsMenuIds { WSM_RECONCILE = 1, WSM_READONLY, WSM_FOLDER, WSM_REFRESH };
 
 void wsMenu(HWND w, POINT pt, bool onFiles) {
     WsState& s = g_ws;
     const std::vector<int> sel = onFiles ? wsSelected(w) : std::vector<int>();
     HMENU m = CreatePopupMenu();
+    FileMenu fm;  // what can be done with the files, as everywhere files are shown
     if (!sel.empty()) {
         bool onDisk = false, canEdit = false, canReconcile = false, canReadOnly = false;
         for (int i : sel) {
@@ -8385,13 +8465,14 @@ void wsMenu(HWND w, POINT pt, bool onFiles) {
             if (!(fl & (kWsOpened | kWsUntracked)) && (fl & (kWsModified | kWsMissing | kWsUnchecked | kWsWritable))) canReconcile = true;
             if (!(fl & (kWsOpened | kWsMissing | kWsUntracked)) && (fl & kWsWritable)) canReadOnly = true;
         }
-        AppendMenuW(m, MF_STRING | (onDisk ? 0 : MF_GRAYED), WSM_OPEN, L"&Open\tEnter");
-        AppendMenuW(m, MF_STRING | (onDisk ? 0 : MF_GRAYED), WSM_EXPLORER, L"Show in &Explorer");
-        AppendMenuW(m, MF_STRING, WSM_COPY, L"&Copy Path\tCtrl+C");
-        addShellMenuItem(m, onDisk && sel.size() == 1);
+        (void)canEdit;
+        fm.count = sel.size();
+        fm.first = wsLocal(s.files[(size_t)sel[0]]);
+        fm.kind = s.git ? 1 : 2;
+        fm.onDisk = onDisk;
+        fileMenuAdd(m, fm);
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         if (!s.git) {
-            AppendMenuW(m, MF_STRING | (canEdit ? 0 : MF_GRAYED), WSM_EDIT, L"Check Ou&t");
             AppendMenuW(m, MF_STRING | (canReconcile ? 0 : MF_GRAYED), WSM_RECONCILE, L"&Reconcile");
             AppendMenuW(m, MF_STRING | (canReadOnly ? 0 : MF_GRAYED), WSM_READONLY, L"Make Read-O&nly");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -8402,20 +8483,23 @@ void wsMenu(HWND w, POINT pt, bool onFiles) {
     AppendMenuW(m, MF_STRING | busy, WSM_REFRESH, L"Re&fresh\tCtrl+R");
     const UINT cmd = scMenu(w, m, pt);
     if (!cmd || g_wsWnd != w) return;
+    if (cmd == FM_P4OPEN) {  // into a changelist as a drop on it would (deleted ones marked for delete), the list updated in place
+        const std::vector<std::wstring> paths = wsSelectedPaths(w, false);
+        if (paths.empty() || wsTooMany(w, paths.size())) return;
+        const std::wstring change = pickChangelist(
+            w, s.cwd, L"Put " + (paths.size() == 1 ? fileNameOf(paths[0]) : std::to_wstring(paths.size()) + L" files") + L" into:");
+        if (change.empty()) return;
+        p4OpenInto(w, paths, change, s.cwd);
+        wsMarkOpened(paths, change);
+        scTabsChanged();
+        clRefreshSoon();
+        return;
+    }
+    if (fileMenuRun(cmd, fm, [w, cmd]() { return wsSelectedPaths(w, cmd != FM_COPYPATH && cmd != FM_COPYNAME); }, w, pt)) {
+        if (cmd == FM_P4OPEN || cmd == FM_REVERT || cmd == FM_DELETE || cmd == FM_RENAME) wsStart(w);  // (their states changed)
+        return;
+    }
     switch (cmd) {
-    case WSM_OPEN: wsOpen(w); break;
-    case WSM_EXPLORER: {
-        const std::vector<std::wstring> paths = wsSelectedPaths(w, true);
-        if (!paths.empty()) scShowInExplorer(w, paths[0]);
-        break;
-    }
-    case WSM_COPY: scCopyPaths(wsSelectedPaths(w, false)); break;
-    case kShellMenuCmd: {
-        const std::vector<std::wstring> paths = wsSelectedPaths(w, true);
-        if (!paths.empty()) fvShellMenu(paths[0], pt);
-        break;
-    }
-    case WSM_EDIT: wsCheckOut(w); break;
     case WSM_RECONCILE: wsReconcile(w); break;
     case WSM_READONLY: wsReadOnly(w); break;
     case WSM_FOLDER: wsChangeFolder(w); break;
@@ -8573,7 +8657,7 @@ LRESULT CALLBACK wsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (nm->idFrom == IDC_WS_FILES && nm->code == LVN_BEGINDRAG) {
             // The selected files can be dropped on a changelist, the editor, the terminal or a folder.
             if (ListView_GetSelectedCount(nm->hwndFrom) <= kWsActionMax)
-                fileDragStart(w, wsSelectedPaths(w, true), std::vector<std::pair<int, int>>(), false);
+                fileDragStart(w, wsSelectedPaths(w, false), std::vector<std::pair<int, int>>(), false);  // (deleted ones too: a changelist takes them)
         }
         break;
     }
@@ -8877,12 +8961,21 @@ void hiMenu(HWND w, POINT pt) {
     AppendMenuW(m, MF_STRING | none, HIM_COPYDESC, L"Copy D&escription");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, HIM_REFRESH, L"&Refresh\tCtrl+R");
-    addShellMenuItem(m, !g_hi.path.empty() && GetFileAttributesW(g_hi.path.c_str()) != INVALID_FILE_ATTRIBUTES);
-    const UINT cmd = scMenu(w, m, pt);
-    if (cmd == kShellMenuCmd) {
-        fvShellMenu(g_hi.path, pt);
-        return;
+    // The file whose history it is: what can be done with it, as everywhere files are shown.
+    FileMenu fm;
+    const std::wstring path = g_hi.path;
+    if (!path.empty()) {
+        fm.count = 1;
+        fm.first = path;
+        fm.kind = p4 ? 2 : 1;
+        fm.onDisk = GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+        HMENU file = CreatePopupMenu();
+        fileMenuAdd(file, fm);
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)file, L"Fi&le");
     }
+    const UINT cmd = scMenu(w, m, pt);
+    if (!path.empty() && fileMenuRun(cmd, fm, [path]() { return std::vector<std::wstring>(1, path); }, w, pt)) return;
     if (cmd && g_hiWnd == w) hiCommand(w, cmd);
 }
 
@@ -9120,7 +9213,10 @@ void replaceAll() {
 
 // ---- the editor's find / replace bar
 
-bool findBarOpen() { return g_findBar.wnd && IsWindowVisible(g_findBar.wnd); }
+// The bar is the file's: it sits at the top of the file being edited, under
+// its tab (see docAttach), and goes with it to whichever group or window it is in.
+bool g_findOn = false;
+bool findBarOpen() { return g_findBar.wnd && g_findOn; }
 
 std::string findNeedle() { return toDocBytes(g.findBuf, lstrlenW(g.findBuf)); }
 
@@ -9191,8 +9287,8 @@ void openFindBar(bool replace) {
         if (bt.id == BAR_WORD) bt.on = g.findWord;
         if (bt.id == BAR_REPLMODE) bt.on = replace;
     }
-    ShowWindow(g_findBar.wnd, SW_SHOW);
-    layoutFrame();
+    g_findOn = true;
+    layoutFrame();  // (the file's panel places it, and shows it)
     barLayout(g_findBar);
     SetFocus(replace && GetWindowTextLengthW(g_findBar.edit) > 0 ? g_findBar.edit2 : g_findBar.edit);
     SendMessageW(GetFocus(), EM_SETSEL, 0, -1);
@@ -9204,6 +9300,7 @@ void openFindBar(bool replace) {
 
 void closeFindBar() {
     if (!findBarOpen()) return;
+    g_findOn = false;
     ShowWindow(g_findBar.wnd, SW_HIDE);
     layoutFrame();
     SetFocus(g.view);
@@ -14235,9 +14332,41 @@ void paintOverlay(DockRoot* over, const std::vector<Guide>& guides) {
     if (!IsWindowVisible(g_dd.overlay)) ShowWindow(g_dd.overlay, SW_SHOWNA);
 }
 
+bool fdPanelAt(POINT scr);
+
+// A file's tab torn out and held over a panel that takes files (Changelists,
+// Workspace Files, the terminal, the folder view, History): it goes back to its
+// group, and what goes on is a drag of the file (see fileDragRun).
+bool dragToFileDrag(POINT scr) {
+    DockPanel* p = g_dd.tab;
+    DockGroup* back = g_dd.src;
+    DockRoot* fr = g_dd.root;
+    if (!p || !p->doc || p->doc->path.empty() || !back || !fr || fr == &D.main || p->group == back) return false;
+    const std::vector<DockGroup*> all = allGroups();
+    if (std::find(all.begin(), all.end(), back) == all.end()) return false;
+    if (!p->group || rootOf(p->group->node) != fr || !fdPanelAt(scr)) return false;
+    g_ddReparenting = true;
+    detachPanel(p, true);
+    attachPanel(p, back);
+    for (size_t i = 0; i < back->panels.size(); i++)
+        if (back->panels[i] == p) back->active = (int)i;
+    destroyRoot(fr);
+    if (p->doc == g.d) docCurrent(nullptr);
+    layoutFrame();
+    g_ddReparenting = false;
+    const HWND cap = g_dd.capture;
+    g_dd.capture = nullptr;  // (so that losing the mouse does not end a drag that is over)
+    if (g_dd.overlay) ShowWindow(g_dd.overlay, SW_HIDE);
+    dragReset();
+    if (cap && GetCapture() == cap) ReleaseCapture();
+    fileDragStart(back->wnd, std::vector<std::wstring>(1, p->doc->path), std::vector<std::pair<int, int>>(), false);
+    return true;
+}
+
 void dragMove(POINT scr) {
     DockRoot* r = g_dd.root;
     if (!r || !r->host) return;
+    if (dragToFileDrag(scr)) return;
     RECT wr;
     GetWindowRect(r->host, &wr);
     // Keep the point that was grabbed under the mouse. It is measured from the
@@ -14885,6 +15014,7 @@ void docAttach(DocState* d) {
         // The diff's two panes belong to the file being edited, whichever that is.
         p->windows = [d]() {
             std::vector<HWND> v;
+            if (d == g.d && g_findBar.wnd) v.push_back(g_findBar.wnd);
             if (d == g.d && g.diffPane && g.strip) {
                 v.push_back(g.diffPane);
                 v.push_back(g.strip);
@@ -14895,7 +15025,19 @@ void docAttach(DocState* d) {
         };
         p->place = [d](const RECT& whole) {
             RECT r = whole;
-            // A diff: its header first, right under the file's tab, across both sides.
+            // Find / replace first, right under the file's tab, across the whole file (both sides of a diff).
+            if (d == g.d && g_findBar.wnd) {
+                if (g_findOn) {
+                    const int fb = std::min<int>(barRowH() * (g_findBar.twoRows ? 2 : 1), std::max(0, (int)(r.bottom - r.top)));
+                    MoveWindow(g_findBar.wnd, r.left, r.top, std::max(0, (int)(r.right - r.left)), fb, TRUE);
+                    ShowWindow(g_findBar.wnd, SW_SHOWNA);
+                    barLayout(g_findBar);
+                    r.top += fb;
+                } else {
+                    ShowWindow(g_findBar.wnd, SW_HIDE);
+                }
+            }
+            // A diff: its header, across both sides.
             if (d == g.d && g.diffHead) {
                 if (g.diffOn) {
                     const int hh = std::min<int>(headerH(), std::max(0, (int)(r.bottom - r.top)));
@@ -16173,9 +16315,7 @@ void layoutFrame() {
     GetClientRect(g.frame, &rc);
     const int statusTop = std::max<int>(0, rc.bottom - g.statusH);
     const int headerTop = titleH() + tabBarH();  // (the diff's header is the file's: see docAttach)
-    // The find bar sits right above the panels, across the window.
-    const int fb = barHeight(g_findBar);
-    if (g_findBar.wnd && fb) MoveWindow(g_findBar.wnd, 0, headerTop, rc.right, fb, TRUE);
+    const int fb = 0;  // (the find bar is the file's: see docAttach)
     SetRectEmpty(&g.sideSplitRect);
     g.sideShown = sideVisible();
     // Everything between the bars and the status bar is the docking's.
@@ -16393,8 +16533,7 @@ void fvReveal(const std::wstring& file);
 
 // Right-click on a tab, or on the empty part of the tab row (`tab` is -1 then).
 void showTabMenu(int tab, POINT screen) {
-    enum { T_CLOSE = 1, T_CLOSEOTHERS, T_CLOSERIGHT, T_CLOSEALL, T_REOPEN, T_NEW, T_SAVE, T_COPYPATH, T_COPYNAME,
-           T_EXPLORER, T_FOLDERVIEW, T_TERMINAL, T_LEFT, T_RIGHT };
+    enum { T_CLOSE = 1, T_CLOSEOTHERS, T_CLOSERIGHT, T_CLOSEALL, T_REOPEN, T_NEW, T_SAVE, T_LEFT, T_RIGHT };
     const int n = (int)g.tabs.size();
     const DocState* t = tab >= 0 && tab < n ? g.tabs[(size_t)tab].get() : nullptr;
     const bool file = t && !t->path.empty();
@@ -16415,20 +16554,27 @@ void showTabMenu(int tab, POINT screen) {
     if (t) {
         sep();
         item(T_SAVE, L"&Save\tCtrl+S", t->doc.modified() || t->path.empty());
-        sep();
-        item(T_COPYPATH, L"Copy Full &Path", file);
-        item(T_COPYNAME, L"Copy File Na&me", file);
-        item(T_EXPLORER, L"Show in File &Explorer", file);
-        item(T_FOLDERVIEW, L"Show in &Folder View", file);
-        item(T_TERMINAL, L"Open Term&inal Here");
-        sep();
-        item(kShellMenuCmd, L"&Windows Context Menu...", file && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES);
+    }
+    // What can be done with the file, as everywhere files are shown.
+    FileMenu fm;
+    if (file) {
+        fm.count = 1;
+        fm.first = path;
+        fm.open = false;
+        fm.onDisk = GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+        if (t->vcs.kind == VcsKind::Git) fm.kind = 1;
+        else if (t->vcs.kind == VcsKind::Perforce) fm.kind = 2;
+        else if (!t->vcsPending) fm.kind = 0;
+        fileMenuAdd(m, fm);
+    }
+    if (t) {
         sep();
         item(T_LEFT, L"Move &Left\tCtrl+Shift+PgUp", tab > 0);
         item(T_RIGHT, L"Move Ri&ght\tCtrl+Shift+PgDn", tab < n - 1);
     }
     const UINT cmd = (UINT)trackMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, screen.x, screen.y, g.frame, nullptr);
     DestroyMenu(m);
+    if (file && fileMenuRun(cmd, fm, [path]() { return std::vector<std::wstring>(1, path); }, g.frame, screen)) return;
     switch (cmd) {
     case 0: break;
     case T_CLOSE: closeTab(tab); break;
@@ -16442,24 +16588,13 @@ void showTabMenu(int tab, POINT screen) {
         break;
     case T_NEW: onCommand(IDM_NEWTAB); break;
     case T_REOPEN: onCommand(IDM_REOPENTAB); break;
-    case T_COPYPATH: setClipboard(path, false); break;
-    case T_COPYNAME: setClipboard(fileNameOf(path), false); break;
-    case kShellMenuCmd: fvShellMenu(path, screen); break;
-    case T_EXPLORER:
-        ShellExecuteW(g.frame, L"open", L"explorer.exe", (L"/select,\"" + path + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
-        break;
     default:
         // The rest are commands on the file in front: the clicked tab comes to the front first.
         activateTab(tab);
         if (cmd == T_CLOSEOTHERS) onCommand(IDM_CLOSEOTHERS);
         else if (cmd == T_SAVE) onCommand(IDM_SAVE);
-        else if (cmd == T_TERMINAL) onCommand(IDM_TERMINAL_FOCUS);
         else if (cmd == T_LEFT) onCommand(IDM_MOVETABLEFT);
         else if (cmd == T_RIGHT) onCommand(IDM_MOVETABRIGHT);
-        else if (cmd == T_FOLDERVIEW) {
-            if (!g_fv.on) toggleFolderView();
-            else fvReveal(g.d->path);
-        }
         break;
     }
 }
@@ -16614,9 +16749,25 @@ void showEditorMenu(POINT screen) {
     if (sideKind() == SIDE_MD) item(m, IDM_SIDEVIEW, sideVisible() ? L"Hide Mar&kdown Preview\tCtrl+Shift+V" : L"Mar&kdown Preview\tCtrl+Shift+V");
     else if (sideKind() != SIDE_NONE) item(m, IDM_SIDEVIEW, sideVisible() ? L"Hide Data Vi&ew\tCtrl+Shift+V" : L"Data Vi&ew\tCtrl+Shift+V");
 
-    // Commands come back here; the frame draws the items (owner-drawn).
+    // The file itself: what can be done with it, as everywhere files are shown.
+    FileMenu fm;
+    const std::wstring path = g.d->path;
+    if (!path.empty()) {
+        fm.count = 1;
+        fm.first = path;
+        fm.open = false;
+        fm.onDisk = GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+        if (g.d->vcs.kind == VcsKind::Git) fm.kind = 1;
+        else if (g.d->vcs.kind == VcsKind::Perforce) fm.kind = 2;
+        else if (!g.d->vcsPending) fm.kind = 0;
+        HMENU file = CreatePopupMenu();
+        fileMenuAdd(file, fm);
+        sep(m);
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)file, L"Fi&le");
+    }
     UINT cmd = (UINT)trackMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, screen.x, screen.y, g.frame, nullptr);
     DestroyMenu(m);
+    if (!path.empty() && fileMenuRun(cmd, fm, [path]() { return std::vector<std::wstring>(1, path); }, g.frame, screen)) return;
     if (cmd) onCommand((int)cmd);
 }
 
@@ -16895,40 +17046,40 @@ IContextMenu3* g_shellMenu3 = nullptr;
 
 // Right-click on a file or folder of the folder view: what JustNotepad does
 // with it, and at the bottom Windows' own menu for it.
+extern std::vector<std::wstring> g_fvPicked;
+bool fvPicked(const std::wstring& path);
+
 void fvMenu(size_t n, POINT screen) {
     if (n >= g_fv.nodes.size()) return;
     const std::wstring path = g_fv.nodes[n].path;
     const bool folder = g_fv.nodes[n].kind == 1;
-    enum { F_OPEN = 1, F_TERMINAL, F_EXPLORER, F_COPYPATH, F_COPYNAME, F_GITHUB };
+    enum { F_OPEN = 1, F_GITHUB };
+    // The files picked (Ctrl / Shift / a box) when the row is one of them; else this row.
+    std::vector<std::wstring> paths(1, path);
+    if (!folder && g_fvPicked.size() > 1 && fvPicked(path)) paths = g_fvPicked;
     HMENU m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING, F_OPEN, folder ? L"&Open" : L"&Open\tEnter");
-    AppendMenuW(m, MF_STRING, F_TERMINAL, L"Open Term&inal Here");
-    AppendMenuW(m, MF_STRING, F_EXPLORER, L"Show in File &Explorer");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, F_COPYPATH, L"Copy Full &Path");
-    AppendMenuW(m, MF_STRING, F_COPYNAME, folder ? L"Copy Folder Na&me" : L"Copy File Na&me");
+    AppendMenuW(m, MF_STRING, F_OPEN, folder ? L"&Open" : paths.size() > 1 ? L"&Open All" : L"&Open\tEnter");
+    FileMenu fm;
+    fm.count = paths.size();
+    fm.first = path;
+    fm.folder = folder;
+    fm.open = false;  // (above: a folder opens in the tree)
+    fileMenuAdd(m, fm);
     if (folder) {
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, F_GITHUB, L"Create &GitHub Repository Here...");
     }
-    addShellMenuItem(m);
     const UINT cmd = scMenu(g.frame, m, screen);
+    if (fileMenuRun(cmd, fm, [paths]() { return paths; }, g.frame, screen)) return;
     switch (cmd) {
-    case F_OPEN: PostMessageW(g.frame, WM_APP_FOLDER, (WPARAM)n, 1); break;
-    case F_TERMINAL: {
-        const std::wstring dir = folder ? path : dirOf(path);
-        if (!g.termOn) showHideTerminal();
-        std::wstring q;
-        for (wchar_t c : dir) q += c == L'\'' ? std::wstring(L"''") : std::wstring(1, c);
-        termRun(L"Set-Location -LiteralPath '" + q + L"'");
-        SetFocus(g.term);
+    case F_OPEN:
+        if (paths.size() > 1) {
+            for (const std::wstring& p : paths) openInTab(p);
+        } else {
+            PostMessageW(g.frame, WM_APP_FOLDER, (WPARAM)n, 1);
+        }
         break;
-    }
-    case F_EXPLORER: scShowInExplorer(g.frame, path); break;
-    case F_COPYPATH: setClipboard(path, false); break;
-    case F_COPYNAME: setClipboard(leafName(path), false); break;
     case F_GITHUB: fvInitGitHub(path); break;
-    case kShellMenuCmd: fvShellMenu(path, screen); break;
     }
 }
 
@@ -18825,20 +18976,23 @@ LRESULT onScriptsNotify(NMHDR* h) {
         TreeView_GetItem(g_scripts.tree, &tv);
         if (tv.lParam < 0 || (size_t)tv.lParam >= g_scripts.paths.size()) return 1;
         const std::wstring path = g_scripts.paths[(size_t)tv.lParam];
-        enum { S_RUN = 1, S_EDIT, S_EXPLORER, S_COPYPATH };
+        enum { S_RUN = 1, S_EDIT };
         HMENU m = CreatePopupMenu();
         AppendMenuW(m, MF_STRING, S_RUN, L"&Run\tEnter");
         AppendMenuW(m, MF_STRING, S_EDIT, L"&Edit");
-        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(m, MF_STRING, S_EXPLORER, L"Show in File &Explorer");
-        AppendMenuW(m, MF_STRING, S_COPYPATH, L"Copy Full &Path");
-        addShellMenuItem(m);
-        switch (scMenu(g.frame, m, screen)) {
+        FileMenu fm;  // what can be done with the file, as everywhere files are shown
+        fm.count = 1;
+        fm.first = path;
+        fm.open = false;
+        fileMenuAdd(m, fm);
+        const UINT cmd = scMenu(g.frame, m, screen);
+        if (fileMenuRun(cmd, fm, [path]() { return std::vector<std::wstring>(1, path); }, g.frame, screen)) {
+            if (cmd == FM_DELETE || cmd == FM_RENAME) scriptsRefresh(true);
+            return 1;
+        }
+        switch (cmd) {
         case S_RUN: runScript(path); break;
         case S_EDIT: openInTab(path); break;
-        case S_EXPLORER: scShowInExplorer(g.frame, path); break;
-        case S_COPYPATH: setClipboard(path, false); break;
-        case kShellMenuCmd: fvShellMenu(path, screen); break;
         }
         return 1;
     }
@@ -19040,11 +19194,14 @@ bool allowedWhileBusy(int id) {
 //   a file, or its tabs   it opens there
 //   the terminal          its path is typed at the prompt
 //   a folder of the folder view   it moves there, after a question
+//   the rest of the folder view   it is shown there
+//   Workspace Files       it is shown there (the list shows all files, with them selected)
+// A file's tab can be dragged onto the panels the same way (see dragMove).
 // The cursor says no everywhere else. Esc, or the right button, calls it off.
 // The drag is a loop of its own (fileDragRun), started by a posted message:
 // by then the list the drag began in has finished with the mouse.
 
-enum FdTarget { FDROP_NONE, FDROP_CHANGELIST, FDROP_EDITOR, FDROP_TERMINAL, FDROP_FOLDER, FDROP_SHOWFOLDER };
+enum FdTarget { FDROP_NONE, FDROP_CHANGELIST, FDROP_EDITOR, FDROP_TERMINAL, FDROP_FOLDER, FDROP_SHOWFOLDER, FDROP_WORKSPACE };
 
 struct FileDrag {
     bool waiting = false, on = false;
@@ -19131,6 +19288,18 @@ bool fdCanMoveTo(const std::wstring& folder) {
     return false;
 }
 
+// Is there a panel at this point of the screen that takes files (other than
+// the editor)? For a file's tab being dragged: it becomes a drag of the file.
+bool fdPanelAt(POINT scr) {
+    for (HWND w : {g_clWnd, g_wsWnd, g_hiWnd, g.term, g_fv.tree}) {
+        if (!w || !IsWindowVisible(w)) continue;
+        RECT r;
+        GetWindowRect(w, &r);
+        if (PtInRect(&r, scr)) return true;
+    }
+    return false;
+}
+
 // The mouse moved: what is under it, and the signs of where the files would land.
 void fdOver(POINT scr) {
     FileDrag& d = g_fd;
@@ -19180,8 +19349,14 @@ void fdOver(POINT scr) {
             if (termRunning()) target = FDROP_TERMINAL;
         } else if (g_fv.tree && w == g_fv.tree) {
             if (!d.folder) item = fdFolderAt(scr, dest);
-            if (item && fdCanMoveTo(dest)) target = FDROP_FOLDER;
-            else item = nullptr;
+            if (item && fdCanMoveTo(dest)) {
+                target = FDROP_FOLDER;
+            } else {
+                item = nullptr;
+                if (d.from != g_fv.tree) target = FDROP_SHOWFOLDER;  // (not on a folder: shown in the tree)
+            }
+        } else if (g_wsWnd && (w == g_wsWnd || IsChild(g_wsWnd, w)) && !d.folder) {
+            if (d.from != g_wsWnd) target = FDROP_WORKSPACE;  // shown in the list
         } else if (!d.folder) {
             // Anywhere else of ours: the files open, in the group under the mouse if it holds files.
             group = fdGroupOf(w);
@@ -19213,9 +19388,22 @@ std::vector<std::wstring> fdPaths(const FileDrag& d) {
     return clLocalPaths(ok);
 }
 
-// Files into a folder of the folder view. Perforce's files are moved by
-// Perforce (checked out first, into a changelist that is asked for), so the
-// depot follows; the others are moved on disk.
+// A file moved or renamed: its tab (if it is open) follows it.
+void fileMoved(const std::wstring& from, const std::wstring& to) {
+    for (auto& t : g.tabs) {
+        if (_wcsicmp(t->path.c_str(), from.c_str()) != 0) continue;
+        t->path = to;
+        if (t.get() == g.d) {
+            startVcsQuery(false);
+            updateStatus();
+        }
+    }
+    dockInvalidate();
+}
+
+void moveFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves);
+
+// Files into a folder of the folder view (see moveFiles).
 void fdMoveFiles(const std::wstring& folder, const std::vector<std::wstring>& from) {
     std::vector<std::pair<std::wstring, std::wstring>> moves;
     std::wstring taken;
@@ -19236,7 +19424,15 @@ void fdMoveFiles(const std::wstring& folder, const std::vector<std::wstring>& fr
     if (moves.empty()) return;
     const std::wstring what = moves.size() == 1 ? fileNameOf(moves[0].first) : std::to_wstring(moves.size()) + L" files";
     if (msgBox(g.frame, (L"Move " + what + L" to\n" + folder + L"?").c_str(), kAppName, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+    moveFiles(moves);
+}
 
+// Moves (or renames) files: Perforce's are moved by Perforce (checked out
+// first, into a changelist that is asked for), so the depot follows; the
+// others on disk. Tabs of the files follow them.
+void moveFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves) {
+    if (moves.empty()) return;
+    const std::wstring what = moves.size() == 1 ? fileNameOf(moves[0].first) : std::to_wstring(moves.size()) + L" files";
     // Which of them are Perforce's, and whether those are checked out.
     std::vector<int> state(moves.size(), 0);  // 0: just a file; 1: Perforce's, not open; 2: Perforce's, open
     // (Where that is not known yet, Perforce is asked: it knows its own.)
@@ -19281,6 +19477,7 @@ void fdMoveFiles(const std::wstring& folder, const std::vector<std::wstring>& fr
             if (!ok) break;  // (Perforce said why)
         }
         if (ok && shown.empty()) shown = b;
+        if (ok) fileMoved(a, b);
     }
     if (!failed.empty()) msgBox(g.frame, (L"Could not move:" + failed).c_str(), kAppName, MB_OK | MB_ICONWARNING);
     // The folder view shows where they are now; the tabs and the panels take a fresh look.
@@ -19290,6 +19487,225 @@ void fdMoveFiles(const std::wstring& folder, const std::vector<std::wstring>& fr
     }
     scTabsChanged();
     clRefreshSoon();
+}
+
+// ---- the file menu (see FileMenu)
+
+// What source control a file is under: 0 none, 1 Git, 2 Perforce (as far as
+// can be told without asking: the marks, a .git folder, p4 being there).
+int fileKindOf(const std::wstring& path) {
+    if (path.empty()) return 0;
+    const int k = marksKindOf(path);
+    if (k >= 0) return k;
+    const DWORD at = GetFileAttributesW(path.c_str());
+    const std::wstring dir = at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY) ? path : dirOf(path);
+    if (vcsConnection().only != VcsKind::Perforce && !gitRootOf(dir).empty()) return 1;
+    if (vcsConnection().only != VcsKind::Git && !findP4().empty()) return 2;
+    return 0;
+}
+
+void fileMenuAdd(HMENU m, FileMenu& f) {
+    if (f.kind < 0) f.kind = fileKindOf(f.first);
+    const bool one = f.count == 1, any = f.count > 0;
+    auto item = [&](UINT id, const wchar_t* text, bool on) { AppendMenuW(m, MF_STRING | (on ? 0 : MF_GRAYED), id, text); };
+    auto sep = [&]() {
+        const int n = GetMenuItemCount(m);
+        if (n > 0 && !(GetMenuState(m, (UINT)(n - 1), MF_BYPOSITION) & MF_SEPARATOR)) AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    };
+    sep();
+    if (f.open) item(FM_OPEN, f.folder ? L"&Open" : L"&Open\tEnter", any && f.onDisk);
+    if (!f.folder && f.vcs && f.kind > 0) {
+        sep();
+        item(FM_DIFF, f.kind == 2 ? L"&Diff with the Depot" : L"&Diff with the Last Commit", one);
+        item(FM_HISTORY, L"File &History", one);
+        if (f.kind == 2) item(FM_P4OPEN, L"Check Out / &Add to Changelist...", any);
+        else item(FM_GITADD, L"&Stage (Add to Changes)", any);
+        item(FM_REVERT, L"Re&vert...", any);
+    }
+    if (!f.folder) {
+        sep();
+        item(FM_RENAME, L"Re&name...", one && f.onDisk);
+        item(FM_DELETE, L"De&lete...", any && f.onDisk);
+    }
+    sep();
+    item(FM_COPYPATH, L"Copy Full &Path", any);
+    item(FM_COPYNAME, f.folder ? L"Copy Folder Na&me" : L"Copy File Na&me", any);
+    sep();
+    item(FM_FOLDERVIEW, L"Show in &Folder View", one && f.onDisk);
+    item(FM_EXPLORER, L"Show in File &Explorer", one && f.onDisk);
+    item(FM_TERMINAL, L"Open Term&inal Here", one && f.onDisk);
+    item(FM_SHELL, L"&Windows Context Menu...", one && f.onDisk);
+}
+
+// Perforce's state of files: "" not its, "have" in the depot and not open, else what it is open for (edit, add ...).
+// False: Perforce did not answer.
+bool p4States(const std::vector<std::wstring>& paths, const std::wstring& cwd, std::vector<std::string>& state) {
+    state.assign(paths.size(), std::string());
+    for (size_t i = 0; i < paths.size(); i += 40) {
+        std::wstring cmd = p4Cmd(cwd) + L" -ztag fstat";
+        for (size_t k = i; k < paths.size() && k < i + 40; k++) cmd += L" " + quoted(paths[k]);
+        const RunResult r = runAwait(cmd, cwd, 30000, false, 4u << 20);
+        if (!r.started || r.timedOut) return false;
+        for (const ZRec& rec : ztagRecords(r.out)) {
+            const std::wstring local = markKey(widenUtf8(zget(rec, "clientFile")));
+            const std::string action = zget(rec, "action");
+            const std::string st = !action.empty() ? action : !zget(rec, "haveRev").empty() ? std::string("have") : std::string();
+            for (size_t k = i; k < paths.size() && k < i + 40; k++)
+                if (markKey(paths[k]) == local) state[k] = st;
+        }
+    }
+    return true;
+}
+
+// Into the Recycle Bin.
+bool recycle(const std::vector<std::wstring>& paths) {
+    if (paths.empty()) return true;
+    std::wstring list;
+    for (const std::wstring& p : paths) list += p + L'\0';
+    list += L'\0';
+    SHFILEOPSTRUCTW op = {};
+    op.hwnd = g.frame;
+    op.wFunc = FO_DELETE;
+    op.pFrom = list.c_str();
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT;
+    return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+}
+
+void fileDelete(HWND owner, const std::vector<std::wstring>& paths, int kind) {
+    if (paths.empty()) return;
+    const std::wstring what = paths.size() == 1 ? fileNameOf(paths[0]) : std::to_wstring(paths.size()) + L" files";
+    const std::wstring ask = L"Delete " + what + L"?\n\n" +
+                             (kind == 2 ? L"Files in the depot are marked for delete in a changelist; the others go to the Recycle Bin."
+                                        : L"They go to the Recycle Bin.");
+    if (msgBox(owner, ask.c_str(), kAppName, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+    std::vector<std::wstring> bin;
+    if (kind == 2) {
+        const std::wstring cwd = dirOf(paths[0]);
+        std::vector<std::string> st;
+        if (!p4States(paths, cwd, st)) {
+            msgBox(owner, L"Perforce did not answer: nothing was deleted.", kAppName, MB_OK | MB_ICONERROR);
+            return;
+        }
+        std::vector<std::wstring> depot, revertFirst;
+        for (size_t i = 0; i < paths.size(); i++) {
+            if (st[i].empty()) bin.push_back(paths[i]);              // not Perforce's
+            else if (st[i] == "add") revertFirst.push_back(paths[i]), bin.push_back(paths[i]);  // never submitted: let go of, then binned
+            else if (st[i] == "have") depot.push_back(paths[i]);
+            else revertFirst.push_back(paths[i]), depot.push_back(paths[i]);  // open for edit ...: its changes go, then it is deleted
+        }
+        if (!revertFirst.empty() && !clRunOn(owner, p4Cmd(cwd) + L" revert", revertFirst, cwd)) return;
+        if (!depot.empty()) {
+            const std::wstring change = pickChangelist(owner, cwd, L"Mark " + std::to_wstring(depot.size()) + (depot.size() == 1 ? L" file" : L" files") + L" for delete in:");
+            if (change.empty()) return;
+            if (!clRunOn(owner, p4Cmd(cwd) + L" delete" + p4Into(change), depot, cwd)) return;
+        }
+    } else {
+        bin = paths;
+    }
+    if (!recycle(bin)) msgBox(owner, L"Some of the files could not be deleted.", kAppName, MB_OK | MB_ICONWARNING);
+    if (g_fv.tree && !g_fv.proj && !g_fv.root.empty()) fvSetRoot(g_fv.root);
+    scTabsChanged();
+    clRefreshSoon();
+    marksRefreshSoon();
+}
+
+bool fileMenuRun(UINT cmd, const FileMenu& f, const std::function<std::vector<std::wstring>()>& getPaths, HWND owner, POINT screen) {
+    if (cmd < FM_FIRST || cmd >= FM_LAST) return false;
+    const std::vector<std::wstring> paths = getPaths();
+    if (paths.empty()) return true;
+    const std::wstring& p0 = paths[0];
+    const std::wstring cwd = f.folder ? p0 : dirOf(p0);
+    const int kind = f.kind >= 0 ? f.kind : fileKindOf(p0);
+    switch (cmd) {
+    case FM_OPEN:
+        if (f.folder) {
+            if (!g_fv.on) toggleFolderView();
+            fvSetRoot(p0);
+            dockFront(DP_FOLDER);
+            break;
+        }
+        if (paths.size() > 30 && msgBox(owner, (L"Open " + std::to_wstring(paths.size()) + L" files as tabs?").c_str(), kAppName,
+                                        MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
+            break;
+        for (const std::wstring& p : paths) openInTab(p);
+        break;
+    case FM_DIFF:
+    case FM_HISTORY:
+        if (!openInTab(p0)) break;
+        if (g.d->vcsPending) {  // when source control has answered for it (see WM_APP_VCS)
+            g_scWhenKnown |= cmd == FM_DIFF ? 4u : 8u;
+            spinKick();
+        } else if (cmd == FM_HISTORY) {
+            cmdHistory();
+        } else if (!g.diffOn) {
+            onCommand(IDM_DIFF);
+        }
+        break;
+    case FM_P4OPEN: {
+        const std::wstring change = pickChangelist(owner, cwd, L"Check out or add " + (paths.size() == 1 ? fileNameOf(p0) : std::to_wstring(paths.size()) + L" files") + L" into:");
+        if (change.empty()) break;
+        p4OpenInto(owner, paths, change, cwd);
+        scTabsChanged();
+        clRefreshSoon();
+        marksRefreshSoon();
+        break;
+    }
+    case FM_GITADD:
+        clRunOn(owner, gitCmd() + L" add --", paths, cwd);
+        scTabsChanged();
+        clRefreshSoon();
+        marksRefreshSoon();
+        break;
+    case FM_REVERT: {
+        const std::wstring what = paths.size() == 1 ? fileNameOf(p0) : std::to_wstring(paths.size()) + L" files";
+        if (msgBox(owner, (L"Revert " + what + L"?\n\nTheir changes are lost.").c_str(), kAppName, MB_OKCANCEL | MB_ICONWARNING) != IDOK) break;
+        if (kind == 2) clRunOn(owner, p4Cmd(cwd) + L" revert", paths, cwd);
+        else clRunOn(owner, gitCmd() + L" checkout HEAD --", paths, cwd);
+        scTabsChanged();
+        clRefreshSoon();
+        marksRefreshSoon();
+        break;
+    }
+    case FM_RENAME: {
+        std::wstring name = fileNameOf(p0);
+        if (!inputBox(owner, L"Rename", L"New name:", name) || name.empty() || name == fileNameOf(p0)) break;
+        if (name.find_first_of(L"\\/:*?\"<>|") != std::wstring::npos) {
+            msgBox(owner, L"A file name cannot have any of these in it:  \\ / : * ? \" < > |", kAppName, MB_OK | MB_ICONINFORMATION);
+            break;
+        }
+        const std::wstring to = joinPath(dirOf(p0), name);
+        if (GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES && _wcsicmp(to.c_str(), p0.c_str()) != 0) {
+            msgBox(owner, (L"There is already a file called " + name + L" there.").c_str(), kAppName, MB_OK | MB_ICONINFORMATION);
+            break;
+        }
+        moveFiles({{p0, to}});
+        break;
+    }
+    case FM_DELETE: fileDelete(owner, paths, kind); break;
+    case FM_COPYPATH: scCopyPaths(paths); break;
+    case FM_COPYNAME: {
+        std::vector<std::wstring> names;
+        for (const std::wstring& p : paths) names.push_back(leafName(p));
+        scCopyPaths(names);
+        break;
+    }
+    case FM_FOLDERVIEW:
+        if (!g_fv.on) toggleFolderView();
+        fvReveal(p0);
+        dockFront(DP_FOLDER);
+        break;
+    case FM_EXPLORER: scShowInExplorer(owner, p0); break;
+    case FM_TERMINAL: {
+        if (!g.termOn) showHideTerminal();
+        std::wstring q;
+        for (wchar_t c : cwd) q += c == L'\'' ? std::wstring(L"''") : std::wstring(1, c);
+        termRun(L"Set-Location -LiteralPath '" + q + L"'");
+        SetFocus(g.term);
+        break;
+    }
+    case FM_SHELL: fvShellMenu(p0, screen); break;
+    }
+    return true;
 }
 
 // The button was let go over something that takes files.
@@ -19351,12 +19767,15 @@ void fileDrop(const FileDrag& d) {
     case FDROP_FOLDER:
         if (!d.dest.empty()) fdMoveFiles(d.dest, fdPaths(d));
         return;
-    case FDROP_SHOWFOLDER:
-        if (d.paths.empty()) return;
+    case FDROP_SHOWFOLDER: {
+        const std::vector<std::wstring> paths = fdPaths(d);
+        if (paths.empty()) return;
         if (!g_fv.on) toggleFolderView();
-        fvReveal(d.paths[0]);
+        fvReveal(paths[0]);
         dockFront(DP_FOLDER);
         return;
+    }
+    case FDROP_WORKSPACE: wsReveal(fdPaths(d)); return;
     default: return;
     }
 }
@@ -20731,13 +21150,104 @@ void onChar(wchar_t ch) {
     typeChar(cp);
 }
 
-void dragTo(int x, int y) {
-    if (y < 0) scrollRows(-1);
-    else if (y >= g.visRows * g.ch) scrollRows(1);
-    relayout();
-    g.d->caret = posFromPoint(x, y);
+// Past the top or bottom of the text, or (without word wrap) its left or
+// right edge: the view scrolls, more the further out the mouse is.
+bool dragScroll(int x, int y) {
+    bool moved = false;
+    const int bottom = g.visRows * g.ch;
+    if (y < 0 || y >= bottom) {
+        const int out = y < 0 ? -y : y - bottom + 1;
+        const int rows = std::clamp(1 + out / std::max(1, g.ch * 2), 1, 20);
+        scrollRows(y < 0 ? -rows : rows);
+        moved = true;
+    }
+    if (!g.wrap) {
+        const int right = g.gutterPx + g.visCols * g.cw;
+        if (x < g.gutterPx && g.d->hcol > 0) {
+            g.d->hcol = std::max(0, g.d->hcol - std::clamp(1 + (g.gutterPx - x) / std::max(1, g.cw), 1, 20));
+            moved = true;
+        } else if (x > right) {
+            g.d->hcol += std::clamp(1 + (x - right) / std::max(1, g.cw), 1, 20);
+            moved = true;
+        }
+    }
+    if (moved) relayout();
+    return moved;
+}
+
+// The start of the line a position is on; with `next`, the start of the line after it (or the end).
+u64 lineStartAt(u64 p, bool next) {
+    const Doc& d = g.d->doc;
+    if (!d.linesKnown()) {  // (a big file still being indexed: as far as the bytes go)
+        if (!next) {
+            while (p > 0 && d.text(p - 1, 1) != "\n") p--;
+            return p;
+        }
+        while (p < d.size() && d.text(p, 1) != "\n") p++;
+        return std::min(d.size(), p + 1);
+    }
+    const u64 line = d.lineOf(p);
+    return next ? std::min(d.size(), d.lineStart(line + 1)) : d.lineStart(line);
+}
+
+// The selection as the mouse at (x, y) makes it: from what the first click
+// took to where the mouse is, whole words or lines when that is the unit.
+void dragTo(int x, int y, bool scroll = true) {
+    if (scroll) dragScroll(x, y);
+    const u64 p = posFromPoint(x, y);
+    if (g.selUnit == 0) {
+        g.d->caret = p;
+    } else {
+        u64 a = p, b = p;
+        if (g.selUnit == 1) wordAt(g.d->doc, p, a, b);
+        else {
+            a = lineStartAt(p, false);
+            b = lineStartAt(p, true);
+        }
+        if (a < g.selOrigA) {  // before what was taken first: it is held from its end
+            g.d->anchor = g.selOrigB;
+            g.d->caret = a;
+        } else {
+            g.d->anchor = g.selOrigA;
+            g.d->caret = std::max(b, g.selOrigB);
+        }
+    }
     g.d->wantCol = -1;
+    g.caretOn = true;
     refresh(false);
+}
+
+// Dragging the selection: where it would land follows the mouse.
+void dndTo(int x, int y, bool scroll = true) {
+    if (scroll) dragScroll(x, y);
+    g.dndAt = posFromPoint(x, y);
+    refresh(false);
+}
+
+// The selection was dropped at g.dndAt: moved there (copied, with Ctrl), as one step to undo.
+void dndDrop(bool copy) {
+    const u64 a = selMin(), b = selMax(), at = g.dndAt;
+    if (a == b || (at >= a && at <= b && !copy)) return;  // onto itself: nothing
+    const std::string t = g.d->doc.text(a, b - a);
+    const u64 n = t.size();
+    g.d->doc.beginGroup();
+    u64 to = at;
+    if (copy) {
+        g.d->doc.insert(at, (const u8*)t.data(), n);
+    } else if (at > b) {
+        g.d->doc.insert(at, (const u8*)t.data(), n);
+        g.d->doc.erase(a, n);
+        to = at - n;
+    } else {
+        g.d->doc.erase(a, n);
+        g.d->doc.insert(at, (const u8*)t.data(), n);
+    }
+    g.d->doc.endGroup();
+    g.d->doc.breakCoalesce();
+    g.d->anchor = to;  // what was dropped stays selected
+    g.d->caret = to + n;
+    g.d->wantCol = -1;
+    refresh(true);
 }
 
 // The view of the file being edited (g.d in g.view).
@@ -20765,11 +21275,15 @@ LRESULT CALLBACK viewProcActive(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == kTimerBlink) {
             g.caretOn = !g.caretOn;
             InvalidateRect(hwnd, nullptr, FALSE);
-        } else if (wp == kTimerDrag && g.selecting) {
+        } else if (wp == kTimerDrag && (g.selecting || g.dndOn)) {  // the mouse held past an edge: the view goes on scrolling
             POINT pt;
             GetCursorPos(&pt);
             ScreenToClient(hwnd, &pt);
-            if (pt.y < 0 || pt.y >= g.visRows * g.ch) dragTo(pt.x, pt.y);
+            const int right = g.gutterPx + g.visCols * g.cw;
+            if (pt.y < 0 || pt.y >= g.visRows * g.ch || (!g.wrap && (pt.x < g.gutterPx || pt.x > right))) {
+                if (g.dndOn) dndTo(pt.x, pt.y);
+                else dragTo(pt.x, pt.y);
+            }
         }
         return 0;
     case WM_KEYDOWN: onKeyDown(wp); return 0;
@@ -20802,11 +21316,42 @@ LRESULT CALLBACK viewProcActive(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        const bool shift = (wp & MK_SHIFT) != 0;
+        // A click soon after a double click, near it: a triple click (the line).
+        const bool triple = GetTickCount64() - g.dblAt <= GetDoubleClickTime() &&
+                            std::abs(mx - g.dblPt.x) <= GetSystemMetrics(SM_CXDOUBLECLK) &&
+                            std::abs(my - g.dblPt.y) <= GetSystemMetrics(SM_CYDOUBLECLK);
+        g.dblAt = 0;
+        // In the selection (not on its edges): it may be dragged; a click without moving puts the caret there.
+        if (!shift && !triple && hasSel() && !multi() && p > selMin() && p < selMax() && mx >= g.gutterPx) {
+            g.dndPending = true;
+            g.dndOn = false;
+            g.dndDown = {mx, my};
+            g.dndAt = p;
+            SetCapture(hwnd);
+            return 0;
+        }
         clearExtras();
         g.selecting = true;
         SetCapture(hwnd);
         SetTimer(hwnd, kTimerDrag, 50, nullptr);
-        moveCaret(p, (wp & MK_SHIFT) != 0);
+        if (triple || mx < g.gutterPx) {  // a triple click, or the line numbers: whole lines
+            g.selUnit = 2;
+            const u64 a = lineStartAt(p, false), b = lineStartAt(p, true);
+            if (shift && mx < g.gutterPx) {  // Shift on the numbers: from the selection's start to this line
+                g.selOrigA = g.selOrigB = g.d->anchor;
+            } else {
+                g.selOrigA = a;
+                g.selOrigB = b;
+                g.d->anchor = a;
+                g.d->caret = b;
+            }
+            g.d->doc.breakCoalesce();
+            dragTo(mx, my, false);
+            return 0;
+        }
+        g.selUnit = 0;
+        moveCaret(p, shift);
         return 0;
     }
     case WM_RBUTTONDOWN: {
@@ -20856,12 +21401,27 @@ LRESULT CALLBACK viewProcActive(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         clearExtras();
-        u64 p = posFromPoint(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        const int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
+        g.dblAt = GetTickCount64();
+        g.dblPt = {mx, my};
+        if (mx < g.gutterPx) {  // on the line numbers: as a click there (the line)
+            SendMessageW(hwnd, WM_LBUTTONDOWN, wp, lp);
+            g.dblAt = 0;
+            return 0;
+        }
+        u64 p = posFromPoint(mx, my);
         u64 a, b;
         wordAt(g.d->doc, p, a, b);
         g.d->anchor = a;
         g.d->caret = b;
         g.d->doc.breakCoalesce();
+        // Held and dragged, it goes on by whole words.
+        g.selUnit = 1;
+        g.selOrigA = a;
+        g.selOrigB = b;
+        g.selecting = true;
+        SetCapture(hwnd);
+        SetTimer(hwnd, kTimerDrag, 50, nullptr);
         refresh(false);
         return 0;
     }
@@ -20887,6 +21447,15 @@ LRESULT CALLBACK viewProcActive(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        if (g.dndPending && (wp & MK_LBUTTON)) {
+            const int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
+            if (!g.dndOn && (std::abs(mx - g.dndDown.x) > GetSystemMetrics(SM_CXDRAG) || std::abs(my - g.dndDown.y) > GetSystemMetrics(SM_CYDRAG))) {
+                g.dndOn = true;
+                SetTimer(hwnd, kTimerDrag, 50, nullptr);
+            }
+            if (g.dndOn) dndTo(mx, my);
+            return 0;
+        }
         if (g.selecting && (wp & MK_LBUTTON)) dragTo(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         return 0;
     case WM_SYSKEYUP:
@@ -20909,8 +21478,21 @@ LRESULT CALLBACK viewProcActive(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.boxDrag = false;
             if (msg == WM_LBUTTONUP) ReleaseCapture();
         }
+        if (g.dndPending) {
+            const bool on = g.dndOn;
+            g.dndPending = g.dndOn = false;
+            KillTimer(hwnd, kTimerDrag);
+            if (msg == WM_LBUTTONUP) {
+                ReleaseCapture();
+                if (on) dndDrop(GetKeyState(VK_CONTROL) < 0);
+                else moveCaret(posFromPoint(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)), false);  // a click in the selection
+            }
+            refresh(false);
+            return 0;
+        }
         if (g.selecting) {
             g.selecting = false;
+            g.selUnit = 0;
             KillTimer(hwnd, kTimerDrag);
             if (msg == WM_LBUTTONUP) ReleaseCapture();
         }
@@ -20930,6 +21512,14 @@ LRESULT CALLBACK viewProcActive(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.wheelAcc -= rowsToScroll * WHEEL_DELTA / (int)lines;
             scrollRows(-rowsToScroll);
             refresh(false);
+            if (g.selecting || g.dndOn) {  // selecting while it scrolls: the selection follows the mouse
+                POINT pt;
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                relayout();
+                if (g.dndOn) dndTo(pt.x, pt.y, false);
+                else dragTo(pt.x, pt.y, false);
+            }
         }
         return 0;
     }
@@ -21734,7 +22324,8 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
         return 0;
-    case WM_APP_VCS:
+    case WM_APP_VCS: {
+        const std::wstring unreached = ((VcsInfo*)lp)->connError;
         onVcsResult((unsigned)wp, (VcsInfo*)lp);
         if (g_vcsStateChanged || g_scRefreshAsked) clRefreshSoon();  // the file's state changed (or Refresh): the Changelists panel is behind
         g_scRefreshAsked = false;
@@ -21746,8 +22337,12 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_scWhenKnown = 0;
             if (m & 1) cmdChangelistFiles();
             if (m & 2) cmdWorkspaceFiles();
+            if ((m & 4) && g.d->vcs.kind != VcsKind::None && !g.diffOn) onCommand(IDM_DIFF);  // (asked from a file menu)
+            if (m & 8) cmdHistory();
         }
+        if (!unreached.empty()) p4Unreached(unreached);
         return 0;
+    }
     case WM_APP_FILEMARKS: onFileMarks((MarksDone*)lp); return 0;
     case WM_APP_FILEDRAG: fileDragRun(); return 0;
     case WM_APP_HISTORY: onHistoryRead((HiDone*)lp); return 0;

@@ -24,6 +24,9 @@ enum class VcsKind { None, Git, Perforce };
 
 // One Perforce server / user / workspace, for the files below `root`. Empty
 // fields fall back to what p4 already uses (P4CONFIG, P4PORT, `p4 set`, ...).
+// Once there is a connection in the settings, only the settings' connections
+// are used: p4's own settings (which may be stale) are never tried in their
+// place; with none at all, p4's own settings are all there is.
 struct P4Connection {
     std::wstring port, user, client;
     std::wstring root;  // the workspace's folder; empty: for every file no other connection is for
@@ -75,6 +78,7 @@ struct VcsInfo {
     std::wstring baseFrom;    // perforce: the depot revision the base came from, e.g. //depot/a.txt#3
     std::wstring baseError;   // why there is no base although the file has history
     std::wstring why;         // not Perforce's: what Perforce said when it was asked about the file (empty: not asked)
+    std::wstring connError;   // connections of the settings that could not be reached (login, trust, the server away ...), one a line
 };
 
 // Works out which system manages `path` and fetches the base revision of the
