@@ -36,6 +36,11 @@ struct Lang;
 // "Makefile"), falling back to a "#!" first line. nullptr: plain text.
 const Lang* langForFile(const std::string& fileNameUtf8, const std::string& firstLine);
 const char* langName(const Lang* l);
+// How the language marks a comment, for Toggle Comment: its line comment
+// ("//", "#" ...; nullptr: none), and its block comment (both nullptr: none;
+// HTML, XML and Markdown get <!-- -->).
+const char* langLineComment(const Lang* l);
+void langBlockComment(const Lang* l, const char** open, const char** close);
 
 // Colours `n` bytes of one line (without its line break). `state` is the
 // state at the start of the line; the state at its end is returned.

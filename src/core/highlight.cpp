@@ -396,6 +396,23 @@ std::string lowerAscii(std::string s) {
 
 const char* langName(const Lang* l) { return l ? l->name : "Plain text"; }
 
+const char* langLineComment(const Lang* l) { return l && l->line1 && *l->line1 ? l->line1 : nullptr; }
+
+void langBlockComment(const Lang* l, const char** open, const char** close) {
+    *open = *close = nullptr;
+    if (!l) return;
+    if (l->blockOpen && *l->blockOpen && l->blockClose && *l->blockClose) {
+        *open = l->blockOpen;
+        *close = l->blockClose;
+        return;
+    }
+    const std::string n = l->name;
+    if (n == "HTML" || n == "XML" || n == "Markdown") {
+        *open = "<!--";
+        *close = "-->";
+    }
+}
+
 const Lang* langForFile(const std::string& fileNameUtf8, const std::string& firstLine) {
     std::string name = lowerAscii(fileNameUtf8);
     size_t slash = name.find_last_of("\\/");

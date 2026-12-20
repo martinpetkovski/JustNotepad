@@ -20,10 +20,12 @@
 #include <shlobj.h>
 #include <commctrl.h>
 #include <uxtheme.h>
+#include <imm.h>
 
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <wctype.h>
 
 #include <algorithm>
 #include <atomic>
@@ -282,6 +284,13 @@ struct App {
     bool dndPending = false, dndOn = false;  // pressed in the selection / dragging it
     POINT dndDown = {};
     u64 dndAt = 0;                   // where it would land
+    bool revealCenter = false;       // the next time the caret is brought into view, from off screen: in the middle (find, go to)
+    int zoomAcc = 0;                 // Ctrl+wheel: what is left over of a notch (touchpads send parts of one)
+    int hwheelAcc = 0;               // sideways scrolling, the same
+    // Auto-closed brackets and quotes: where the closing ones typed by the
+    // editor are, while nothing else has changed the text (doc version acVer).
+    std::vector<u64> acPos;
+    u64 acVer = 0;
     int wheelAcc = 0;
     wchar_t pendingHigh = 0;
     bool inScrollUpdate = false;
@@ -476,6 +485,8 @@ std::vector<std::pair<u64, u64>> selRanges();
 void editEach(const std::function<void(DocState::Sel&, size_t)>& f);
 void eraseSel(DocState::Sel& s);
 std::string newlineText(u64 at, size_t& caretOff);
+std::string indentUnit();
+void toggleComment();
 bool outdentCloser(u32 cp);
 bool bracketPair(u64& a, u64& b);
 void noteDiskState();
@@ -1009,7 +1020,19 @@ void ensureCaretVisible() {
         }
     }
     Row r = rowContaining(g.d->doc, g.d->caret, c);
-    if (!vis) {
+    const bool center = g.revealCenter;
+    g.revealCenter = false;
+    if (!vis && center) {  // a jump (find, go to line): the caret's row in the middle, as VS Code does
+        g.d->topFill = 0;
+        u64 t = r.start;
+        for (int i = 0; i < full / 2; i++) {
+            Row pv;
+            if (!prevRow(g.d->doc, t, c, pv)) break;
+            t = pv.start;
+        }
+        g.d->top = t;
+        relayout();
+    } else if (!vis) {
         g.d->topFill = 0;
         if (g.d->caret < g.d->top) {
             g.d->top = r.start;
@@ -2241,6 +2264,8 @@ void paintView(HWND hwnd) {
     }
     const bool knowLines = g.lineNumbers && linesOk;
     u64 lineNo = linesOk ? g.d->doc.lineOf(g.d->top) + 1 : 0;  // line of the current row, 1-based
+    const u64 caretLine = linesOk && !multi() ? g.d->doc.lineOf(g.d->caret) : NPOS;  // its number is drawn brighter
+    const bool lineBox = !hasSel() && !multi();  // the caret's row: a frame round it (VS Code's line highlight)
     bool startsLine = g.d->top == 0 || g.d->doc.at(g.d->top - 1) == '\n';
 
     for (size_t i = 0; i < g.rows.size(); i++) {
@@ -2310,8 +2335,14 @@ void paintView(HWND hwnd) {
             wchar_t nb[32];
             int k = swprintf(nb, 32, L"%llu", (unsigned long long)lineNo);
             RECT grc = {0, y, g.gutterPx - g.cw, y + g.ch};
-            SetTextColor(dc, dim);
+            SetTextColor(dc, lineNo - 1 == caretLine ? fg : dim);  // the caret's line number stands out (VS Code)
             DrawTextW(dc, nb, k, &grc, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+        }
+        if (lineBox && rowHas(g.d->doc, r, g.d->caret)) {
+            const COLORREF lc = blend(fg, bg, 7);
+            const int t = std::max(1, MulDiv(2, g.dpi, 96));
+            fillRect(dc, g.gutterPx, y, g.cliW, y + t, lc);
+            fillRect(dc, g.gutterPx, y + g.ch - t, g.cliW, y + g.ch, lc);
         }
         paintRowMatches(dc, r, y, c);
         for (const auto& se : selList) {
@@ -2767,6 +2798,10 @@ void moveVertical(int rowsDelta, bool extend, bool scrollToo) {
         }
     }
     if (scrollToo) scrollRows(rowsDelta > 0 ? moved : -moved);
+    if (moved == 0 && rowsDelta != 0) {  // up on the first row: to its start; down on the last: to its end (VS Code)
+        moveCaret(rowsDelta < 0 ? r.start : r.end, extend);
+        return;
+    }
     moveCaret(posOfCol(g.d->doc, r, g.d->wantCol, c), extend, true);
 }
 
@@ -2781,6 +2816,105 @@ void typeNewline() {
         g.d->doc.insert(at, (const u8*)t.data(), t.size());
         s.caret = s.anchor = at + off;
     });
+}
+
+// ---- brackets and quotes typed in pairs (as VS Code: autoClosingBrackets,
+// autoClosingQuotes, autoSurround, autoClosingOvertype and autoClosingDelete)
+//
+// An opening bracket or a quote typed before a space, the end of the line or
+// a closing character brings its closing one along, the caret between them.
+// Typing that closing one where the editor put it steps over it; Backspace
+// between the two (nothing typed between) takes both. With a selection, the
+// selection is put between the pair. Only where one caret is.
+
+const char kAcOpen[] = "([{\"'`", kAcClose[] = ")]}\"'`";
+
+// The closing ones the editor typed are only known while nothing else has changed the text.
+void acSync() {
+    if (g.d->doc.version() != g.acVer) g.acPos.clear();
+}
+
+void acNoteEdit(u64 at, i64 delta) {  // a change at `at` of `delta` bytes made here: the closing ones after it move
+    std::vector<u64> keep;
+    for (u64 p : g.acPos) {
+        if (p < at) keep.push_back(p);
+        else if (delta >= 0 || (i64)(p - at) >= -delta) keep.push_back((u64)((i64)p + delta));
+    }
+    g.acPos.swap(keep);
+    g.acVer = g.d->doc.version();
+}
+
+bool acTracked(u64 p) { return std::find(g.acPos.begin(), g.acPos.end(), p) != g.acPos.end(); }
+
+// True: the character was handled here.
+bool autoPair(u32 cp) {
+    if (multi() || cp > 0x7F || !g.d->lang) return false;  // (plain text: no pairs, as in VS Code)
+    const char* o = strchr(kAcOpen, (int)cp);
+    const char* cl = strchr(kAcClose, (int)cp);
+    if (!o && !cl) return false;
+    Doc& d = g.d->doc;
+    acSync();
+    const u64 at = g.d->caret;
+    // Over a closing one the editor typed: step over it.
+    if (cl && !hasSel() && at < d.size() && d.at(at) == (u8)cp && acTracked(at)) {
+        g.acPos.erase(std::find(g.acPos.begin(), g.acPos.end(), at));
+        d.breakCoalesce();
+        moveCaret(at + 1, false);
+        return true;
+    }
+    if (!o) return false;
+    const char close = kAcClose[o - kAcOpen];
+    const bool quote = cp == '"' || cp == '\'' || cp == '`';
+    // A selection: put between the pair.
+    if (hasSel()) {
+        const u64 a = selMin(), b = selMax();
+        const bool fwd = g.d->caret == b;
+        const u8 open8 = (u8)cp, close8 = (u8)close;
+        d.breakCoalesce();
+        d.beginGroup();
+        d.insert(b, &close8, 1);
+        d.insert(a, &open8, 1);
+        d.endGroup();
+        d.breakCoalesce();
+        g.d->anchor = fwd ? a + 1 : b + 1;
+        g.d->caret = fwd ? b + 1 : a + 1;
+        g.acPos.clear();
+        g.acVer = d.version();
+        refresh(true);
+        return true;
+    }
+    // Only before a space, the end of the line or a closing character; a quote not right after a word (it's an apostrophe).
+    const u8 next = at < d.size() ? d.at(at) : '\n';
+    if (!(next == ' ' || next == '\t' || next == '\r' || next == '\n' || strchr(";:.,=}])>", next))) return false;
+    if (quote) {
+        const u8 prev = at > 0 ? d.at(at - 1) : ' ';
+        if (isWordByte(prev) || prev == (u8)cp || prev == '\\') return false;
+    }
+    const u8 pair[2] = {(u8)cp, (u8)close};
+    acNoteEdit(at, 0);  // (in step with the text before the change)
+    replaceSel(pair, 2, true);
+    acNoteEdit(at, 2);
+    g.acPos.push_back(at + 1);
+    g.d->caret = g.d->anchor = at + 1;
+    refresh(true);
+    return true;
+}
+
+void typeChar(u32 cp);
+
+// Tab with no selection: the file's indent (a tab, or spaces up to the next tab stop), as VS Code inserts it.
+void typeTab() {
+    const std::string unit = indentUnit();
+    if (unit == "\t" || multi()) {
+        typeChar('\t');
+        return;
+    }
+    LayoutCfg c = cfg();
+    const u64 from = hasSel() ? selMin() : g.d->caret;
+    const int col = colOf(g.d->doc, rowContaining(g.d->doc, from, c), from, c);
+    const int w = (int)unit.size(), n = w - col % w;
+    const std::string sp((size_t)n, ' ');
+    replaceSel((const u8*)sp.data(), sp.size(), true);
 }
 
 void typeChar(u32 cp) {
@@ -2806,8 +2940,13 @@ void typeChar(u32 cp) {
         multiInsert(std::string((const char*)b, (size_t)n));
         return;
     }
+    if (autoPair(cp)) return;
     if (outdentCloser(cp)) return;
+    acSync();
+    const u64 at = hasSel() ? selMin() : g.d->caret;
+    if (hasSel()) g.acPos.clear();
     replaceSel(b, n, true);
+    acNoteEdit(at, (i64)n);  // (the closing ones after it move along)
 }
 
 void deleteSel() {
@@ -5969,6 +6108,16 @@ LRESULT CALLBACK barEditProc(HWND e, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, D
             return 0;
         }
     }
+    // Alt+C, Alt+W: match case, whole word (VS Code's keys), where the bar has them.
+    if ((msg == WM_SYSKEYDOWN || msg == WM_SYSCHAR) && b.action) {
+        const wchar_t k = (wchar_t)towupper((wint_t)wp);
+        const int id = k == L'C' ? BAR_CASE : k == L'W' ? BAR_WORD : 0;
+        for (const BarButton& bt : b.buttons)
+            if (id && bt.id == id) {
+                if (msg == WM_SYSKEYDOWN) b.action(id);
+                return 0;  // (and no beep, no menu for the letter)
+            }
+    }
     if (msg == WM_CHAR && (wp == L'\r' || wp == 27 || wp == L'\t')) return 0;  // no beep
     if (msg == WM_CHAR && wp == 1) {  // Ctrl+A in a box: select all of it
         SendMessageW(e, EM_SETSEL, 0, -1);
@@ -6954,6 +7103,35 @@ void scToEditor() {
 }
 
 // Opens files in the editor and goes there. Asks first when they are many.
+// Every list of files works the same way: a click opens the file in the
+// editor while the list keeps the keys (as VS Code's preview), a double click
+// opens it with the program Windows has for it (as Explorer), Enter opens the
+// selected ones in the editor. Ctrl / Shift clicks only pick.
+void openWithDefault(const std::wstring& path) {
+    if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        MessageBeep(MB_OK);
+        return;
+    }
+    const std::wstring dir = dirOf(path);
+    SHELLEXECUTEINFOW sei = {sizeof(sei)};
+    sei.hwnd = g.frame;
+    sei.lpFile = path.c_str();
+    sei.lpDirectory = dir.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&sei) && GetLastError() == ERROR_NO_ASSOCIATION) {  // no program for it: Windows asks which
+        sei.lpVerb = L"openas";
+        ShellExecuteExW(&sei);
+    }
+}
+
+void scPreview(HWND list, const std::wstring& path) {
+    if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    if (!openInTab(path)) return;
+    if (list && IsWindowVisible(list)) SetFocus(list);
+}
+
+bool pickingClick() { return GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_SHIFT) < 0; }
+
 void scOpenFiles(HWND owner, std::vector<std::wstring>& paths) {
     if (paths.empty()) return;
     if (paths.size() > 30 &&
@@ -7419,14 +7597,17 @@ std::vector<std::wstring> clLocalPaths(const std::vector<std::pair<int, int>>& p
     std::vector<ClFile*> files;
     for (const auto& f : picked) files.push_back(&c.lists[(size_t)f.first].files[(size_t)f.second]);
     if (!c.git) {
+        std::vector<ClFile*> ask;  // (those asked about before are known: a click on a file is quick the second time)
+        for (ClFile* f : files)
+            if (f->local.empty()) ask.push_back(f);
         HCURSOR old = GetCursor();
-        for (size_t i = 0; i < files.size(); i += 40) {
+        for (size_t i = 0; i < ask.size(); i += 40) {
             std::wstring cmd = p4Cmd(g_cl.cwd) + L" -ztag where";
             size_t n = 0;
-            for (size_t k = i; k < files.size() && k < i + 40; k++, n++) cmd += L" " + quoted(files[k]->name);
+            for (size_t k = i; k < ask.size() && k < i + 40; k++, n++) cmd += L" " + quoted(ask[k]->name);
             const std::vector<std::string> paths = ztagAll(clOut(cmd), "path");
             if (paths.size() != n) continue;  // a file the workspace does not map: left out
-            for (size_t k = 0; k < n; k++) files[i + k]->local = widenUtf8(paths[k]);
+            for (size_t k = 0; k < n; k++) ask[i + k]->local = widenUtf8(paths[k]);
         }
         SetCursor(old);
     }
@@ -7849,8 +8030,14 @@ LRESULT CALLBACK clProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 if (row.file < 0) {
                     // (A double click on the mark is two clicks: the first has folded it already.)
                     if (dbl != (ia->ptAction.x < scPx(22))) clFold(w, row.list, -1);
-                } else if (dbl) {
-                    clOpen(w);
+                } else if (!pickingClick()) {
+                    // A file: a click opens it in the editor, a double click with its program (see scPreview).
+                    const ClBusy busy;
+                    const std::vector<std::wstring> paths = clLocalPaths({{row.list, row.file}});
+                    if (!paths.empty() && g_clWnd == w) {
+                        if (dbl) openWithDefault(paths[0]);
+                        else scPreview(clTree(w), paths[0]);
+                    }
                 }
             }
         }
@@ -8652,8 +8839,15 @@ LRESULT CALLBACK wsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 s.view = lv->iItem;
                 wsApply(w);
             }
-        } else if (nm->idFrom == IDC_WS_FILES && nm->code == NM_DBLCLK) {
-            wsOpen(w);
+        } else if (nm->idFrom == IDC_WS_FILES && (nm->code == NM_CLICK || nm->code == NM_DBLCLK)) {
+            // A click opens the file in the editor, a double click with its program (see scPreview).
+            const NMITEMACTIVATE* ia = (const NMITEMACTIVATE*)lp;
+            if (pickingClick() || ia->iItem < 0 || (size_t)ia->iItem >= s.shown.size()) break;
+            const WsFile& f = s.files[(size_t)s.shown[(size_t)ia->iItem]];
+            if (f.flags & kWsMissing) break;
+            const std::wstring path = wsLocal(f);
+            if (nm->code == NM_DBLCLK) openWithDefault(path);
+            else scPreview(nm->hwndFrom, path);
         } else if (nm->idFrom == IDC_WS_FILES && nm->code == LVN_BEGINDRAG) {
             // The selected files can be dropped on a changelist, the editor, the terminal or a folder.
             if (ListView_GetSelectedCount(nm->hwndFrom) <= kWsActionMax)
@@ -9162,6 +9356,7 @@ bool findNext(bool down) {
     g.d->caret = hit + nd.size();
     g.d->wantCol = -1;
     g.d->doc.breakCoalesce();
+    g.revealCenter = true;
     refresh(true);
     return true;
 }
@@ -9264,6 +9459,7 @@ bool findAndSelect(u64 from, bool down) {
         g.d->caret = hit + nd.size();
         g.d->wantCol = -1;
         g.d->doc.breakCoalesce();
+        g.revealCenter = true;
         refresh(true);
     }
     updateFindStatus(hit);
@@ -9368,9 +9564,63 @@ void setupFindBar() {
     g_findBar.changed = onFindBarChanged;
 }
 
+// What else in the file is the same as the selection (one line, not too
+// long), or as the word at the caret: drawn behind those places, as VS Code
+// does. Worked out again only when the text, the caret or the selection moved.
+struct SameText {
+    std::string nd;
+    bool word = false;  // whole words only (the word at the caret)
+};
+const SameText& sameText() {
+    static SameText st;
+    static u64 ver = NPOS, ca = NPOS, an = NPOS;
+    static const DocState* of = nullptr;
+    if (g.d == of && g.d->doc.version() == ver && g.d->caret == ca && g.d->anchor == an) return st;
+    of = g.d;
+    ver = g.d->doc.version();
+    ca = g.d->caret;
+    an = g.d->anchor;
+    st = SameText();
+    if (multi()) return st;
+    if (hasSel()) {
+        if (selMax() - selMin() > 200) return st;
+        std::string t = g.d->doc.text(selMin(), selMax() - selMin());
+        if (t.find_first_of("\r\n") != std::string::npos || t.find_first_not_of(" \t") == std::string::npos) return st;
+        st.nd = t;
+    } else if (g.d->lang) {  // (in code, as VS Code: not in plain text)
+        u64 a, b;
+        wordAt(g.d->doc, g.d->caret, a, b);
+        if (b <= a || b - a > 100 || !isWordByte(g.d->doc.at(a))) return st;
+        st.nd = g.d->doc.text(a, b - a);
+        st.word = true;
+    }
+    return st;
+}
+
 // Match highlights for one editor row (visible rows only, so this is cheap).
 void paintRowMatches(HDC dc, const Row& r, int y, const LayoutCfg& c) {
-    if (!findBarOpen()) return;
+    if (!findBarOpen()) {
+        const SameText& st = sameText();
+        const std::string& nd = st.nd;
+        if (nd.empty() || r.end <= r.start || r.end - r.start > (1u << 16)) return;
+        const COLORREF col = st.word ? blend(g.pal.fg, g.pal.bg, 16) : blend(RGB(173, 214, 255), g.pal.bg, g.pal.dark ? 15 : 30);
+        const u64 from = r.start > nd.size() ? r.start - nd.size() + 1 : 0;
+        const u64 to = std::min(g.d->doc.size(), r.end + nd.size() - 1);
+        for (u64 pos = from; pos < to;) {
+            const u64 h = g.d->doc.searchFwd(nd, pos, to, true);
+            if (h == NPOS) break;
+            pos = h + 1;
+            if (st.word && !wholeWordAt(h, nd.size())) continue;
+            if (hasSel() && h == selMin()) continue;  // (the selection itself is drawn as one)
+            const u64 a = std::max(h, r.start), b = std::min(h + nd.size(), r.end);
+            if (b <= a) continue;
+            const int c0 = colOf(g.d->doc, r, a, c), c1 = colOf(g.d->doc, r, b, c);
+            const int x0 = std::max(g.gutterPx, g.gutterPx + (c0 - g.d->hcol) * g.cw);
+            const int x1 = std::min(g.cliW, g.gutterPx + (c1 - g.d->hcol) * g.cw);
+            if (x1 > x0) fillRect(dc, x0, y, x1, y + g.ch, col);
+        }
+        return;
+    }
     const std::string nd = findNeedle();
     if (nd.empty() || nd.size() > 255 || r.end <= r.start || r.end - r.start > (1u << 16)) return;
     // Search a little past the row so matches that cross its edge still show.
@@ -9428,6 +9678,7 @@ void cmdGoto() {
     if (DialogBoxParamW(g.inst, MAKEINTRESOURCEW(IDD_GOTO), g.frame, gotoProc, 0) != 1) return;
     u64 total = g.d->doc.newlineCount() + 1;
     u64 line = g.gotoLine < 1 ? 1 : (g.gotoLine > total ? total : g.gotoLine);
+    g.revealCenter = true;
     moveCaret(g.d->doc.lineStart(line - 1), false);
 }
 
@@ -9660,6 +9911,8 @@ void openLine(bool below) {
 void indentLines(bool out) {
     u64 l0, l1;
     if (!selLines(l0, l1)) return;
+    const std::string unit = indentUnit();
+    const size_t spaces = unit == "\t" ? (size_t)std::max(1, cfg().tabw) : unit.size();  // what one level of spaces is
     u64 a = g.d->doc.lineStart(l0), b = g.d->doc.lineStart(l1 + 1);
     std::string t = g.d->doc.text(a, b - a), r;
     bool atStart = true;
@@ -9667,12 +9920,12 @@ void indentLines(bool out) {
         if (atStart) {
             atStart = false;
             if (!out) {
-                if (t[i] != '\r' && t[i] != '\n') r += '\t';
+                if (t[i] != '\r' && t[i] != '\n') r += unit;  // (the file's own indent: a tab, or its spaces)
             } else if (t[i] == '\t') {
                 continue;
             } else if (t[i] == ' ') {
                 size_t k = 0;
-                while (k < 4 && i + k < t.size() && t[i + k] == ' ') k++;
+                while (k < spaces && i + k < t.size() && t[i + k] == ' ') k++;
                 i += k - 1;
                 continue;
             }
@@ -9685,6 +9938,122 @@ void indentLines(bool out) {
     u64 end = a + r.size();
     if (l1 == lastLine()) replaceRange(a, b, r, a, end);
     else replaceRange(a, b, r, a, end);
+}
+
+// Ctrl+/: the selected lines (or the caret's) made comments with the
+// language's line comment, or back again when they all are one already (as
+// VS Code: the marker at the smallest indent of the lines, then a space;
+// blank lines left alone). A language with only block comments gets the
+// selection (or the lines) put in one, or taken out of it.
+void toggleComment() {
+    Doc& d = g.d->doc;
+    if (multi() || !d.linesKnown()) return;
+    const char* lc = langLineComment(g.d->lang);
+    const char *bo = nullptr, *bc = nullptr;
+    langBlockComment(g.d->lang, &bo, &bc);
+    if (!lc && !bo) {
+        MessageBeep(MB_OK);  // plain text: no comments
+        return;
+    }
+    u64 l0, l1;
+    if (!selLines(l0, l1)) return;
+    const u64 a = d.lineStart(l0), b = std::min(d.size(), d.lineStart(l1 + 1));
+    const std::string t = d.text(a, b - a);
+    if (!lc) {  // a block comment around the selection, or the lines
+        u64 sa = hasSel() ? selMin() : a, sb = hasSel() ? selMax() : b;
+        while (sb > sa && (d.at(sb - 1) == '\n' || d.at(sb - 1) == '\r')) sb--;
+        std::string x = d.text(sa, sb - sa);
+        const std::string o = bo, cl = bc;
+        size_t i = x.find_first_not_of(" \t\r\n"), j = x.find_last_not_of(" \t\r\n");
+        std::string y;
+        if (i != std::string::npos && x.compare(i, o.size(), o) == 0 && j + 1 >= cl.size() && j + 1 - cl.size() >= i + o.size() &&
+            x.compare(j + 1 - cl.size(), cl.size(), cl) == 0) {  // out of it
+            size_t i2 = i + o.size(), j2 = j + 1 - cl.size();
+            if (i2 < j2 && x[i2] == ' ') i2++;
+            if (j2 > i2 && x[j2 - 1] == ' ') j2--;
+            y = x.substr(0, i) + x.substr(i2, j2 - i2) + x.substr(j + 1);
+        } else {
+            y = o + " " + x + " " + cl;
+        }
+        replaceRange(sa, sb, y, sa, sa + y.size());
+        return;
+    }
+    const std::string mark = lc;
+    // The lines, without their line breaks.
+    struct L { size_t at, len, ws; bool blank; };
+    std::vector<L> lines;
+    size_t p = 0;
+    for (u64 k = l0; k <= l1; k++) {  // (the last line may have no line break)
+        size_t e = t.find('\n', p);
+        if (e == std::string::npos) e = t.size();
+        size_t len = e - p;
+        if (len && t[p + len - 1] == '\r') len--;
+        size_t ws = 0;
+        while (ws < len && (t[p + ws] == ' ' || t[p + ws] == '\t')) ws++;
+        lines.push_back({p, len, ws, ws == len});
+        p = std::min(t.size(), e + 1);
+    }
+    size_t minWs = SIZE_MAX;
+    bool all = true, anyText = false;
+    for (const L& l : lines) {
+        if (l.blank) continue;
+        anyText = true;
+        minWs = std::min(minWs, l.ws);
+        if (t.compare(l.at + l.ws, mark.size(), mark) != 0) all = false;
+    }
+    if (!anyText) {  // only blank lines: they get the marker
+        all = false;
+        minWs = 0;
+    }
+    const bool remove = all;
+    const std::string ins = mark + " ";
+    // The new text, and for each line where it changed and by how much (to keep the selection on the same text).
+    std::string r;
+    std::vector<size_t> col(lines.size(), 0), rm(lines.size(), 0);
+    std::vector<size_t> newAt(lines.size(), 0);
+    size_t done = 0;
+    for (size_t k = 0; k < lines.size(); k++) {
+        const L& l = lines[k];
+        r += t.substr(done, l.at - done);
+        newAt[k] = r.size();
+        std::string line = t.substr(l.at, l.len);
+        if (remove && !l.blank) {
+            size_t n = mark.size();
+            if (l.ws + n < line.size() && line[l.ws + n] == ' ') n++;
+            line.erase(l.ws, n);
+            col[k] = l.ws;
+            rm[k] = n;
+        } else if (!remove && (!l.blank || !anyText)) {
+            line.insert(std::min(minWs, line.size()), ins);
+            col[k] = std::min(minWs, (size_t)l.len);
+        }
+        r += line;
+        done = l.at + l.len;
+    }
+    r += t.substr(done);
+    if (r == t) return;
+    auto map = [&](u64 pos, bool start) -> u64 {
+        if (pos < a) return pos;
+        if (pos >= b) return pos + r.size() - t.size();
+        const size_t o = (size_t)(pos - a);
+        size_t k = lines.size() - 1;
+        for (size_t i = 0; i + 1 < lines.size(); i++)
+            if (o < lines[i + 1].at) {
+                k = i;
+                break;
+            }
+        size_t in = o - lines[k].at;
+        if (remove) {
+            if (rm[k] && in >= col[k] + rm[k]) in -= rm[k];
+            else if (rm[k] && in > col[k]) in = col[k];
+        } else if (!lines[k].blank || !anyText) {
+            if (start ? in > col[k] : in >= col[k]) in += ins.size();
+        }
+        return a + newAt[k] + in;
+    };
+    const bool fwd = g.d->caret >= g.d->anchor;
+    const u64 na = map(g.d->anchor, fwd && hasSel()), nc = map(g.d->caret, !fwd && hasSel());
+    replaceRange(a, b, r, na, nc);
 }
 
 void changeCase(bool upper) {
@@ -12974,6 +13343,7 @@ HMENU buildMenu() {
     AppendMenuW(edit, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(edit, MF_STRING, IDM_SELECTALL, L"Select &All\tCtrl+A");
     AppendMenuW(edit, MF_STRING, IDM_SELECTWORD, L"Select &Word");
+    AppendMenuW(edit, MF_STRING, IDM_TOGGLECOMMENT, L"Toggle C&omment\tCtrl+/");
     AppendMenuW(edit, MF_SEPARATOR, 0, nullptr);
     HMENU line = CreatePopupMenu();
     AppendMenuW(line, MF_STRING, IDM_LINE_CUT, L"Cu&t Line\tCtrl+L");
@@ -13089,6 +13459,9 @@ HACCEL buildAccelerators() {
         {FVIRTKEY | FCONTROL, 'A', IDM_SELECTALL},
         {FVIRTKEY | FCONTROL, 'L', IDM_LINE_CUT},
         {FVIRTKEY | FCONTROL | FSHIFT, 'L', IDM_LINE_DELETE},
+        {FVIRTKEY | FCONTROL | FSHIFT, 'K', IDM_LINE_DELETE},  // (VS Code's key for it)
+        {FVIRTKEY | FCONTROL, VK_OEM_2, IDM_TOGGLECOMMENT},    // Ctrl+/
+        {FVIRTKEY | FCONTROL, VK_DIVIDE, IDM_TOGGLECOMMENT},
         {FVIRTKEY | FCONTROL, 'D', IDM_LINE_DUP},
         {FVIRTKEY | FALT, VK_UP, IDM_LINE_UP},
         {FVIRTKEY | FALT, VK_DOWN, IDM_LINE_DOWN},
@@ -14971,6 +15344,7 @@ DockGroup* docGroupFor() {
 // view is the editor, its tab is in front of its group, and the keyboard
 // follows if it was in a file's view. `was`, if given, is drawn again.
 void docCurrent(DocState* was) {
+    g.acPos.clear();  // (the closing brackets typed in pairs were the other file's)
     if (!g.d) return;
     g.view = g.d->view;
     if (g.d->panel && g.d->panel->group) {
@@ -16619,14 +16993,14 @@ void setZoom(int pt) {
     fvTheme();
     dockTheme();
     themeSidePane();
-    refresh(true);
+    refresh(false);  // the view stays where it is (the top line stays the top line), as in VS Code; the caret need not be on screen
 }
 
 void setWrap(bool on) {
     g.wrap = on;
     g.d->hcol = 0;
     ShowScrollBar(g.view, SB_HORZ, on ? FALSE : TRUE);
-    refresh(true);
+    refresh(false);  // (the top line stays where it is)
 }
 
 void cmdFont() {
@@ -16639,7 +17013,7 @@ void cmdFont() {
     themeBars();
     scTheme();
     themeSidePane();
-    refresh(true);
+    refresh(false);
 }
 
 INT_PTR CALLBACK aboutProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
@@ -16719,6 +17093,7 @@ void showEditorMenu(POINT screen) {
     sep(m);
     item(m, IDM_SELECTALL, L"Select &All\tCtrl+A");
     item(m, IDM_SELECTWORD, L"Select &Word");
+    item(m, IDM_TOGGLECOMMENT, L"Toggle C&omment\tCtrl+/", g.d->lang != nullptr);
     sep(m);
     // Selection: case, find more of it.
     item(m, IDM_UPPER, L"Make Upperca&se\tCtrl+Shift+U", sel);
@@ -17010,7 +17385,7 @@ void fvTheme() {
 }
 
 // What a click, Enter or a double click does to node `n`.
-void fvActivate(size_t n, bool open) {
+void fvActivate(size_t n, bool open, bool withProgram = false) {
     if (n >= g_fv.nodes.size()) return;
     const FolderView::Node node = g_fv.nodes[n];
     if (node.kind == 2) {  // "..": the folder above, with the one we came from selected
@@ -17034,6 +17409,8 @@ void fvActivate(size_t n, bool open) {
     } else if (node.kind == 1) {
         if (open) fvSetRoot(node.path);  // into that folder
         if (open && g_fv.searching) fvStartSearch();
+    } else if (withProgram) {
+        openWithDefault(node.path);
     } else {
         openInTab(node.path);
     }
@@ -17313,8 +17690,8 @@ LRESULT onFolderNotify(NMHDR* h) {
         if (n >= g_fv.nodes.size()) return 0;
         const int kind = g_fv.nodes[n].kind;
         if (h->code == NM_CLICK && kind == 1) return 0;  // a folder: the click selects it, its button opens it
-        // Act after the tree has finished with the click (acting can rebuild it).
-        PostMessageW(g.frame, WM_APP_FOLDER, (WPARAM)n, h->code == NM_DBLCLK);
+        // Act after the tree has finished with the click (acting can rebuild it). A file double-clicked: with its program (see scPreview).
+        PostMessageW(g.frame, WM_APP_FOLDER, (WPARAM)n, h->code == NM_DBLCLK ? (kind == 0 ? 2 : 1) : 0);
         return h->code == NM_DBLCLK ? 1 : 0;
     }
     case NM_RCLICK: {
@@ -17335,6 +17712,16 @@ LRESULT onFolderNotify(NMHDR* h) {
         HTREEITEM sel = TreeView_GetSelection(g_fv.tree);
         if (k->wVKey == VK_RETURN && sel) PostMessageW(g.frame, WM_APP_FOLDER, (WPARAM)fvNodeOf(sel), 1);
         else if (k->wVKey == VK_BACK && !g_fv.nodes.empty() && g_fv.nodes[0].kind == 2) PostMessageW(g.frame, WM_APP_FOLDER, 0, 1);
+        else if ((k->wVKey == VK_F2 || k->wVKey == VK_DELETE) && sel) {  // rename, delete: Explorer's and VS Code's keys (see the file menu)
+            const size_t n = fvNodeOf(sel);
+            if (n >= g_fv.nodes.size() || g_fv.nodes[n].kind != 0) return 0;
+            std::vector<std::wstring> paths(1, g_fv.nodes[n].path);
+            if (k->wVKey == VK_DELETE && g_fvPicked.size() > 1 && fvPicked(paths[0])) paths = g_fvPicked;
+            FileMenu fm;
+            fm.count = paths.size();
+            fm.first = paths[0];
+            fileMenuRun(k->wVKey == VK_F2 ? FM_RENAME : FM_DELETE, fm, [paths]() { return paths; }, g.frame, POINT{});
+        }
         return 0;
     }
     }
@@ -20839,6 +21226,7 @@ void onCommand(int id) {
         break;
     case IDM_LINE_CUT: copyLines(true); break;
     case IDM_LINE_DELETE: deleteLines(); break;
+    case IDM_TOGGLECOMMENT: toggleComment(); break;
     case IDM_LINE_DUP: duplicate(); break;
     case IDM_LINE_UP: moveLines(true); break;
     case IDM_LINE_DOWN: moveLines(false); break;
@@ -20908,7 +21296,7 @@ void onCommand(int id) {
         break;
     case IDM_LINENUMBERS:
         g.lineNumbers = !g.lineNumbers;
-        refresh(true);
+        refresh(false);
         break;
     case IDM_FONT: cmdFont(); break;
     case IDM_ZOOMIN: setZoom(g.fontPt + 1); break;
@@ -21094,12 +21482,41 @@ void onKeyDown(WPARAM vk) {
         if (hasSel()) {
             deleteSel();
         } else if (g.d->caret > 0) {
-            u64 p = ctrl ? wordLeft(g.d->doc, g.d->caret, c) : prevChar(g.d->doc, g.d->caret, c);
-            g.d->doc.erase(p, g.d->caret - p, !ctrl);
+            Doc& d = g.d->doc;
+            const u64 at = g.d->caret;
+            u64 p = ctrl ? wordLeft(d, at, c) : prevChar(d, at, c);
+            acSync();
+            if (!ctrl && at < d.size() && acTracked(at)) {  // between a pair the editor typed, nothing in it: both go
+                const char* o = strchr(kAcOpen, (int)d.at(at - 1));
+                if (o && *o && (u8)kAcClose[o - kAcOpen] == d.at(at)) {
+                    d.erase(at - 1, 2, true);
+                    afterEdit(at - 1);
+                    acNoteEdit(at - 1, -2);
+                    break;
+                }
+            }
+            // In the indent of a line indented with spaces: back to the tab stop before (VS Code's useTabStops).
+            if (!ctrl && d.at(at - 1) == ' ') {
+                const Row r = rowContaining(d, at, c);
+                bool lead = true;
+                for (u64 q = r.start; q < at && lead; q++) lead = d.at(q) == ' ';
+                const std::string unit = lead ? indentUnit() : std::string();
+                if (lead && unit != "\t" && !unit.empty()) {
+                    const int col = colOf(d, r, at, c), w = (int)unit.size();
+                    const int back = col % w == 0 ? w : col % w;
+                    p = at - std::min<u64>((u64)back, at - r.start);
+                }
+            }
+            d.erase(p, at - p, !ctrl);
             afterEdit(p);
+            acNoteEdit(p, -(i64)(at - p));
         }
         break;
     case VK_DELETE:
+        if (shift && !ctrl) {  // Shift+Delete: cut (Windows' old key, as in VS Code)
+            onCommand(IDM_CUT);
+            break;
+        }
         if (hasSel()) {
             deleteSel();
         } else if (g.d->caret < g.d->doc.size()) {
@@ -21110,6 +21527,7 @@ void onKeyDown(WPARAM vk) {
         break;
     case VK_ESCAPE:
         if (findBarOpen()) closeFindBar();
+        else if (hasSel()) moveCaret(g.d->caret, false);  // the selection goes, the caret stays (VS Code)
         else if (g.termOn) PostMessageW(g.frame, WM_APP_TERM, TERM_CLOSE, 0);
         break;
     case VK_INSERT:
@@ -21133,7 +21551,7 @@ void onChar(wchar_t ch) {
         const bool shift = GetKeyState(VK_SHIFT) < 0;
         u64 l0, l1;
         if (shift || (hasSel() && selLines(l0, l1) && l1 > l0)) indentLines(shift);
-        else typeChar('\t');
+        else typeTab();
         return;
     }
     if (ch < 0x20 || ch == 0x7F) return;  // other control codes arrive via accelerators
@@ -21288,6 +21706,27 @@ LRESULT CALLBACK viewProcActive(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_KEYDOWN: onKeyDown(wp); return 0;
     case WM_CHAR: onChar((wchar_t)wp); return 0;
+    case WM_IME_STARTCOMPOSITION:
+    case WM_IME_COMPOSITION:
+        // Typing through an input method (Chinese, Japanese, Korean ...): what is being composed shows
+        // at the caret, in the editor's font, and the list of candidates under it. (The caret is the
+        // view's own drawing, not Windows' caret, so the input method has to be told where it is.)
+        if (HIMC imc = ImmGetContext(hwnd)) {
+            POINT pt = caretPoint();
+            pt.y -= g.ch;  // (caretPoint gives the bottom of its row)
+            COMPOSITIONFORM cf = {};
+            cf.dwStyle = CFS_POINT;
+            cf.ptCurrentPos = pt;
+            ImmSetCompositionWindow(imc, &cf);
+            CANDIDATEFORM cand = {};
+            cand.dwStyle = CFS_CANDIDATEPOS;
+            cand.ptCurrentPos = {pt.x, pt.y + g.ch};
+            ImmSetCandidateWindow(imc, &cand);
+            LOGFONTW lf = {};
+            if (GetObjectW(g.font, sizeof(lf), &lf)) ImmSetCompositionFontW(imc, &lf);
+            ImmReleaseContext(hwnd, imc);
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_LBUTTONDOWN: {
         const int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
         if (mmHit(mx, my)) {  // the minimap scrolls; the caret and the focus stay where they are
@@ -21354,6 +21793,28 @@ LRESULT CALLBACK viewProcActive(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         moveCaret(p, shift);
         return 0;
     }
+    case WM_MBUTTONDOWN: {  // the middle button dragged: a column selection, as in VS Code (Alt + drag does the same)
+        const int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
+        if (mmHit(mx, my)) return 0;
+        SetFocus(hwnd);
+        u64 line;
+        int col;
+        if (boxPoint(mx, my, line, col)) {
+            g.boxL0 = g.boxL1 = line;
+            g.boxC0 = g.boxC1 = col;
+            g.boxDrag = true;
+            SetCapture(hwnd);
+            boxRebuild();
+            refresh(false);
+        }
+        return 0;
+    }
+    case WM_MBUTTONUP:
+        if (g.boxDrag) {
+            g.boxDrag = false;
+            ReleaseCapture();
+        }
+        return 0;
     case WM_RBUTTONDOWN: {
         if (mmHit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp))) return 0;
         // A right click outside the selection moves the caret there first.
@@ -21431,7 +21892,7 @@ LRESULT CALLBACK viewProcActive(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         mmTrackHover(hwnd, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-        if (g.boxDrag && (wp & MK_LBUTTON)) {
+        if (g.boxDrag && (wp & (MK_LBUTTON | MK_MBUTTON))) {
             u64 line;
             int col;
             const int my = GET_Y_LPARAM(lp);
@@ -21497,15 +21958,38 @@ LRESULT CALLBACK viewProcActive(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (msg == WM_LBUTTONUP) ReleaseCapture();
         }
         return 0;
+    case WM_MOUSEHWHEEL:  // tilting the wheel, or two fingers sideways on a touchpad
+        if (!g.wrap) {
+            g.hwheelAcc += GET_WHEEL_DELTA_WPARAM(wp);
+            const int cols = g.hwheelAcc * 6 / WHEEL_DELTA;  // (six columns a notch)
+            if (cols) {
+                g.hwheelAcc -= cols * WHEEL_DELTA / 6;
+                g.d->hcol = std::max(0, g.d->hcol + cols);
+                refresh(false);
+            }
+        }
+        return 0;
     case WM_MOUSEWHEEL: {
-        if (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) {
-            setZoom(g.fontPt + (GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1 : -1));
+        if (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) {  // zoom, a step a whole notch (a touchpad's parts of one add up)
+            g.zoomAcc += GET_WHEEL_DELTA_WPARAM(wp);
+            const int steps = g.zoomAcc / WHEEL_DELTA;
+            if (steps) {
+                g.zoomAcc -= steps * WHEEL_DELTA;
+                setZoom(g.fontPt + steps);
+            }
             return 0;
+        }
+        if (GET_KEYSTATE_WPARAM(wp) & MK_SHIFT) {  // Shift + wheel: sideways, as in VS Code
+            return SendMessageW(hwnd, WM_MOUSEHWHEEL, MAKEWPARAM(0, (WORD)(short)-GET_WHEEL_DELTA_WPARAM(wp)), lp);
         }
         g.wheelAcc += GET_WHEEL_DELTA_WPARAM(wp);
         UINT lines = 3;
         SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
         if (lines == WHEEL_PAGESCROLL || lines > 100) lines = (UINT)std::max(1, g.visRows - 1);
+        if (GetKeyState(VK_MENU) < 0) {  // Alt + wheel: five times as fast (VS Code's fast scroll)
+            lines *= 5;
+            g.altClicked = true;  // (letting go of Alt then does not open the menu bar)
+        }
         // Accumulate, so fractional notches from precision touchpads add up.
         int rowsToScroll = (g.wheelAcc * (int)lines) / WHEEL_DELTA;
         if (rowsToScroll != 0) {
@@ -22101,7 +22585,7 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         themeBars();
         scTheme();
         layoutFrame();
-        refresh(true);
+        refresh(false);
         return 0;
     }
     case WM_INITMENUPOPUP:
@@ -22377,7 +22861,7 @@ LRESULT CALLBACK frameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_APP_P4ASK: onP4Ask(); return 0;
     case WM_APP_DISKCHECK: checkDisk(IsWindowEnabled(hwnd) != 0); return 0;
-    case WM_APP_FOLDER: fvActivate((size_t)wp, lp != 0); return 0;
+    case WM_APP_FOLDER: fvActivate((size_t)wp, lp != 0, lp == 2); return 0;
     case WM_APP_FVINDEX: fvIndexReady((FileIndex*)lp); return 0;
     case WM_APP_PROJLIST: onProjList((ProjList*)lp); return 0;
     case WM_APP_PROJROOT: onProjRoot((ProjRoot*)lp); return 0;
@@ -22703,10 +23187,17 @@ void dispatchAppMessage(MSG& msg) {
             return;
         }
         if (f && GetClassNameW(f, cls, 8) && (lstrcmpiW(cls, UI_EDIT) == 0 || lstrcmpiW(cls, L"Edit") == 0)) {
-            const bool ctrl = GetKeyState(VK_CONTROL) < 0;
-            const bool findKey = msg.message == WM_KEYDOWN &&
-                                 (msg.wParam == VK_F3 || (ctrl && (msg.wParam == 'F' || msg.wParam == 'H')));
-            if (!(findKey && TranslateAcceleratorW(g.frame, g.accel, &msg))) {
+            const bool ctrl = GetKeyState(VK_CONTROL) < 0, alt = GetKeyState(VK_MENU) < 0;
+            // The app's keys that a text box has no use for still work from one (Ctrl+S saves
+            // while the find bar has the keys, as in VS Code); the box keeps its own
+            // (Ctrl+A, C, V, X, Z, Y, the arrows ...) and Ctrl+L, Ctrl+U ... do not touch the file behind it.
+            const WPARAM k = msg.wParam;
+            const bool appKey = (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) &&
+                                ((k >= VK_F1 && k <= VK_F24) ||
+                                 (ctrl && !alt &&
+                                  (k == 'S' || k == 'W' || k == 'N' || k == 'O' || k == 'T' || k == 'G' || k == 'P' || k == 'F' ||
+                                   k == 'H' || k == VK_TAB || k == VK_PRIOR || k == VK_NEXT || k == VK_OEM_3 || (k >= '1' && k <= '9'))));
+            if (!(appKey && TranslateAcceleratorW(g.frame, g.accel, &msg))) {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

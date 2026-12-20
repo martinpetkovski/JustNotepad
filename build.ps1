@@ -70,9 +70,9 @@ $ui = Get-ChildItem (Join-Path $root 'src\win\ui_*.cpp') | ForEach-Object { $_.F
 # The same for the DirectX renderer (src\win\gfx.cpp) while only its self-test uses it.
 & cl @common @opt "/Fo:$objDir/obj/" "/Fd:$objDir/obj/" "/Fe:$exe" (Join-Path $root 'src\win\main.cpp') (Join-Path $root 'src\win\vcs.cpp') (Join-Path $root 'src\win\updater.cpp') (Join-Path $root 'src\win\theme.cpp') (Join-Path $root 'src\win\terminal.cpp') (Join-Path $root 'src\win\gfx.cpp') (Join-Path $root 'src\win\vgdi.cpp') (Join-Path $root 'src\win\dxui.cpp') @ui @core $res `
     /link @link /SUBSYSTEM:WINDOWS /MANIFEST:NO /NODEFAULTLIB:gdi32.lib user32.lib shell32.lib winhttp.lib advapi32.lib comctl32.lib uxtheme.lib dwmapi.lib ole32.lib uuid.lib delayimp.lib `
-    d3d11.lib d3dcompiler.lib dwrite.lib dxgi.lib dcomp.lib d2d1.lib windowscodecs.lib prntvpt.lib winspool.lib `
+    d3d11.lib d3dcompiler.lib dwrite.lib dxgi.lib dcomp.lib d2d1.lib windowscodecs.lib prntvpt.lib winspool.lib imm32.lib `
     /DELAYLOAD:shell32.dll /DELAYLOAD:d3d11.dll /DELAYLOAD:d3dcompiler_47.dll /DELAYLOAD:dwrite.dll `
-    /DELAYLOAD:dcomp.dll /DELAYLOAD:d2d1.dll /DELAYLOAD:prntvpt.dll /DELAYLOAD:winspool.drv
+    /DELAYLOAD:dcomp.dll /DELAYLOAD:d2d1.dll /DELAYLOAD:prntvpt.dll /DELAYLOAD:winspool.drv /DELAYLOAD:imm32.dll
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 Write-Host "Built $exe ($([math]::Round((Get-Item $exe).Length / 1KB)) KB)"
